@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}{{ name }} - pingwin{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/">&larr; Overview</a></p>
+<h1>{{ name }} <span class="muted host">{{ host }}</span>{% if !enabled %} <span class="tag">paused</span>{% endif %}</h1>
+
+<section aria-labelledby="now-h">
+  <h2 id="now-h">Current state</h2>
+  <ul class="subjects">
+    {% for s in current %}
+    <li class="badge {{ s.class }}"><span class="subject">{{ s.name }}</span> <strong>{{ s.text }}</strong>{% if let Some(r) = s.reason %} <span class="reason">({{ r }})</span>{% endif %} <span class="muted small">since {{ s.since }}</span></li>
+    {% endfor %}
+    {% if current.is_empty() %}<li class="muted">Not checked yet.</li>{% endif %}
+  </ul>
+</section>
+
+<nav class="ranges" aria-label="Time range">
+  {% for r in ranges %}<a href="{{ r.url }}" class="range{% if r.active %} active{% endif %}"{% if r.active %} aria-current="true"{% endif %}>{{ r.label }}</a>{% endfor %}
+  {# TODO(m6): the export route does not exist yet; the link stays disabled until it does. #}
+  <a class="range disabled" href="{{ export_href }}" aria-disabled="true" tabindex="-1" title="Available in a later release">Export CSV (soon)</a>
+</nav>
+<p class="muted small">Showing the last {{ range_label }}. Times are in {{ zone }}.</p>
+
+<section class="card" aria-labelledby="tl-h">
+  <h2 id="tl-h">Status timeline</h2>
+  <ul class="legend" aria-label="Legend">
+    <li class="badge st-online">Online</li>
+    <li class="badge st-degraded">Degraded</li>
+    <li class="badge st-offline">Offline</li>
+    <li class="badge st-unchecked">Unchecked / no data</li>
+  </ul>
+  {{ timeline_svg|safe }}
+  {% if let Some(n) = timeline_note %}<p class="muted small">{{ n }}</p>{% endif %}
+  <ul class="summary">
+    {% for row in timeline_summary %}
+    <li><strong>{{ row.label }}:</strong>
+      {% for p in row.parts %}<span class="{{ p.class }} pct">{{ p.text }} {{ p.pct }}</span>{% endfor %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+
+<section class="card" aria-labelledby="rtt-h">
+  <h2 id="rtt-h">Ping round-trip time</h2>
+  {% if let Some(svg) = rtt_svg %}
+  {{ svg|safe }}
+  <p class="muted small">Line: average per point. Light band: minimum to maximum. Red ticks under the chart: lost pings. Gaps: no checks ran.</p>
+  <p class="small">{{ rtt_summary }}</p>
+  {% else %}
+  <p class="muted">No ping results in this range.</p>
+  {% endif %}
+  {% if let Some(n) = rtt_note %}<p class="muted small">{{ n }}</p>{% endif %}
+</section>
+
+<section class="card" id="history" aria-labelledby="hist-h">
+  <h2 id="hist-h">Check history</h2>
+  {% if rows.is_empty() %}
+  <p class="muted">No checks in this range.</p>
+  {% else %}
+  <table class="history">
+    <thead><tr><th scope="col">Time</th><th scope="col">Trigger</th><th scope="col">Results</th></tr></thead>
+    <tbody>
+      {% for r in rows %}
+      <tr>
+        <td class="nowrap">{{ r.time }}</td>
+        <td>{{ r.trigger }}</td>
+        <td>
+          <ul class="probes">
+            {% for p in r.probes %}
+            <li class="{% if p.failed %}failed{% endif %}"><strong>{{ p.name }}</strong> {{ p.outcome }}{% if let Some(why) = p.reason %}: {{ why }}{% endif %}, {{ p.rtt }}{% for x in p.extra %}, {{ x }}{% endfor %}{% if let Some(d) = p.detail %} <span class="muted">({{ d }})</span>{% endif %}</li>
+            {% endfor %}
+          </ul>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <p class="pager">
+    {% if let Some(u) = newest_url %}<a href="{{ u }}">&larr; Newest</a>{% endif %}
+    {% if let Some(u) = older_url %}<a href="{{ u }}">Older checks &rarr;</a>{% endif %}
+  </p>
+</section>
+{% endblock %}

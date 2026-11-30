@@ -146,19 +146,28 @@ async fn run_server() -> anyhow::Result<()> {
     // Notifications: the notifier, its background task (queue retries and the daily
     // heartbeat) and the sink that feeds it from the scheduler (see `notify::wiring`).
     let notifier = Notifier::new(store.clone(), config.encryption_key.clone());
+    let web_notifier = notifier.clone();
     let background = notifier.spawn_background(StoreSummary(store.clone()));
     let (sink, consumer) = NotifySink::start(notifier);
 
     // The scheduler runs checks in the background. Its handle is how the web layer
-    // will add targets and press "check now" (milestone 6); nothing uses it yet.
+    // will add targets and press "check now" (milestone 6); for now it only supplies
+    // the next-check times shown on the overview.
     let scheduler = scheduler::start(scheduler::Deps {
         sink: Arc::new(sink),
         ..scheduler::Deps::production(store.clone())
     })
     .await?;
-    let _scheduler_handle = scheduler.handle();
+    let scheduler_handle = scheduler.handle();
 
-    let served = web::serve(&config, shutdown_signal()).await;
+    let served = web::serve(
+        &config,
+        store,
+        scheduler_handle,
+        web_notifier,
+        shutdown_signal(),
+    )
+    .await;
     // Shut down in dependency order: first the scheduler (no new alerts; its sink is
     // dropped with it), then let the consumer finish the alerts already handed over,
     // then stop the background task.

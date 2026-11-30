@@ -1,0 +1,134 @@
+/* Dashboard pages: state colours, cards, charts, tables. Loaded after pingwin.css. */
+
+/* ---- state colours (always paired with a text label) ---- */
+:root {
+  --ok: #1a7f37;
+  --ok-bg: #e6f4ea;
+  --warn: #9a6700;
+  --warn-bg: #fff4d6;
+  --bad: #b42318;
+  --bad-bg: #fdecea;
+  --unk: #6b7480;
+  --unk-bg: #eceff2;
+  --band: #9fc3f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ok: #56d364;
+    --ok-bg: #12301b;
+    --warn: #e3b341;
+    --warn-bg: #3a2e0d;
+    --bad: #ff8a80;
+    --bad-bg: #3a1c1a;
+    --unk: #9aa5b1;
+    --unk-bg: #262d36;
+    --band: #35547f;
+  }
+}
+h2 { font-size: 1.1rem; margin: 0 0 0.5rem; }
+.small { font-size: 0.85rem; }
+.nowrap { white-space: nowrap; }
+.host { font-size: 0.9rem; font-weight: normal; }
+.tag {
+  display: inline-block;
+  padding: 0 0.4rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.crumb { margin: 0; }
+
+.banner { padding: 0.75rem 1rem; margin: 0 0 1rem; border-radius: 8px; border: 1px solid; }
+.banner.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn); }
+
+ul.cards, ul.events, ul.subjects, ul.legend, ul.summary, ul.probes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+ul.cards { display: grid; gap: 0.75rem; grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); }
+ul.events { display: grid; gap: 0.5rem; }
+section.card { margin-bottom: 1rem; }
+.target-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.75rem; }
+.target-head h2 { margin: 0; }
+.target-head a { color: var(--fg); }
+ul.subjects, ul.legend { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.5rem 0; }
+.badge {
+  display: inline-block;
+  padding: 0.1rem 0.55rem;
+  border: 1px solid;
+  border-radius: 999px;
+  font-size: 0.9rem;
+}
+.badge.st-online, .pct.st-online { color: var(--ok); background: var(--ok-bg); }
+.badge.st-degraded, .pct.st-degraded { color: var(--warn); background: var(--warn-bg); }
+.badge.st-offline, .pct.st-offline { color: var(--bad); background: var(--bad-bg); }
+.badge.st-unchecked, .pct.st-unchecked { color: var(--unk); background: var(--unk-bg); }
+.badge.st-online { border-color: var(--ok); }
+.badge.st-degraded { border-color: var(--warn); }
+.badge.st-offline { border-color: var(--bad); }
+.badge.st-unchecked { border-color: var(--unk); }
+.pct { display: inline-block; margin-left: 0.4rem; padding: 0 0.4rem; border-radius: 4px; font-size: 0.85rem; }
+.reason { font-size: 0.85rem; }
+dl.facts { margin: 0.5rem 0 0; display: grid; gap: 0.15rem; }
+dl.facts > div { display: flex; justify-content: space-between; gap: 1rem; }
+dl.facts dt { color: var(--muted); }
+dl.facts dd { margin: 0; text-align: right; }
+
+.ranges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 1rem 0 0.25rem; }
+.range {
+  padding: 0.25rem 0.75rem;
+  color: var(--fg);
+  text-decoration: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+}
+.range.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.range.disabled { color: var(--muted); opacity: 0.6; pointer-events: none; margin-left: auto; }
+
+/* ---- charts (inline SVG, styled here because the CSP forbids style attributes) ---- */
+svg.timeline, svg.rtt-chart { width: 100%; height: auto; display: block; }
+.chart-label, .chart-tick { fill: var(--muted); font: 12px system-ui, sans-serif; }
+.chart-label { fill: var(--fg); }
+svg .axis, svg .grid { stroke: var(--border); stroke-width: 1; }
+svg .bar.st-online { fill: var(--ok); }
+svg .bar.st-degraded { fill: var(--warn); }
+svg .bar.st-offline { fill: var(--bad); }
+svg .bar.st-unchecked { fill: var(--unk); opacity: 0.45; }
+.rtt-line { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linejoin: round; }
+.rtt-band { fill: none; stroke: var(--band); stroke-width: 2; }
+.rtt-dot { fill: var(--accent); }
+.lost-mark { fill: none; stroke: var(--bad); stroke-width: 2; }
+ul.summary { margin-top: 0.5rem; }
+
+/* ---- tables, filters, pager ---- */
+table.history { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+table.history th, table.history td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.4rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+ul.probes li.failed { color: var(--bad); }
+.filters { display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem 0.75rem; }
+.filters label { margin: 0; }
+select {
+  padding: 0.5rem;
+  font: inherit;
+  color: var(--fg);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.filters button { margin: 0; }
+.event-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.75rem; }
+.event .change, .event .message { margin: 0.35rem 0 0; }
+.event .message { color: var(--muted); font-size: 0.9rem; overflow-wrap: anywhere; }
+.pager { display: flex; justify-content: space-between; gap: 1rem; margin: 0.75rem 0 0; }
+@media (max-width: 30rem) {
+  table.history thead { display: none; }
+  table.history tr { display: block; padding: 0.4rem 0; border-bottom: 1px solid var(--border); }
+  table.history td { display: block; border: 0; padding: 0.1rem 0.25rem; }
+}
