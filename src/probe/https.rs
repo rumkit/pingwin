@@ -333,14 +333,15 @@ fn classify_handshake_error(e: &io::Error) -> (FailureReason, String) {
     )
 }
 
-/// If `e` means "the server answered but uses something rustls cannot do", say so
+/// If `e` means "the peer answered but uses something rustls cannot do", say so
 /// in plain words. Without this, an old server (RSA < 2048 bit, TLS 1.0/1.1,
 /// SHA-1 signatures) would look like a broken one.
 #[allow(deprecated)]
 fn unsupported_by_rustls(e: &rustls::Error) -> Option<&'static str> {
     use rustls::{AlertDescription, Error};
-    const UNSUPPORTED: &str = "TLS server answered, but uses a key, signature algorithm or \
-        protocol version rustls does not support (e.g. RSA < 2048 bit, TLS 1.0/1.1, SHA-1)";
+    // "peer", not "server": an alert injected by a middlebox looks identical.
+    const UNSUPPORTED: &str = "TLS peer answered, but the handshake needs something rustls does \
+        not support (cipher suite, key exchange, key, signature algorithm or protocol version)";
     match e {
         Error::PeerIncompatible(_)
         | Error::AlertReceived(AlertDescription::ProtocolVersion)
@@ -353,7 +354,7 @@ fn unsupported_by_rustls(e: &rustls::Error) -> Option<&'static str> {
         // ring also reports too-weak RSA keys and unsupported hashes as a bad
         // signature, so this can equally be a key that does not match the cert.
         Error::InvalidCertificate(CertificateError::BadSignature) => Some(
-            "TLS server answered, but its handshake signature did not verify: either it uses \
+            "TLS peer answered, but its handshake signature did not verify: either it uses \
              a key or signature algorithm rustls does not support (e.g. RSA < 2048 bit, SHA-1) \
              or its key does not match its certificate",
         ),
@@ -480,7 +481,7 @@ mod tests {
         ] {
             let (reason, detail) = classify_handshake_error(&wrap(e.clone()));
             assert_eq!(reason, FailureReason::HandshakeError, "{e:?}");
-            assert!(detail.starts_with("TLS server answered, but"), "{detail}");
+            assert!(detail.starts_with("TLS peer answered, but"), "{detail}");
             assert!(detail.contains("rustls"), "{detail}");
             assert!(detail.contains(&e.to_string()), "{detail}");
         }
@@ -804,6 +805,57 @@ mod tests {
         .await;
         assert_eq!(r.failure, Some(FailureReason::HandshakeTimeout), "{r:?}");
         assert!(r.rtt_ms.is_some());
+    }
+
+    /// A TLS 1.2 server that sends its whole first flight (including the
+    /// certificate) and then goes silent: the client has checked the certificate
+    /// but never gets the server's `Finished`. TLS 1.3 cannot be stalled this way
+    /// because rustls puts the certificate and `Finished` in one encrypted record,
+    /// so the server side drives `rustls::ServerConnection` by hand.
+    #[tokio::test]
+    async fn handshake_timeout_keeps_the_certificate_verdict() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+        let config = Arc::new(config);
+        let addr = tcp_server(move |mut s| {
+            let config = config.clone();
+            async move {
+                let mut conn = rustls::ServerConnection::new(config).unwrap();
+                let mut buf = [0u8; 2048];
+                while !conn.wants_write() {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    conn.read_tls(&mut &buf[..n]).unwrap();
+                    conn.process_new_packets().unwrap();
+                }
+                let mut flight = Vec::new();
+                conn.write_tls(&mut flight).unwrap();
+                s.write_all(&flight).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        })
+        .await;
+        let r = probe(
+            "localhost",
+            addr.ip(),
+            &spec(addr.port(), None, false),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(r.failure, Some(FailureReason::HandshakeTimeout), "{r:?}");
+        assert_eq!(r.cert_valid, Some(false), "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.contains("certificate invalid"), "{d}");
     }
 
     #[tokio::test]
