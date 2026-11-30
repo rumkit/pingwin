@@ -133,9 +133,7 @@ impl Config {
     /// Load from any lookup function; see the module docs.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let listen = listen_from_lookup(&lookup)?;
-        let data_dir = non_empty(&lookup, DATA_DIR)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+        let data_dir = data_dir_from_lookup(&lookup);
 
         let password_hash = required(&lookup, PASSWORD_HASH)?;
         validate_password_hash(&password_hash)?;
@@ -194,6 +192,14 @@ impl Config {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("pingwin.redb")
     }
+}
+
+/// Read only `PINGWIN_DATA_DIR` (default `/data`). Used by the `target` and
+/// `history` subcommands, which need the database but none of the secrets.
+pub fn data_dir_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    non_empty(&lookup, DATA_DIR)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR))
 }
 
 /// Read only `PINGWIN_LISTEN` (default `0.0.0.0:8080`). Used by `healthcheck`,

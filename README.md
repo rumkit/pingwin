@@ -149,6 +149,66 @@ must include pingwin's group (it also applies to IPv6), e.g.
 `--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
 not, the ping fails with `socket_error` and a message saying so.
 
+### Scheduler
+
+`pingwin serve` checks every enabled target on its own interval (5 minutes to 7
+days, default 1 hour), plus a random jitter of up to 10% of the interval (at most
+5 minutes) so targets do not fire together.
+
+- A new target is first checked within a few seconds.
+- A failed probe starts the state machine: the subject becomes Degraded and the
+  whole target is re-checked after `retry_delay` (default 3 minutes). A re-check
+  **replaces** the pending regular run; after it, the regular schedule continues
+  one interval later. With `retry_count` 1 (default) a second failure makes the
+  subject Offline.
+- "Check now" runs a check immediately and does not shift the regular schedule.
+- Only one check per target runs at a time; triggers for a busy target are ignored.
+- Every run is saved in one database transaction: the check, its probe results,
+  the new subject states and the state-change events.
+- Global settings live in the settings table (`retry_delay_secs`, `retry_count`,
+  `service_timeout_secs`, capped at 60); a target can override the retry values.
+- After a restart nothing is replayed. Each target's next run is derived from its
+  stored subject states and its last check: a Degraded subject gives last check
+  + `retry_delay`, otherwise last check + interval + jitter; a target that was
+  never checked, or whose time has passed, runs within seconds, staggered by a few
+  seconds per target.
+- The scheduler does not send alerts. After every run it hands a `RunReport` to a
+  `NotificationSink` (for now one that only logs).
+
+### Managing targets from the command line (temporary)
+
+Until the dashboard (milestone 6) can do it, targets are managed with
+subcommands that read `PINGWIN_DATA_DIR` (default `/data`):
+
+```sh
+pingwin target add --name N --host H [--interval 1h] [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get]
+pingwin target list
+pingwin target rm <name>
+pingwin history <name> [--limit 20]
+```
+
+`--interval` takes `5m`, `1h`, `2d` ... (5 minutes to 7 days). `history` prints
+the recent checks, newest first, with every probe's outcome, failure reason and
+RTT:
+
+```text
+$ pingwin history local --limit 2
+local (127.0.0.1)
+2026-11-30 17:08:27 UTC  scheduled
+  ping   success                      1 ms
+  ssh    failure  refused
+  https  failure  refused
+2026-11-30 17:03:27 UTC  scheduled
+  ping   success                      1 ms
+  ssh    failure  refused
+  https  failure  refused
+```
+
+These commands open the database file directly, and redb allows only one process
+to have it open. **They only work while `pingwin serve` is stopped**; otherwise
+they fail with "the database is in use by another pingwin process". A target
+added this way is picked up the next time `serve` starts.
+
 ## Development
 
 The monitor is Linux-only (unprivileged ICMP sockets, musl static build).
@@ -160,6 +220,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release --target x86_64-unknown-linux-musl
 ```
+
+CI runs the checks and the Docker build in parallel. A newer push to a PR cancels
+that PR's older run; runs on master are never cancelled.
 
 ## Design decisions
 
@@ -181,6 +244,14 @@ cargo build --release --target x86_64-unknown-linux-musl
   a static binary needs no cross-compilation tooling. The tag is pinned exactly,
   and `rust-toolchain.toml` is not copied into the build stage, so the image's
   toolchain is used instead of rustup downloading the latest `stable`.
+- **PR Docker builds use a faster profile.** The Dockerfile takes
+  `CARGO_PROFILE_RELEASE_LTO` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` build args,
+  defaulting to the full release settings (`true` / `1`), so a plain `docker build .`
+  is the real release binary. On pull requests CI passes `off` / `16`: that build only
+  proves the image builds and starts, and it is much quicker. Pushes to master build
+  and smoke-test the real release artifact. The two modes use separate GitHub Actions
+  cache scopes. CI also cancels a PR's superseded runs (never runs on master) and runs
+  the check and docker jobs in parallel.
 - **Storage is redb, not SQLite** (deviation from the original spec). Access
   patterns are simple (a target's history over a time range, small config
   tables, no joins), so an embedded key-value store is enough, and redb is pure
@@ -303,6 +374,63 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **Skipped service probes change nothing** (no state change, no effects, no
   retry used). A Degraded service whose host is down is re-evaluated in the next
   run where the ping succeeds.
+- **Scheduler: one task, one next-run time per target.** A single tokio task owns
+  the queue and runs a `select!` over "earliest run is due" (a sleep), a command
+  channel, a `JoinSet` of the spawned check tasks (one that finishes or panics wakes
+  the loop) and a reload-retry branch for targets that could not be loaded. One time
+  per target means a
+  re-check replaces the regular run (re-checks have priority) and no stale timer
+  can fire an extra probe. No polling.
+- **Changing the global `retry_delay` / `retry_count` does not re-plan pending
+  re-checks.** A re-check already waiting keeps the time it was given; the new
+  values apply from the next failure on. (Per-target values behave the same.)
+- **Computed run times are capped against a wrong wall clock.** A next run is
+  never more than interval + 5 minutes (regular) or `retry_delay` (re-check) in
+  the future, so a host booted with its clock far behind cannot sleep for days.
+  A warning is logged when the cap applies.
+- **A check that cannot be saved (or whose task panics) does not lose a pending
+  re-check:** a failed re-check is repeated after the target's effective
+  `retry_delay` (its own override, else the global setting). This holds in release
+  builds too, see the next entry.
+- **Release builds keep panic unwinding (no `panic = "abort"`).** Each check is a
+  spawned task in a `JoinSet`; a panicking probe is reported as a task error and
+  only that check is lost. With `panic = "abort"` the first probe panic would kill
+  the whole monitor, so the binary pays a little size for resilience.
+- **`check_now` on a target whose reload is pending answers `Busy`**, not `Disabled`:
+  the target is enabled but not scheduled yet because loading it failed and is
+  being retried. The caller can simply try again shortly.
+- **`NextRunInfo.at_ms` is optional:** `None` means a check is running and the next
+  run is not known until it finishes. `running` carries the trigger of the
+  in-flight check (for "re-check running" in the UI).
+- **State-change events carry structured fields** (subject, from, to, reason) next
+  to the readable message; per-target event reads are a filtered scan.
+- **`RunReport` is the seam to notifications.** The state machine's
+  `NotifyOffline` / `NotifyRecovery` effects are not acted on by the scheduler.
+  After each saved run it calls `NotificationSink::run_finished(RunReport)`
+  (target id and name, start time, and every subject's `Transition`). Milestone 4
+  implements the trait; the default sink only logs.
+- **Subject state is stored in `subjects_v1`**, written in the same transaction as
+  the check row, probe results and events (`last_reason` and `failing_since_ms`
+  were added to `seed`, `next_run_ms` was removed: next-run times are in memory).
+  `probe_results_v1` has `tls_handshake_ms` (HTTPS keeps the TCP connect time in
+  `rtt_ms`).
+- **Restart rule.** Next run = last check + `retry_delay` if any subject is
+  Degraded, else last check + interval + jitter; never checked: within seconds;
+  already past: now, staggered by 3 s per target. Accepted quirk: a Degraded
+  *service* whose host is now Offline (service probes are skipped then) also gets
+  one early re-check after a restart.
+- **A manual check that finds nothing wrong cancels a pending re-check** (it would
+  be pointless, and mislabelled `retry`) and the next run is one interval after
+  the manual check. A manual check that fails replaces the pending time with its
+  re-check. Otherwise a manual check leaves the schedule unchanged.
+- **A target's deletion is atomic with the save**: `save_run` writes nothing if the
+  target is gone, so a check that was in flight when the target was deleted leaves
+  no rows. Order for callers: change the database first, then tell the scheduler.
+- **The target CLI needs `serve` stopped** (redb's exclusive file lock); it
+  detects the lock and says so. Temporary, replaced by the dashboard in
+  milestone 6.
+- **Time**: wall-clock Unix ms (`Clock`) for everything stored, `tokio::time::Instant`
+  for sleeping. Both are injected so tests run on paused virtual time.
 - **`PINGWIN_SESSION_DAYS` is an addition to the spec's variable list**: the spec
   wants a configurable session lifetime (default 7 days) but lists no variable for
   it. It accepts 1 to 365.

@@ -3,6 +3,7 @@
 //! `main` parses the command line and dispatches to a subcommand. Only `serve`
 //! loads the full configuration (with secrets); the helper subcommands do not need it.
 
+mod admin;
 mod commands;
 mod config;
 mod logging;
@@ -10,12 +11,8 @@ mod logging;
 #[allow(dead_code)]
 mod notify;
 mod probe;
-#[allow(dead_code)]
 mod scheduler;
-#[allow(dead_code)]
 mod state;
-// Most row types and settings accessors are only used from milestone 3 on.
-#[allow(dead_code)]
 mod store;
 mod web;
 
@@ -46,6 +43,13 @@ enum Command {
     ///
     /// Exits 0 if every probe succeeded, 1 otherwise. Needs no configuration.
     Probe(commands::ProbeArgs),
+    /// Add, list or remove targets (temporary, until the dashboard can).
+    ///
+    /// Opens the database directly, so `serve` must be stopped.
+    #[command(subcommand)]
+    Target(admin::TargetCommand),
+    /// Show the recent checks of a target (temporary; `serve` must be stopped).
+    History(admin::HistoryArgs),
 }
 
 #[tokio::main]
@@ -65,6 +69,8 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Command::Target(command) => admin::target(command).await,
+        Command::History(args) => admin::history(args).await,
         Command::Probe(args) => {
             if !commands::probe(args).await? {
                 std::process::exit(1);
@@ -113,7 +119,15 @@ async fn run_server() -> anyhow::Result<()> {
         "database ready"
     );
 
-    web::serve(&config, shutdown_signal()).await?;
+    // The scheduler runs checks in the background. Its handle is how the web layer
+    // will add targets and press "check now" (milestone 6); nothing uses it yet.
+    let scheduler = scheduler::start(scheduler::Deps::production(store.clone())).await?;
+    let _scheduler_handle = scheduler.handle();
+
+    let served = web::serve(&config, shutdown_signal()).await;
+    // Stop the scheduler whether or not the web server ended cleanly.
+    scheduler.shutdown().await;
+    served?;
     tracing::info!("shut down");
     Ok(())
 }

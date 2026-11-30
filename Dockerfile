@@ -5,6 +5,13 @@
 # Pinned to an exact Rust + Alpine version for reproducible builds.
 FROM rust:1.100.0-alpine3.24 AS build
 RUN apk add --no-cache musl-dev
+# Release profile knobs. Defaults are the full release settings, so a plain
+# `docker build .` gives the real release binary. CI overrides them on pull
+# requests for a faster build. Cargo reads these env vars over Cargo.toml.
+ARG CARGO_PROFILE_RELEASE_LTO=true
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+ENV CARGO_PROFILE_RELEASE_LTO=$CARGO_PROFILE_RELEASE_LTO \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 WORKDIR /src
 # rust-toolchain.toml is deliberately not copied: it says `stable`, which would make
 # rustup download whatever stable is current and defeat the pinned image above.
