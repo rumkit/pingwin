@@ -63,6 +63,46 @@ as `$$`. In a shell, put the value in single quotes.
 `PINGWIN_LISTEN`; `0.0.0.0` / `::` are replaced by loopback) and exits 0 on
 HTTP 200, 1 otherwise. The Dockerfile uses it as `HEALTHCHECK`.
 
+### Probing a host manually
+
+`pingwin probe` runs one check, the same way the scheduler will, and prints a
+report. It needs no configuration or secrets.
+
+```sh
+pingwin probe <host> [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get] [--timeout SECS]
+```
+
+- `<host>`: IPv4 or IPv6 address, or a host name (first address the resolver
+  returns). Put it before the options: `--ssh`/`--https` take an optional port.
+- `--ssh`: also check SSH (default port 22): TCP connect and an `SSH-` banner.
+- `--https`: also check HTTPS (default port 443): TCP connect and TLS handshake.
+  `--sni` sets the TLS server name and `Host` header (default: the host);
+  `--get` also sends `GET /` and shows the status code.
+- `--timeout`: timeout of each service probe, 1 to 60 seconds (default 5).
+
+Services only run if the ping succeeds; otherwise they are shown as `skipped`.
+Exit code 0 if every probe succeeded, 1 otherwise.
+
+```text
+$ pingwin probe 1.1.1.1 --https --get
+probing 1.1.1.1
+ping   success
+  detail     1.1.1.1
+  replies    11 ms, 11 ms, 11 ms
+https  success
+  detail     1.1.1.1:443; TLSv1_3; certificate valid; GET / -> HTTP 301
+  connect    12 ms
+  handshake  18 ms
+  cert       valid
+  http       301
+```
+
+Ping needs unprivileged ICMP sockets: the sysctl `net.ipv4.ping_group_range`
+must include pingwin's group (it also applies to IPv6), e.g.
+`sysctl -w net.ipv4.ping_group_range="0 2147483647"` on the host or
+`--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
+not, the ping fails with `socket_error` and a message saying so.
+
 ## Development
 
 The monitor is Linux-only (unprivileged ICMP sockets, musl static build).
@@ -114,5 +154,49 @@ cargo build --release --target x86_64-unknown-linux-musl
   not run on tokio's async worker threads.
 - **`healthcheck` speaks raw HTTP/1.1** over a `TcpStream` instead of using an
   HTTP client crate, to keep the binary small.
+- **Ping uses `surge-ping` on unprivileged ICMP datagram sockets** (no
+  `CAP_NET_RAW`). If the datagram socket cannot be opened, `surge-ping` tries a
+  raw socket, which only works with that capability. Version: `surge-ping` 0.9.
+- **ICMP errors are only partly visible.** A local routing error when sending
+  (`ENETUNREACH`, `EHOSTUNREACH`) is classified `unreachable`. ICMP "destination
+  unreachable" sent back by a *router* is not delivered to an unconnected ping
+  socket (Linux would need `IP_RECVERR` and the socket error queue, which
+  `surge-ping` does not use), so such a host shows as `timeout`. With a raw
+  socket (fallback with `CAP_NET_RAW`), those ICMP errors are seen and
+  classified `unreachable`. TCP connects, unlike ping, do report ICMP
+  unreachable errors (`EHOSTUNREACH`), so SSH/HTTPS probes get `unreachable`.
+- **A failed name lookup is recorded on the ping subject** as `resolve_failed`;
+  the services are then `skipped` like after any failed ping. A name resolves to
+  the first address the system resolver returns, and that address is used for
+  ping and all services of the check and written to each result's detail.
+- **Service timeout covers the whole service probe** (connect + banner, or
+  connect + handshake + `GET /`), not each step. It must be 1 to 60 seconds
+  (`probe::ServiceTimeout` rejects anything else).
+- **Probe results keep connect and TLS handshake time separately**
+  (`rtt_ms` = TCP connect, `tls_handshake_ms` = handshake). How they map onto the
+  stored row is decided when results are persisted (milestone 3).
+- **TLS uses rustls with the `ring` crypto provider**, not the default
+  `aws-lc-rs`, which needs cmake and more C tooling to build. Default features
+  of `rustls` / `tokio-rustls` are off and the provider is passed explicitly to
+  each config (`builder_with_provider`), so there is no global provider to
+  install. Roots come from `webpki-roots`. Versions: `rustls` 0.23,
+  `tokio-rustls` 0.26, `webpki-roots` 1.0; `rcgen` 0.14 for test certificates.
+- **Certificates are recorded, not enforced.** A custom rustls
+  `ServerCertVerifier` asks the standard webpki verifier, records the verdict
+  (valid, or why not: unknown issuer, expired, name mismatch, ...) and then
+  accepts. Handshake signatures are still verified normally, so the server must
+  hold the certificate's key. IP targets without `--sni` use the IP address as
+  the TLS server name (no SNI is sent, as TLS requires).
+- **TLS handshake classification:** connection closed (EOF) or reset (RST) by
+  the peer during the handshake are both `handshake_reset`; the detail says
+  which. TLS protocol errors are `handshake_error` with rustls' message.
+- **SSH checks the first line** the server sends: it must start with `SSH-`.
+  Nothing (or EOF) within the timeout is `no_banner`; anything else is
+  `bad_banner` with the first bytes (escaped) in the detail. A reset before the
+  banner is `reset_after_connect`.
+- **The TCP `timeout` test uses a full accept queue** (`listen(0)`, never
+  `accept`): Linux then silently drops new SYNs, like a firewall. That is local
+  and deterministic, unlike connecting to an unroutable address, which depending
+  on the machine's routes times out or fails at once with `unreachable`.
 - **`gen-key` uses `getrandom`** (the OS RNG) directly; `hash-password` uses the
   `argon2` crate's defaults (argon2id, random salt from the OS RNG).
