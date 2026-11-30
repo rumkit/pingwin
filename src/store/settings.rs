@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use super::schema::TargetV1;
+use redb::{ReadableDatabase, ReadableTable};
+
+use super::schema::{SETTINGS_V1, TargetV1};
 use super::{Store, StoreError};
 use crate::probe::{MAX_SERVICE_TIMEOUT, ServiceTimeout};
 use crate::state::Policy;
@@ -75,13 +77,20 @@ impl Settings {
 impl Store {
     /// Read the typed settings (defaults for anything not set).
     pub async fn load_settings(&self) -> Result<Settings, StoreError> {
-        let mut raw = HashMap::new();
-        for key in [RETRY_DELAY_SECS, RETRY_COUNT, SERVICE_TIMEOUT_SECS] {
-            if let Some(value) = self.get_setting(key).await? {
-                raw.insert(key, value);
+        // One read transaction for all keys, so a concurrent settings change can
+        // never be seen half applied.
+        self.run(|db| {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(SETTINGS_V1)?;
+            let mut raw = HashMap::new();
+            for key in [RETRY_DELAY_SECS, RETRY_COUNT, SERVICE_TIMEOUT_SECS] {
+                if let Some(value) = table.get(key)? {
+                    raw.insert(key, value.value().to_owned());
+                }
             }
-        }
-        Ok(Settings::from_raw(&raw))
+            Ok(Settings::from_raw(&raw))
+        })
+        .await
     }
 }
 

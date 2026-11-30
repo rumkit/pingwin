@@ -27,19 +27,24 @@ pub struct Target {
 
 /// Check a target row before it is stored. The dashboard and the CLI show the
 /// message to the user as it is.
-fn validate(row: &TargetV1) -> Result<(), StoreError> {
+///
+/// Returns the row to store: name and host are **trimmed**, so "web" and " web"
+/// are the same name (and a host pasted with a trailing space still resolves).
+fn validate(mut row: TargetV1) -> Result<TargetV1, StoreError> {
     let bad = |msg: &str| Err(StoreError::InvalidTarget(msg.to_owned()));
-    if row.name.trim().is_empty() {
+    row.name = row.name.trim().to_owned();
+    row.host = row.host.trim().to_owned();
+    if row.name.is_empty() {
         return bad("the name must not be empty");
     }
-    if row.host.trim().is_empty() {
+    if row.host.is_empty() {
         return bad("the host must not be empty");
     }
     let interval = Duration::from_secs(u64::from(row.interval_secs));
     if !(MIN_INTERVAL..=MAX_INTERVAL).contains(&interval) {
         return bad("the interval must be between 5 minutes and 7 days");
     }
-    Ok(())
+    Ok(row)
 }
 
 /// Is `name` already used by a target other than `except_id`? Names are compared
@@ -60,7 +65,7 @@ fn name_taken(
 }
 
 /// All subject keys of one target.
-fn subject_range(target_id: u32) -> RangeInclusive<SubjectKeyV1> {
+pub(super) fn subject_range(target_id: u32) -> RangeInclusive<SubjectKeyV1> {
     SubjectKeyV1 {
         target_id,
         kind: u8::MIN,
@@ -70,10 +75,27 @@ fn subject_range(target_id: u32) -> RangeInclusive<SubjectKeyV1> {
     }
 }
 
+/// The subjects of one target from an open table (unknown kinds skipped), so
+/// that several tables can be read in one transaction.
+pub(super) fn subjects_of(
+    table: &impl ReadableTable<SubjectKeyV1, SubjectV1>,
+    target_id: u32,
+) -> Result<Vec<(SubjectKind, SubjectV1)>, StoreError> {
+    let mut out = Vec::new();
+    for entry in table.range(subject_range(target_id))? {
+        let (key, row) = entry?;
+        let kind = SubjectKind::from_code(key.value().kind);
+        if !matches!(kind, SubjectKind::Unknown(_)) {
+            out.push((kind, row.value()));
+        }
+    }
+    Ok(out)
+}
+
 impl Store {
     /// Create a target and return it with its new id. The name must be unique.
     pub async fn create_target(&self, row: TargetV1) -> Result<Target, StoreError> {
-        validate(&row)?;
+        let row = validate(row)?;
         self.run(move |db| {
             let txn = db.begin_write()?;
             let id = {
@@ -110,7 +132,7 @@ impl Store {
 
     /// Look a target up by name (case-insensitive).
     pub async fn get_target_by_name(&self, name: &str) -> Result<Option<Target>, StoreError> {
-        let wanted = name.to_lowercase();
+        let wanted = name.trim().to_lowercase();
         let all = self.list_targets().await?;
         Ok(all
             .into_iter()
@@ -138,7 +160,7 @@ impl Store {
     #[allow(dead_code, reason = "used by the target edit form (milestone 6)")]
     /// Replace a target's configuration. `Ok(false)` if there is no such target.
     pub async fn update_target(&self, id: u32, row: TargetV1) -> Result<bool, StoreError> {
-        validate(&row)?;
+        let row = validate(row)?;
         self.run(move |db| {
             let txn = db.begin_write()?;
             {
@@ -210,15 +232,7 @@ impl Store {
         self.run(move |db| {
             let txn = db.begin_read()?;
             let subjects = txn.open_table(SUBJECTS_V1)?;
-            let mut out = Vec::new();
-            for entry in subjects.range(subject_range(target_id))? {
-                let (key, row) = entry?;
-                let kind = SubjectKind::from_code(key.value().kind);
-                if !matches!(kind, SubjectKind::Unknown(_)) {
-                    out.push((kind, row.value()));
-                }
-            }
-            Ok(out)
+            subjects_of(&subjects, target_id)
         })
         .await
     }

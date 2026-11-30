@@ -6,7 +6,6 @@
 //! with a message saying so ([`StoreError::AlreadyOpen`]). A target added here is
 //! picked up by `serve` when it starts.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -202,29 +201,22 @@ pub async fn history(args: HistoryArgs) -> anyhow::Result<()> {
     let Some(target) = store.get_target_by_name(&args.name).await? else {
         bail!("no target named \"{}\"", args.name);
     };
-    let checks = store
-        .checks_between(target.id, i64::MIN, i64::MAX, args.limit)
+    // Runs come with their probe results from one read transaction; `limit` counts
+    // runs, newest first.
+    let runs = store
+        .runs_between(target.id, i64::MIN, i64::MAX, args.limit)
         .await?;
-    let Some(oldest) = checks.last().map(|c| c.started_ms) else {
+    if runs.is_empty() {
         println!("{}: no checks yet", target.row.name);
         return Ok(());
-    };
-    let probes = store
-        .probe_results_between(target.id, oldest, i64::MAX, usize::MAX)
-        .await?;
-    let mut by_check: HashMap<i64, Vec<ProbeEntry>> = HashMap::new();
-    for probe in probes {
-        by_check.entry(probe.started_ms).or_default().push(probe);
     }
     println!("{} ({})", target.row.name, target.row.host);
-    for check in checks {
+    for (check, probes) in runs {
         println!(
             "{}  {}",
             format_utc(check.started_ms),
             trigger_label(check.trigger)
         );
-        let mut probes = by_check.remove(&check.started_ms).unwrap_or_default();
-        probes.sort_by_key(|p| p.kind.code());
         for probe in probes {
             println!("  {}", format_probe(&probe));
         }

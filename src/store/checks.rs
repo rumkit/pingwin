@@ -65,6 +65,48 @@ pub(super) fn probe_range(target_id: u32, from_ms: i64, to_ms: i64) -> RangeIncl
     }
 }
 
+/// One check run with its probe results.
+pub type RunEntry = (CheckEntry, Vec<ProbeEntry>);
+
+/// The probe results of the run that started at `started_ms`, ordered by subject
+/// kind. Takes an open table so callers can read several tables in one
+/// transaction.
+pub(super) fn probes_of(
+    table: &impl ReadableTable<ProbeKeyV1, ProbeResultV1>,
+    target_id: u32,
+    started_ms: i64,
+) -> Result<Vec<ProbeEntry>, StoreError> {
+    let mut out = Vec::new();
+    for item in table.range(probe_range(target_id, started_ms, started_ms))? {
+        let (key, row) = item?;
+        let key = key.value();
+        out.push(ProbeEntry {
+            started_ms: key.started_ms,
+            kind: SubjectKind::from_code(key.kind),
+            row: row.value(),
+        });
+    }
+    Ok(out)
+}
+
+/// The newest run of a target, from already open tables.
+pub(super) fn last_run_of(
+    checks: &impl ReadableTable<CheckKeyV1, CheckV1>,
+    probes: &impl ReadableTable<ProbeKeyV1, ProbeResultV1>,
+    target_id: u32,
+) -> Result<Option<RunEntry>, StoreError> {
+    let Some(last) = checks
+        .range(check_range(target_id, i64::MIN, i64::MAX))?
+        .next_back()
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let check = check_entry(last.0.value(), last.1.value());
+    let results = probes_of(probes, target_id, check.started_ms)?;
+    Ok(Some((check, results)))
+}
+
 fn check_entry(key: CheckKeyV1, row: CheckV1) -> CheckEntry {
     CheckEntry {
         started_ms: key.started_ms,
@@ -86,6 +128,10 @@ impl Store {
             if txn.open_table(TARGETS_V1)?.get(target_id)?.is_none() {
                 return Ok(false);
             }
+            // The key is (target, start time). Two runs of one target with the same
+            // start millisecond (only possible after the wall clock jumped back)
+            // overwrite each other: the later write wins and the earlier run's
+            // check row (and the probe rows of the same kinds) are lost.
             txn.open_table(CHECKS_V1)?.insert(
                 CheckKeyV1 {
                     target_id,
@@ -153,6 +199,10 @@ impl Store {
 
     /// Checks of a target with `from_ms <= started <= to_ms`, **newest first**, at
     /// most `limit`.
+    #[allow(
+        dead_code,
+        reason = "used by the events and history pages (milestone 5) and tests"
+    )]
     pub async fn checks_between(
         &self,
         target_id: u32,
@@ -177,33 +227,48 @@ impl Store {
         .await
     }
 
-    /// Probe results of a target with `from_ms <= started <= to_ms`, **newest
-    /// first** (ties by subject kind, descending), at most `limit` rows.
-    pub async fn probe_results_between(
+    /// Runs of a target (a check plus its probe results) with
+    /// `from_ms <= started <= to_ms`, **newest first**, at most `limit` **runs**
+    /// (not probe rows). Probes of a run are ordered by subject kind.
+    ///
+    /// Everything is read in ONE read transaction, so the result is a consistent
+    /// snapshot: a run saved meanwhile cannot show up as a check without probes.
+    pub async fn runs_between(
         &self,
         target_id: u32,
         from_ms: i64,
         to_ms: i64,
         limit: usize,
-    ) -> Result<Vec<ProbeEntry>, StoreError> {
+    ) -> Result<Vec<RunEntry>, StoreError> {
         self.run(move |db| {
             let txn = db.begin_read()?;
-            let table = txn.open_table(PROBE_RESULTS_V1)?;
+            let checks = txn.open_table(CHECKS_V1)?;
+            let probes = txn.open_table(PROBE_RESULTS_V1)?;
             let mut out = Vec::new();
-            for entry in table
-                .range(probe_range(target_id, from_ms, to_ms))?
+            for item in checks
+                .range(check_range(target_id, from_ms, to_ms))?
                 .rev()
                 .take(limit)
             {
-                let (key, row) = entry?;
-                let key = key.value();
-                out.push(ProbeEntry {
-                    started_ms: key.started_ms,
-                    kind: SubjectKind::from_code(key.kind),
-                    row: row.value(),
-                });
+                let (key, row) = item?;
+                let check = check_entry(key.value(), row.value());
+                let results = probes_of(&probes, target_id, check.started_ms)?;
+                out.push((check, results));
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// The most recent run of a target with its probe results (`None` if it was
+    /// never checked). One read transaction.
+    #[allow(dead_code, reason = "used by the dashboard (milestone 5)")]
+    pub async fn last_run(&self, target_id: u32) -> Result<Option<RunEntry>, StoreError> {
+        self.run(move |db| {
+            let txn = db.begin_read()?;
+            let checks = txn.open_table(CHECKS_V1)?;
+            let probes = txn.open_table(PROBE_RESULTS_V1)?;
+            last_run_of(&checks, &probes, target_id)
         })
         .await
     }

@@ -8,7 +8,7 @@
 //! - [`schema`]: table definitions and row/key structs.
 //! - [`codes`]: enums stored as `u8` codes.
 //! - [`migrations`]: the append-only migration list and its runner.
-//! - [`targets`], [`checks`], [`events`], [`settings`]: the operations on those
+//! - [`targets`], [`checks`], [`events`], [`overview`], [`settings`]: the operations on those
 //!   tables, as methods of [`Store`]. Each method is one read or one write
 //!   transaction.
 //!
@@ -18,6 +18,7 @@ pub mod checks;
 pub mod codes;
 pub mod events;
 pub mod migrations;
+pub mod overview;
 pub mod schema;
 pub mod settings;
 pub mod targets;
@@ -129,6 +130,10 @@ impl Store {
         self.run(migrations::schema_version).await
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the settings page (milestone 6) and tests"
+    )]
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         let key = key.to_owned();
         self.run(move |db| {

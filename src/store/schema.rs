@@ -139,7 +139,19 @@ pub struct EventV1 {
     pub target_id: Option<u32>,
     /// [`super::codes::EventKind`] code.
     pub kind: u8,
+    /// Human-readable text, always set. The structured fields below carry the same
+    /// information for the timeline page (milestone 5), so it never has to parse
+    /// this text.
     pub message: String,
+    /// State changes only: [`super::codes::SubjectKind`] code of the subject.
+    pub subject: Option<u8>,
+    /// State changes only: [`super::codes::SubjectState`] code before the change.
+    pub from_state: Option<u8>,
+    /// State changes only: [`super::codes::SubjectState`] code after the change.
+    pub to_state: Option<u8>,
+    /// State changes only: [`super::codes::FailureReason`] code that caused it;
+    /// `None` for a recovery.
+    pub reason: Option<u8>,
 }
 
 /// `notifications_v1`: notification id → message and per-channel delivery status.
