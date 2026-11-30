@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Acceptance checks for the pingwin image (SOW section 8). Needs docker and bash
-# (Linux, macOS, WSL, git bash). Usage:
+# with GNU date (Linux, WSL, git bash). Usage:
 #   scripts/acceptance.sh                 # builds the image, then runs all checks
 #   SKIP_BUILD=1 IMAGE=pingwin:ci scripts/acceptance.sh
 # Variables: IMAGE (default pingwin:acceptance), PROBE_IP (default 1.1.1.1; use
 # your gateway IP when offline), IDLE_SECS (default 120).
-set -u
+set -u -o pipefail
 IMAGE=${IMAGE:-pingwin:acceptance}
 PROBE_IP=${PROBE_IP:-1.1.1.1}
 IDLE_SECS=${IDLE_SECS:-120}
@@ -19,7 +19,7 @@ fails=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1; docker volume rm "$VOL" >/dev/null 2>&1; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 cleanup
 
 [ "${SKIP_BUILD:-0}" = 1 ] || docker build -t "$IMAGE" . || { echo "build failed"; exit 1; }
@@ -39,7 +39,9 @@ out=$(docker run --rm "${hardened[@]}" --sysctl 'net.ipv4.ping_group_range=1 0' 
 echo "$out"
 if [ $rc -ne 0 ] && echo "$out" | grep -q 'net.ipv4.ping_group_range'; then pass "fails with a ping_group_range message"; else fail "expected failure naming ping_group_range (exit $rc)"; fi
 
-echo "== 3. image size under 30 MB"
+echo "== 3. image size under 30 MB, non-root user 10001:10001"
+user=$(docker image inspect "$IMAGE" --format '{{.Config.User}}')
+if [ "$user" = 10001:10001 ]; then pass "image user $user"; else fail "image user is '$user'"; fi
 bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
 echo "image size: $bytes bytes"
 if [ "$bytes" -lt $((30 * 1000 * 1000)) ]; then pass "size $bytes bytes"; else fail "size $bytes bytes"; fi
@@ -50,7 +52,7 @@ KEY1=$(docker run --rm "$IMAGE" gen-key)
 KEY2=$(docker run --rm "$IMAGE" gen-key)
 HASH=$(echo 'acceptance-password' | docker run --rm -i "$IMAGE" hash-password | tail -n 1)
 i=1
-for ip in 1.1.1.1 8.8.8.8 9.9.9.9; do
+for ip in "$PROBE_IP" 8.8.8.8 9.9.9.9; do
   docker run --rm -v "$VOL:/data" "${hardened[@]}" "$IMAGE" target add --name "t$i" --host "$ip" >/dev/null || fail "target add $ip"
   i=$((i + 1))
 done

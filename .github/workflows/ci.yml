@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup target add x86_64-unknown-linux-musl
-      - run: sudo apt-get install -y musl-tools
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: true
@@ -58,6 +58,7 @@ jobs:
           name: pingwin-musl
           path: target/x86_64-unknown-linux-musl/release/pingwin
           if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   # Pull requests: package the prebuilt binary (seconds), then smoke test it.
@@ -88,10 +89,39 @@ jobs:
           docker run --rm pingwin:ci gen-key
           docker image ls pingwin:ci
 
-  # master: the real release build from source, with the release profile.
+  # Decides whether a pull request touches anything that affects the Dockerfile's
+  # from-source build stage. Plain git, no third-party action.
+  docker-changes:
+    name: docker-related changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          echo "$files"
+          if echo "$files" | grep -qE '^(Dockerfile|\.dockerignore|Cargo\.toml|Cargo\.lock|build\.rs|rust-toolchain\.toml)$'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The real from-source build with the release profile. Always on master; on pull
+  # requests only when a file that affects the build stage changed (see above), so
+  # the Dockerfile's build stage is still exercised before merge.
+  # Cache: master reads and writes the docker-release scope. PRs read it (warm
+  # layers from master) but never write it, so a PR cannot poison master's cache.
   docker:
-    name: docker build
-    if: github.event_name != 'pull_request'
+    name: docker build (from source)
+    needs: docker-changes
+    if: >-
+      always() && (github.event_name != 'pull_request'
+      || needs.docker-changes.outputs.changed == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -103,7 +133,7 @@ jobs:
           load: true
           tags: pingwin:ci
           cache-from: type=gha,scope=docker-release
-          cache-to: type=gha,mode=max,scope=docker-release
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=docker-release' || '' }}
       - name: Smoke test and image size
         run: |
           docker run --rm pingwin:ci --version

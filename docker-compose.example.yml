@@ -6,7 +6,10 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
+      # LAN access: publish on all interfaces. Behind a reverse proxy on this host,
+      # prefer the loopback-only mapping below so only the proxy can reach pingwin.
       - "8080:8080"
+      # - "127.0.0.1:8080:8080"
     volumes:
       - pingwin-data:/data       # the database; the only writable path
     # Unprivileged ICMP (DGRAM) sockets: no NET_RAW needed, only this sysctl.

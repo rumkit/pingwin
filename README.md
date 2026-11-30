@@ -652,7 +652,7 @@ The `notify-config` and `notify-test` commands are described in
 
 ## Acceptance
 
-`scripts/acceptance.sh` (bash: Linux, macOS, WSL or git bash, with Docker) builds
+`scripts/acceptance.sh` (bash with GNU date: Linux, WSL or git bash, with Docker) builds
 the image and checks the deliverables:
 
 1. `probe` gets ping replies with only the sysctl, as non-root, with
@@ -661,6 +661,10 @@ the image and checks the deliverables:
 3. The image is under 30 MB.
 4. `serve` with three targets turns healthy, uses under 50 MB after about two
    minutes idle, and `docker stop` takes under 2 seconds.
+
+The script also asserts the image runs as `10001:10001`. It covers the
+image-level items of SOW §8 only. Still manual or pending: the UI items (M6/M7),
+the Degraded/Offline to Telegram flow, the email failover, and "Send test".
 
 ```sh
 scripts/acceptance.sh                                # build and check
@@ -696,8 +700,10 @@ requests the musl binary is built in its own job (warm cargo cache) and the
 Docker job only packages it (`docker build --target package-prebuilt`, binary
 at `prebuilt/pingwin`), which takes seconds. On master Docker builds the
 release image from source (full LTO). A plain `docker build .` always builds
-from source. A newer push to a PR cancels
-that PR's older run; runs on master are never cancelled.
+from source. A PR that changes `Dockerfile`, `.dockerignore`, `Cargo.toml`,
+`Cargo.lock`, `build.rs` or `rust-toolchain.toml` also runs that full
+from-source build. A newer push to a PR cancels that PR's older run; runs on
+master are never cancelled.
 
 ## Design decisions
 
@@ -719,14 +725,22 @@ that PR's older run; runs on master are never cancelled.
   a static binary needs no cross-compilation tooling. The tag is pinned exactly,
   and `rust-toolchain.toml` is not copied into the build stage, so the image's
   toolchain is used instead of rustup downloading the latest `stable`.
-- **PR Docker builds use a faster profile.** The Dockerfile takes
-  `CARGO_PROFILE_RELEASE_LTO` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` build args,
-  defaulting to the full release settings (`true` / `1`), so a plain `docker build .`
-  is the real release binary. On pull requests CI passes `off` / `16`: that build only
-  proves the image builds and starts, and it is much quicker. Pushes to master build
-  and smoke-test the real release artifact. The two modes use separate GitHub Actions
-  cache scopes. CI also cancels a PR's superseded runs (never runs on master) and runs
-  the check and docker jobs in parallel.
+- **PR Docker builds package a prebuilt binary.** A separate `musl` job builds the
+  static binary with a fast profile (`lto=off`, 16 codegen units) on a warm cargo
+  cache. It also runs on master to keep that cache warm, since a PR can read
+  master's cache but not other PRs'. On pull requests the `docker-pr` job downloads
+  that artifact and builds `--target package-prebuilt`, which only copies the binary
+  into the shared `runtime-base` layout (the `data` stage, based on alpine, prepares
+  the `/data` directory). Master always runs the full from-source Docker build with
+  the release profile and smoke-tests the real artifact. A PR that touches the
+  Dockerfile, `.dockerignore`, `Cargo.toml`, `Cargo.lock`, `build.rs` or
+  `rust-toolchain.toml` also runs that from-source build, reading master's
+  `docker-release` cache without writing it. Note the difference in toolchains: PR
+  binaries are built with the Ubuntu runner's stable Rust plus `musl-gcc`, while
+  release builds use the pinned `rust:1.100.0-alpine` image. The Dockerfile's
+  `CARGO_PROFILE_RELEASE_*` build args remain only as manual knobs (default: full
+  release settings); CI no longer passes them. CI also cancels a PR's superseded runs
+  (never runs on master) and runs the jobs in parallel.
 - **Storage is redb, not SQLite** (deviation from the original spec). Access
   patterns are simple (a target's history over a time range, small config
   tables, no joins), so an embedded key-value store is enough, and redb is pure
