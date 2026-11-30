@@ -15,7 +15,7 @@ use clap::{Args, Subcommand};
 use crate::config;
 use crate::scheduler::{Clock, SystemClock};
 use crate::state::Status;
-use crate::store::codes::{ProbeOutcome, SubjectKind, Trigger};
+use crate::store::codes::{ProbeOutcome, SubjectKind};
 use crate::store::schema::TargetV1;
 use crate::store::{ProbeEntry, Store, Target};
 
@@ -217,22 +217,13 @@ pub async fn history(args: HistoryArgs) -> anyhow::Result<()> {
         println!(
             "{}  {}",
             format_utc(check.started_ms),
-            trigger_label(check.trigger)
+            check.trigger.label()
         );
         for probe in probes {
             println!("  {}", format_probe(&probe));
         }
     }
     Ok(())
-}
-
-fn trigger_label(trigger: Trigger) -> &'static str {
-    match trigger {
-        Trigger::Scheduled => "scheduled",
-        Trigger::Retry => "retry",
-        Trigger::Manual => "manual",
-        Trigger::Unknown(_) => "unknown",
-    }
 }
 
 /// One probe on one line: `ssh    failure  refused             12 ms`.

@@ -13,6 +13,11 @@ use crate::state::Policy;
 pub const RETRY_DELAY_SECS: &str = "retry_delay_secs";
 pub const RETRY_COUNT: &str = "retry_count";
 pub const SERVICE_TIMEOUT_SECS: &str = "service_timeout_secs";
+pub const RETENTION_DAYS: &str = "retention_days";
+
+/// Default and allowed range of `retention_days` (SOW §4.7: default 365).
+pub const DEFAULT_RETENTION_DAYS: u32 = 365;
+pub const RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=3650;
 
 /// The global settings the scheduler needs, with defaults for anything unset or
 /// unparsable (SOW §4.3, §4.2).
@@ -24,6 +29,9 @@ pub struct Settings {
     pub retry_count: u8,
     /// Timeout of one SSH/HTTPS probe. Default 5 s, at most 60 s.
     pub service_timeout: ServiceTimeout,
+    /// History older than this many days is deleted by the daily retention job.
+    /// Default 365, valid 1..=3650.
+    pub retention_days: u32,
 }
 
 impl Default for Settings {
@@ -32,6 +40,7 @@ impl Default for Settings {
             retry_delay: Duration::from_secs(3 * 60),
             retry_count: 1,
             service_timeout: ServiceTimeout::default(),
+            retention_days: DEFAULT_RETENTION_DAYS,
         }
     }
 }
@@ -65,7 +74,21 @@ impl Settings {
             .map(|s| Duration::from_secs(s).clamp(Duration::from_secs(1), MAX_SERVICE_TIMEOUT))
             .and_then(|d| ServiceTimeout::new(d).ok())
             .unwrap_or(defaults.service_timeout);
+        // Unlike the timeout, retention is not clamped: a typo such as 0 or 36500
+        // would silently delete everything or keep everything, so an out-of-range
+        // value is ignored (with a warning) and the default applies.
+        let retention_days = parse(RETENTION_DAYS)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| {
+                let ok = RETENTION_DAYS_RANGE.contains(n);
+                if !ok {
+                    tracing::warn!(value = n, "retention_days out of range 1..=3650, ignoring");
+                }
+                ok
+            })
+            .unwrap_or(defaults.retention_days);
         Self {
+            retention_days,
             retry_delay: parse(RETRY_DELAY_SECS).map_or(defaults.retry_delay, Duration::from_secs),
             retry_count: parse(RETRY_COUNT)
                 .map_or(defaults.retry_count, |n| u8::try_from(n).unwrap_or(u8::MAX)),
@@ -83,7 +106,12 @@ impl Store {
             let txn = db.begin_read()?;
             let table = txn.open_table(SETTINGS_V1)?;
             let mut raw = HashMap::new();
-            for key in [RETRY_DELAY_SECS, RETRY_COUNT, SERVICE_TIMEOUT_SECS] {
+            for key in [
+                RETRY_DELAY_SECS,
+                RETRY_COUNT,
+                SERVICE_TIMEOUT_SECS,
+                RETENTION_DAYS,
+            ] {
                 if let Some(value) = table.get(key)? {
                     raw.insert(key, value.value().to_owned());
                 }
@@ -121,6 +149,20 @@ mod tests {
         assert_eq!(s.retry_delay, Duration::from_secs(60));
         assert_eq!(s.retry_count, 3);
         assert_eq!(s.service_timeout.get(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn retention_days_default_and_validation() {
+        assert_eq!(settings(&[]).retention_days, 365);
+        assert_eq!(settings(&[(RETENTION_DAYS, "30")]).retention_days, 30);
+        assert_eq!(settings(&[(RETENTION_DAYS, "3650")]).retention_days, 3650);
+        for bad in ["0", "3651", "-5", "soon"] {
+            assert_eq!(
+                settings(&[(RETENTION_DAYS, bad)]).retention_days,
+                365,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ pub struct EventEntry {
     pub reason: Option<FailureReason>,
 }
 
-fn entry(key: EventKeyV1, row: EventV1) -> EventEntry {
+pub(super) fn entry(key: EventKeyV1, row: EventV1) -> EventEntry {
     EventEntry {
         time_ms: key.time_ms,
         seq: key.seq,
@@ -75,7 +75,7 @@ fn entry(key: EventKeyV1, row: EventV1) -> EventEntry {
     }
 }
 
-fn time_range(from_ms: i64, to_ms: i64) -> std::ops::RangeInclusive<EventKeyV1> {
+pub(super) fn time_range(from_ms: i64, to_ms: i64) -> std::ops::RangeInclusive<EventKeyV1> {
     EventKeyV1 {
         time_ms: from_ms,
         seq: 0,

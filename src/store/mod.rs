@@ -20,6 +20,8 @@ pub mod events;
 pub mod migrations;
 pub mod notifications;
 pub mod overview;
+pub mod paging;
+pub mod prune;
 pub mod schema;
 pub mod settings;
 pub mod targets;
@@ -102,6 +104,8 @@ impl From<redb::DatabaseError> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
+    /// Where the file lives (to report its size around a compaction).
+    path: PathBuf,
 }
 
 impl Store {
@@ -113,7 +117,10 @@ impl Store {
 
     fn open_with(path: &Path, migrations: &[migrations::Migration]) -> Result<Self, StoreError> {
         let db = migrations::open_and_migrate(path, migrations)?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            path: path.to_owned(),
+        })
     }
 
     /// Run blocking database code on tokio's blocking pool and await its result.

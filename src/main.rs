@@ -7,15 +7,21 @@ mod admin;
 mod commands;
 mod config;
 mod crypto;
+mod dump;
+#[allow(dead_code, reason = "the web route wraps it in the web milestone")]
+mod export;
 mod logging;
 // The wired parts are used by `serve`; the rest of the notifier API (queue view, test
 // sends, settings forms) is for the dashboard (milestone 6).
 #[allow(dead_code, reason = "notifier API for the dashboard (milestone 6)")]
 mod notify;
 mod probe;
+mod retention;
 mod scheduler;
 mod state;
 mod store;
+#[cfg(test)]
+mod test_seed;
 mod web;
 
 use std::sync::Arc;
@@ -67,6 +73,10 @@ enum Command {
     Target(admin::TargetCommand),
     /// Show the recent checks of a target (temporary; `serve` must be stopped).
     History(admin::HistoryArgs),
+    /// Write targets, probe results, events and notifications to CSV files.
+    ///
+    /// Opens the database directly, so `serve` must be stopped.
+    Dump(dump::DumpArgs),
 }
 
 #[tokio::main]
@@ -88,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Target(command) => admin::target(command).await,
         Command::History(args) => admin::history(args).await,
+        Command::Dump(args) => dump::run(args).await,
         Command::Probe(args) => {
             if !commands::probe(args).await? {
                 std::process::exit(1);
@@ -135,9 +146,20 @@ async fn run_server() -> anyhow::Result<()> {
     let db_path = config.db_path();
     // Opening runs the migrations, which is blocking file I/O: keep it off the
     // async worker threads.
-    let store = tokio::task::spawn_blocking(move || Store::open(&db_path))
-        .await?
-        .with_context(|| format!("cannot open database in {}", config.data_dir.display()))?;
+    // At this point the store is the only handle to the database, which is what
+    // redb's compaction needs (see `retention`): compact now if the last retention
+    // run asked for it.
+    let store = tokio::task::spawn_blocking(move || {
+        let mut store = Store::open(&db_path)?;
+        let compacted = store.compact_if_requested()?;
+        Ok::<_, store::StoreError>((store, compacted))
+    })
+    .await?
+    .with_context(|| format!("cannot open database in {}", config.data_dir.display()))?;
+    let (store, compacted) = store;
+    if let Some((before, after)) = compacted {
+        tracing::info!(before, after, "database file compacted");
+    }
     tracing::info!(
         schema_version = store.schema_version().await?,
         "database ready"
@@ -159,6 +181,14 @@ async fn run_server() -> anyhow::Result<()> {
     })
     .await?;
     let scheduler_handle = scheduler.handle();
+    // Daily deletion of history older than `retention_days`.
+    let retention = retention::spawn(
+        store.clone(),
+        Arc::new(scheduler::SystemClock),
+        retention::FIRST_RUN_DELAY,
+        retention::RUN_PERIOD,
+        retention::Options::default(),
+    );
 
     let served = web::serve(
         &config,
@@ -172,6 +202,7 @@ async fn run_server() -> anyhow::Result<()> {
     // dropped with it), then let the consumer finish the alerts already handed over,
     // then stop the background task.
     scheduler.shutdown().await;
+    retention.shutdown().await;
     consumer.drain(NOTIFY_DRAIN_TIMEOUT).await;
     background.abort();
     served?;
