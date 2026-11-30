@@ -20,6 +20,14 @@
 //! | `cert_valid` | `true` / `false` (https only) |
 //! | `http_status` | https with GET only |
 //!
+//! # Spreadsheet formulas
+//! A free-text cell that starts with `=`, `+`, `-` or `@` would be run as a formula
+//! by Excel and friends (CSV injection; a probe `detail` can contain text from a
+//! remote server). The text columns (`target`, `detail`, and in `pingwin dump` the
+//! other free-text columns) therefore get a single quote `'` in front of such a
+//! value (see [`csv_text`]). Numeric columns are never touched, so `-` in
+//! `ping_rtts` stays as it is.
+//!
 //! Quoting is done by the `csv` crate (pure Rust): fields with commas, quotes or
 //! line breaks are quoted and quotes doubled, so `detail` is safe to put anywhere.
 //!
@@ -97,6 +105,16 @@ pub fn csv_writer<W: Write>(out: W) -> csv::Writer<W> {
         .from_writer(out)
 }
 
+/// A free-text cell made safe for spreadsheets: a value starting with `=`, `+`,
+/// `-` or `@` gets a `'` in front, so it is shown as text and never evaluated.
+pub fn csv_text(text: &str) -> String {
+    if text.starts_with(['=', '+', '-', '@']) {
+        format!("'{text}")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// The CSV records of one run: one per probe result, in subject order.
 pub fn run_records(target_name: &str, run: &RunEntry, tz: &TimeZone) -> Vec<[String; 13]> {
     let (check, probes) = run;
@@ -115,14 +133,14 @@ pub fn run_records(target_name: &str, run: &RunEntry, tz: &TimeZone) -> Vec<[Str
             [
                 utc.clone(),
                 local.clone(),
-                target_name.to_owned(),
+                csv_text(target_name),
                 check.trigger.label().to_owned(),
                 probe.kind.label().to_owned(),
                 ProbeOutcome::from_code(row.outcome).label().to_owned(),
                 row.failure
                     .map(|code| FailureReason::from_code(code).label().to_owned())
                     .unwrap_or_default(),
-                row.detail.clone().unwrap_or_default(),
+                csv_text(row.detail.as_deref().unwrap_or_default()),
                 opt(row.rtt_ms),
                 opt(row.tls_handshake_ms),
                 rtts,
@@ -204,6 +222,15 @@ impl RunsCsv {
     /// The next chunk of CSV bytes (header first, then one chunk per page of runs),
     /// or `None` when everything was produced. A target without runs in the range
     /// yields just the header.
+    ///
+    /// # For the web layer
+    /// An error can come at any chunk, and once the response headers are sent the
+    /// status code can no longer change. So the handler must
+    /// 1. **fetch the first chunk before sending the response headers**: a
+    ///    database error at the start then becomes a proper 500 response, and
+    /// 2. turn any **later error into a stream error** (an `Err` item in the body
+    ///    stream) so the connection is aborted. Never end the body cleanly after
+    ///    an error: the client would take a truncated file for a complete one.
     pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ExportError> {
         while !self.done {
             let page = self
@@ -392,6 +419,41 @@ mod tests {
         let rows = parse(&text);
         assert_eq!(rows[1][7], nasty);
         assert!(rows.iter().all(|r| r.len() == RUN_HEADER.len()));
+    }
+
+    #[test]
+    fn formula_prefixes_are_neutralised() {
+        for bad in ["=1+1", "+1", "-1", "@SUM(A1)"] {
+            assert_eq!(csv_text(bad), format!("'{bad}"));
+        }
+        for fine in ["", "web", "a=b", "'=x", " =x"] {
+            assert_eq!(csv_text(fine), fine);
+        }
+    }
+
+    #[tokio::test]
+    async fn formulas_in_target_and_detail_are_quoted_but_numbers_are_not() {
+        let (_dir, store) = open();
+        let t = target(&store, "-web").await;
+        seed_run_with(&store, t.id, NOW_MS, Some("=HYPERLINK(\"x\")")).await;
+        let mut out = Vec::new();
+        RunsCsv::new(
+            store.clone(),
+            t.id,
+            t.row.name.clone(),
+            0,
+            i64::MAX,
+            TimeZone::UTC,
+        )
+        .write_to(&mut out)
+        .await
+        .unwrap();
+        let rows = parse(&String::from_utf8(out).unwrap());
+        assert_eq!(rows[1][2], "'-web");
+        assert_eq!(rows[1][7], "'=HYPERLINK(\"x\")");
+        // Numeric columns and the `-` of a lost echo stay as they are.
+        assert_eq!(rows[1][8], "5");
+        assert_eq!(rows[1][10], "5");
     }
 
     #[tokio::test]

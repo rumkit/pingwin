@@ -6,8 +6,16 @@
 //! [`admin::open_store`], which turns a locked file into the "database in use,
 //! stop `serve` first" message.
 //!
-//! Files written into the output directory (created if missing, existing files of
-//! the same names are overwritten):
+//! Files written into the output directory (created if missing). **Existing files
+//! of the same names are replaced.** Each file is written as `<name>.tmp` and the
+//! four are renamed into place only after everything was written, so an error in
+//! the middle never leaves a mix of old and new files (the `.tmp` files are
+//! removed then). The database must already exist: a missing file is an error,
+//! no empty one is created.
+//!
+//! Free-text cells starting with `=`, `+`, `-` or `@` get a `'` in front, like in
+//! the runs export (see [`crate::export`]).
+//!
 //!
 //! - `targets.csv`: the targets and their configuration.
 //! - `runs.csv`: every probe result, same columns as the dashboard's CSV export
@@ -33,7 +41,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use crate::admin;
-use crate::export::{self, RunsCsv, csv_writer, format_local, format_utc};
+use crate::export::{self, RunsCsv, csv_text, csv_writer, format_local, format_utc};
 use crate::notify::config::load_display_tz;
 use crate::store::{Store, Target};
 
@@ -101,7 +109,12 @@ pub struct Summary {
 
 /// `pingwin dump`
 pub async fn run(args: DumpArgs) -> anyhow::Result<()> {
-    let store = admin::open_store(false).await?;
+    run_in(args, admin::data_dir()).await
+}
+
+/// [`run`] for the database in `data_dir`.
+async fn run_in(args: DumpArgs, data_dir: PathBuf) -> anyhow::Result<()> {
+    let store = admin::open_existing_store_in(data_dir).await?;
     let tz = load_display_tz(&store).await;
     let from = args.from.unwrap_or(i64::MIN);
     let to = args.to.unwrap_or(i64::MAX);
@@ -120,8 +133,15 @@ pub async fn run(args: DumpArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+const FILES: [&str; 4] = ["targets.csv", "runs.csv", "events.csv", "notifications.csv"];
+
+fn tmp_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.tmp"))
+}
+
 /// Write the four files into `dir`. Times are Unix milliseconds, both bounds
-/// inclusive.
+/// inclusive. Files are written under a `.tmp` name and renamed at the end; on an
+/// error the `.tmp` files are removed and existing dump files stay as they were.
 pub async fn dump_to(
     store: &Store,
     dir: &Path,
@@ -131,20 +151,37 @@ pub async fn dump_to(
     tz: &TimeZone,
 ) -> anyhow::Result<Summary> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-
-    let all_targets = store.list_targets().await?;
-    let targets: Vec<Target> = match only_target {
-        Some(name) => {
-            let found: Vec<_> = all_targets
-                .iter()
-                .filter(|t| t.row.name.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect();
-            if found.is_empty() {
-                bail!("no target named \"{name}\"");
-            }
-            found
+    let result = write_files(store, dir, from_ms, to_ms, only_target, tz).await;
+    if result.is_err() {
+        for name in FILES {
+            // Best effort: the file may not exist yet.
+            let _ = std::fs::remove_file(tmp_path(dir, name));
         }
+        return result;
+    }
+    for name in FILES {
+        let from = tmp_path(dir, name);
+        let to = dir.join(name);
+        std::fs::rename(&from, &to).with_context(|| format!("cannot write {}", to.display()))?;
+    }
+    result
+}
+
+async fn write_files(
+    store: &Store,
+    dir: &Path,
+    from_ms: i64,
+    to_ms: i64,
+    only_target: Option<&str>,
+    tz: &TimeZone,
+) -> anyhow::Result<Summary> {
+    let all_targets = store.list_targets().await?;
+    // Looked up like target names are made unique (trimmed, case-insensitive).
+    let targets: Vec<Target> = match only_target {
+        Some(name) => match store.get_target_by_name(name).await? {
+            Some(target) => vec![target],
+            None => bail!("no target named \"{name}\""),
+        },
         None => all_targets.clone(),
     };
     let name_of = |id: Option<u32>| -> String {
@@ -159,7 +196,7 @@ pub async fn dump_to(
 
     let mut summary = Summary::default();
     let create = |name: &str| -> anyhow::Result<BufWriter<File>> {
-        let path = dir.join(name);
+        let path = tmp_path(dir, name);
         let file =
             File::create(&path).with_context(|| format!("cannot write {}", path.display()))?;
         Ok(BufWriter::new(file))
@@ -187,13 +224,13 @@ pub async fn dump_to(
             let r = &t.row;
             w.write_record([
                 t.id.to_string(),
-                r.name.clone(),
-                r.host.clone(),
+                csv_text(&r.name),
+                csv_text(&r.host),
                 r.enabled.to_string(),
                 r.interval_secs.to_string(),
                 opt(r.ssh_port),
                 opt(r.https_port),
-                r.https_sni.clone().unwrap_or_default(),
+                csv_text(r.https_sni.as_deref().unwrap_or_default()),
                 r.https_get.to_string(),
                 opt(r.retry_delay_secs),
                 opt(r.retry_count),
@@ -264,7 +301,7 @@ pub async fn dump_to(
                 w.write_record([
                     format_utc(e.time_ms),
                     format_local(e.time_ms, tz),
-                    name_of(e.target_id),
+                    csv_text(&name_of(e.target_id)),
                     e.kind.label().to_owned(),
                     e.subject.map(|s| s.label().to_owned()).unwrap_or_default(),
                     e.from_state
@@ -272,7 +309,7 @@ pub async fn dump_to(
                         .unwrap_or_default(),
                     e.to_state.map(|s| s.label().to_owned()).unwrap_or_default(),
                     e.reason.map(|r| r.label().to_owned()).unwrap_or_default(),
-                    e.message.clone(),
+                    csv_text(&e.message),
                 ])?;
                 summary.events += 1;
             }
@@ -315,8 +352,8 @@ pub async fn dump_to(
                     n.telegram_attempts.to_string(),
                     n.email_attempts.to_string(),
                     n.delivered_ms.map(format_utc).unwrap_or_default(),
-                    n.last_error.clone().unwrap_or_default(),
-                    n.message.clone(),
+                    csv_text(n.last_error.as_deref().unwrap_or_default()),
+                    csv_text(&n.message),
                 ])?;
                 summary.notifications += 1;
             }
@@ -334,7 +371,6 @@ fn opt<T: ToString>(value: Option<T>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::StoreError;
     use crate::store::codes::{ChannelStatus, SubjectKind};
     use crate::test_seed::*;
 
@@ -458,14 +494,133 @@ mod tests {
         assert!(parse_from("yesterday").is_err());
     }
 
-    #[test]
-    fn locked_database_gives_the_clear_message() {
+    fn args(out: PathBuf) -> DumpArgs {
+        DumpArgs {
+            out,
+            from: None,
+            to: None,
+            target: None,
+        }
+    }
+
+    /// Through the real entry point, with a `serve`-like process holding the file.
+    #[tokio::test]
+    async fn locked_database_gives_the_clear_message() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pingwin.redb");
         let _serving = Store::open(&path).unwrap();
-        let err = Store::open(&path).err().unwrap();
-        assert!(matches!(err, StoreError::AlreadyOpen));
-        let text = err.to_string();
+        let out = tempfile::tempdir().unwrap();
+        let err = run_in(args(out.path().join("d")), dir.path().to_owned())
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
         assert!(text.contains("in use") && text.contains("serve"), "{text}");
+        assert!(!out.path().join("d").join("targets.csv").exists());
+    }
+
+    #[tokio::test]
+    async fn a_missing_database_is_an_error_and_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = run_in(args(out.path().to_owned()), dir.path().to_owned())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no database"), "{err}");
+        assert!(!dir.path().join("pingwin.redb").exists());
+    }
+
+    #[tokio::test]
+    async fn the_entry_point_dumps_an_existing_database() {
+        let (dir, store) = seeded().await;
+        drop(store);
+        let out = tempfile::tempdir().unwrap();
+        run_in(args(out.path().to_owned()), dir.path().to_owned())
+            .await
+            .unwrap();
+        assert_eq!(read(out.path(), "targets.csv").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn target_name_is_looked_up_like_uniqueness() {
+        let (_dir, store) = seeded().await;
+        let out = tempfile::tempdir().unwrap();
+        // Trimmed and case-insensitive.
+        let summary = dump_to(
+            &store,
+            out.path(),
+            i64::MIN,
+            i64::MAX,
+            Some("  Web "),
+            &TimeZone::UTC,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.targets, 1);
+    }
+
+    #[tokio::test]
+    async fn files_are_replaced_and_no_tmp_files_remain() {
+        let (_dir, store) = seeded().await;
+        let out = tempfile::tempdir().unwrap();
+        for name in FILES {
+            std::fs::write(out.path().join(name), "old").unwrap();
+        }
+        dump_to(&store, out.path(), i64::MIN, i64::MAX, None, &TimeZone::UTC)
+            .await
+            .unwrap();
+        assert_eq!(read(out.path(), "targets.csv")[0][0], "id");
+        let mut names: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["events.csv", "notifications.csv", "runs.csv", "targets.csv"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_dump_leaves_existing_files_alone() {
+        let (_dir, store) = seeded().await;
+        let out = tempfile::tempdir().unwrap();
+        for name in FILES {
+            std::fs::write(out.path().join(name), "old").unwrap();
+        }
+        // Unknown target: fails before anything is written.
+        let err = dump_to(
+            &store,
+            out.path(),
+            i64::MIN,
+            i64::MAX,
+            Some("nope"),
+            &TimeZone::UTC,
+        )
+        .await;
+        assert!(err.is_err());
+        // Make a later file impossible to create: a directory in the way of the tmp
+        // name of events.csv fails the dump after targets and runs were written.
+        std::fs::create_dir(out.path().join("events.csv.tmp")).unwrap();
+        let err = dump_to(&store, out.path(), i64::MIN, i64::MAX, None, &TimeZone::UTC).await;
+        assert!(err.is_err());
+        for name in FILES {
+            assert_eq!(
+                std::fs::read_to_string(out.path().join(name)).unwrap(),
+                "old"
+            );
+        }
+        assert!(!out.path().join("targets.csv.tmp").exists());
+        assert!(!out.path().join("runs.csv.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn formulas_in_free_text_are_quoted() {
+        let (_dir, store) = open();
+        target(&store, "=evil").await;
+        let out = tempfile::tempdir().unwrap();
+        dump_to(&store, out.path(), i64::MIN, i64::MAX, None, &TimeZone::UTC)
+            .await
+            .unwrap();
+        assert_eq!(read(out.path(), "targets.csv")[1][1], "'=evil");
     }
 }
