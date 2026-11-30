@@ -29,7 +29,7 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 
 use super::config::{keys, load_display_tz, validate_hhmm};
-use super::dispatch::{Notifier, NotifyError};
+use super::dispatch::{Channel, Notifier, NotifyError};
 use super::message::format_time_full;
 use crate::state::State;
 use crate::store::codes::{EventKind, SubjectKind};
@@ -164,6 +164,9 @@ impl Notifier {
         let text = render_summary(&summary, now, &tz);
         match self.send_telegram(&cfg, &text).await {
             Ok(()) => {
+                // A heartbeat that got through proves Telegram works again, so it ends
+                // an outage like any other successful send.
+                self.record_success(Channel::Telegram).await;
                 store.set_setting(LAST_SENT_KEY, &date).await?;
                 self.event(EventKind::NotificationSent, None, "heartbeat sent".into())
                     .await;
@@ -187,6 +190,8 @@ impl Notifier {
     pub fn spawn_background<S: SummarySource>(&self, source: S) -> tokio::task::JoinHandle<()> {
         let notifier = self.clone();
         tokio::spawn(async move {
+            // Right at startup: a wrong PINGWIN_ENCRYPTION_KEY should be in the log.
+            notifier.check_settings().await;
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             loop {
                 interval.tick().await;

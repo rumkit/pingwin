@@ -202,7 +202,8 @@ mod tests {
             created_ms: 1,
             telegram_status: tg.code(),
             email_status: email.code(),
-            attempts: 0,
+            telegram_attempts: 0,
+            email_attempts: 0,
             last_error: None,
             delivered_ms: None,
         }

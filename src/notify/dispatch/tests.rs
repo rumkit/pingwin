@@ -82,7 +82,8 @@ async fn fixture(tg_enabled: bool, email_enabled: bool) -> Fx {
         .unwrap();
     let clock = Arc::new(FakeClock(AtomicI64::new(T0)));
     let notifier = Notifier::with_clock(store.clone(), key(), clock.clone())
-        .with_telegram_base_url(&tg.uri(), Duration::ZERO);
+        .with_telegram_base_url(&tg.uri(), Duration::ZERO)
+        .with_flush_pace(Duration::ZERO);
     let fx = Fx {
         _dir: dir,
         store,
@@ -273,24 +274,19 @@ async fn telegram_recovery_flushes_queue_with_restored_message_first() {
 
     fx.clock.advance_secs(90);
     fx.notifier.tick().await.unwrap();
+    // The restored notice and both delayed messages fit into ONE Telegram message.
     let texts = fx.tg_texts().await;
-    assert_eq!(texts.len(), 3, "{texts:?}");
-    assert!(
-        texts[0].starts_with("Telegram restored after 2m"),
-        "{}",
-        texts[0]
-    );
-    assert!(texts[0].contains("unreachable since 2026-11-30 14:00 UTC"));
-    assert!(
-        texts[1].starts_with("[delayed (originally 2026-11-30 14:00 UTC)] alpha:"),
-        "{}",
-        texts[1]
-    );
-    assert!(
-        texts[2].starts_with("[delayed (originally 2026-11-30 14:00 UTC)] beta:"),
-        "{}",
-        texts[2]
-    );
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let text = &texts[0];
+    assert!(text.starts_with("Telegram restored after 2m"), "{text}");
+    assert!(text.contains("unreachable since 2026-11-30 14:00 UTC"));
+    let alpha = text
+        .find("[delayed (originally 2026-11-30 14:00 UTC)] alpha:")
+        .expect("alpha is marked delayed");
+    let beta = text
+        .find("[delayed (originally 2026-11-30 14:00 UTC)] beta:")
+        .expect("beta is marked delayed");
+    assert!(alpha < beta, "oldest first: {text}");
 
     for (_, row) in fx.rows().await {
         assert_eq!(row.telegram(), ChannelStatus::Delivered);
@@ -309,7 +305,7 @@ async fn telegram_recovery_flushes_queue_with_restored_message_first() {
 
     // A second tick has nothing left to do.
     fx.notifier.tick().await.unwrap();
-    assert_eq!(fx.tg_texts().await.len(), 3);
+    assert_eq!(fx.tg_texts().await.len(), 1);
 }
 
 #[tokio::test]
@@ -329,7 +325,7 @@ async fn failed_retry_backs_off_further() {
     // retry_now ignores the backoff clock.
     fx.tg_up().await;
     fx.notifier.retry_now().await.unwrap();
-    assert_eq!(fx.tg_texts().await.len(), 2); // restored + delayed message
+    assert_eq!(fx.tg_texts().await.len(), 1); // restored + delayed message, merged
     assert!(fx.notifier.status().await.unwrap().telegram.is_healthy());
 }
 
@@ -552,6 +548,22 @@ async fn wrong_encryption_key_does_not_lose_the_alert() {
     assert!(rows[0].1.is_open());
     let error = rows[0].1.last_error.clone().unwrap();
     assert!(error.contains("PINGWIN_ENCRYPTION_KEY"), "{error}");
+
+    // The dashboard sees the problem instead of a silently "healthy" channel.
+    let status = other.status().await.unwrap();
+    for view in [&status.telegram, &status.email] {
+        let e = view.config_error.as_deref().expect("config error is shown");
+        assert!(e.contains("PINGWIN_ENCRYPTION_KEY"), "{e}");
+        assert!(view.is_failing());
+    }
+    assert!(status.both_failing);
+    // The right key shows no error.
+    let ok = fx.notifier.status().await.unwrap();
+    assert!(ok.telegram.config_error.is_none() && ok.email.config_error.is_none());
+    // The startup check reports it (and logs a warning).
+    let problems = other.check_settings().await;
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(fx.notifier.check_settings().await.is_empty());
 }
 
 // ----------------------------------------------------------------- secrets
@@ -609,6 +621,12 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
     log::set_max_level(log::LevelFilter::Trace);
 
     let fx = fixture(true, true).await;
+    // Tracing decides per call site (and caches) whether anyone listens. Until the
+    // first scoped subscriber exists, a call site first reached by a parallel test
+    // thread is cached as "nobody listens". Once ours is registered, one more
+    // rebuild repairs everything registered in the meantime, and later call sites
+    // are evaluated against all subscribers.
+    tracing::callsite::rebuild_interest_cache();
 
     // 1. Telegram failures of several kinds, plus an email failure.
     fx.tg_down().await;
@@ -641,6 +659,22 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
     fx.clock.advance_secs(61);
     fx.notifier.tick().await.unwrap();
 
+    // Parallel tests can still leave one call site cached as "nobody listens" (see the
+    // note above). If the notifier's retry warning is missing, repair the cache and
+    // provoke it again; the capture then keeps watching the new messages for leaks.
+    for _ in 0..5 {
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        if logged.contains("Telegram request failed, retrying once") {
+            break;
+        }
+        tracing::callsite::rebuild_interest_cache();
+        fx.tg_down().await;
+        let _ = fx
+            .notifier
+            .send_test(TestChannel::Telegram(tg_config(true)))
+            .await;
+    }
+
     // Everything we can observe, in one pile.
     let mut observed = vec![error, unauthorized];
     observed.push(String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
@@ -663,9 +697,14 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
         );
         assert!(!text.contains(SMTP_PASSWORD), "password leaked in: {text}");
     }
-    // Prove the capture works at all, so the assertions above mean something.
-    // (Whether the notifier's own warnings land in it can vary when other tests run in
-    // parallel: tracing caches per-callsite interest process-wide.)
+    // Prove the capture sees the notifier's OWN warnings, so a token leaking through
+    // tracing would have been caught above. (`rebuild_interest_cache` above makes this
+    // reliable even though other tests run in parallel.)
+    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("Telegram request failed, retrying once"),
+        "notifier warning missing from the capture: {logged}"
+    );
     tracing::warn!("capture canary");
     assert!(
         String::from_utf8(captured.0.lock().unwrap().clone())
@@ -771,4 +810,452 @@ async fn failed_heartbeat_is_not_failed_over_and_is_retried_later() {
     fx.clock.advance_secs(11 * 60);
     fx.notifier.heartbeat_tick(&source).await.unwrap();
     assert_eq!(fx.tg_texts().await.len(), 1);
+}
+
+// ------------------------------------------------- write-ahead queue (crash safety)
+
+fn ok_body() -> serde_json::Value {
+    serde_json::json!({"ok": true, "result": {"message_id": 1}})
+}
+
+fn pending_row(message: &str, created_ms: i64) -> NotificationV1 {
+    NotificationV1 {
+        message: message.into(),
+        created_ms,
+        telegram_status: ChannelStatus::Pending.code(),
+        email_status: ChannelStatus::NotUsed.code(),
+        telegram_attempts: 0,
+        email_attempts: 0,
+        last_error: None,
+        delivered_ms: None,
+    }
+}
+
+/// Simulates a crash in the middle of a send: Telegram hangs, we look at the store
+/// (the alert must already be queued), abort the task like a dying process would, and
+/// check that a restarted notifier delivers the alert.
+#[tokio::test]
+async fn alert_is_queued_before_sending_and_survives_a_crash() {
+    let fx = fixture(true, false).await;
+    fx.tg.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(ok_body())
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&fx.tg)
+        .await;
+
+    let notifier = fx.notifier.clone();
+    let change = fx.change("ie-node");
+    let task = tokio::spawn(async move { notifier.handle(change).await });
+    let mut rows = Vec::new();
+    for _ in 0..200 {
+        rows = fx.rows().await;
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(rows.len(), 1, "row must exist while the send is in flight");
+    assert_eq!(rows[0].1.telegram(), ChannelStatus::Pending);
+    assert!(rows[0].1.is_open());
+
+    // The "crash": the task and its in-flight send disappear.
+    task.abort();
+    let _ = task.await;
+    assert!(fx.rows().await[0].1.is_open());
+
+    // After the restart the retry task delivers it, marked as delayed.
+    fx.tg_up().await;
+    let restarted =
+        Notifier::with_clock(fx.store.clone(), key(), fx.clock.clone() as Arc<dyn Clock>)
+            .with_telegram_base_url(&fx.tg.uri(), Duration::ZERO)
+            .with_flush_pace(Duration::ZERO);
+    restarted.tick().await.unwrap();
+    // (The aborted request may still reach the mock after its reset; ignore it.)
+    let texts: Vec<_> = fx
+        .tg_texts()
+        .await
+        .into_iter()
+        .filter(|t| t.starts_with("[delayed (originally"))
+        .collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("ie-node"));
+    assert!(!fx.rows().await[0].1.is_open());
+}
+
+// ------------------------------------------------------- backlog flush behaviour
+
+#[test]
+fn merge_groups_fills_messages_up_to_the_limit() {
+    // limit 10, separator 2 characters
+    assert_eq!(merge_groups(&[], 10), Vec::<Vec<usize>>::new());
+    assert_eq!(merge_groups(&[4, 4], 10), vec![vec![0, 1]]);
+    assert_eq!(merge_groups(&[4, 5], 10), vec![vec![0], vec![1]]);
+    assert_eq!(
+        merge_groups(&[3, 3, 3, 3], 10),
+        vec![vec![0, 1], vec![2, 3]]
+    );
+    // An oversized part stands alone; the next one starts a new group.
+    assert_eq!(merge_groups(&[20, 1], 10), vec![vec![0], vec![1]]);
+}
+
+#[tokio::test]
+async fn large_backlog_is_merged_into_a_few_messages() {
+    let fx = fixture(true, false).await;
+    for i in 0..120 {
+        let text = format!("node-{i:03}: {}", "x".repeat(100));
+        fx.store
+            .insert_notification(pending_row(&text, T0 - 1000))
+            .await
+            .unwrap();
+    }
+    fx.notifier.tick().await.unwrap();
+    let texts = fx.tg_texts().await;
+    assert!(
+        (2..=6).contains(&texts.len()),
+        "120 messages should need only a handful of requests, got {}",
+        texts.len()
+    );
+    for t in &texts {
+        assert!(
+            t.chars().count() <= MAX_TEXT_CHARS,
+            "{} chars",
+            t.chars().count()
+        );
+    }
+    let all = texts.join("\n");
+    assert_eq!(all.matches("[delayed (originally ").count(), 120);
+    assert!(all.find("node-000").unwrap() < all.find("node-119").unwrap());
+    let rows = fx.store.recent_notifications(500).await.unwrap();
+    assert_eq!(rows.len(), 120);
+    for (_, row) in rows {
+        assert_eq!(row.telegram(), ChannelStatus::Delivered);
+        assert_eq!(row.telegram_attempts, 1);
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_mid_flush_is_not_an_outage() {
+    let fx = fixture(true, false).await;
+    fx.tg_down().await;
+    fx.notifier.handle(fx.change("alpha")).await.unwrap(); // outage starts
+    for i in 0..40 {
+        let text = format!("bulk-{i:02}: {}", "y".repeat(300));
+        fx.store
+            .insert_notification(pending_row(&text, T0))
+            .await
+            .unwrap();
+    }
+    // Telegram is back: first request fine, the second is rate limited for 1 s, then ok.
+    fx.tg.reset().await;
+    let ok = || ResponseTemplate::new(200).set_body_json(ok_body());
+    Mock::given(method("POST"))
+        .respond_with(ok())
+        .up_to_n_times(1)
+        .mount(&fx.tg)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
+            {"ok": false, "error_code": 429, "description": "Too Many Requests: retry after 1",
+             "parameters": {"retry_after": 1}}
+        )))
+        .up_to_n_times(1)
+        .mount(&fx.tg)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ok())
+        .mount(&fx.tg)
+        .await;
+
+    fx.clock.advance_secs(61);
+    fx.notifier.tick().await.unwrap();
+
+    let texts = fx.tg_texts().await;
+    let restored = texts
+        .iter()
+        .filter(|t| t.starts_with("Telegram restored"))
+        .count();
+    assert_eq!(restored, 1, "exactly one restored message: {texts:?}");
+    let events = fx.events().await;
+    let count = |kind| events.iter().filter(|(k, _)| *k == kind).count();
+    assert_eq!(count(EventKind::ChannelDown), 1, "only the original outage");
+    assert_eq!(count(EventKind::ChannelRestored), 1);
+    assert!(fx.notifier.status().await.unwrap().telegram.is_healthy());
+    for (_, row) in fx.rows().await {
+        assert_eq!(row.telegram(), ChannelStatus::Delivered);
+    }
+}
+
+#[tokio::test]
+async fn long_rate_limit_pauses_the_flush_and_continues_later() {
+    let fx = fixture(true, false).await;
+    for i in 0..40 {
+        let text = format!("bulk-{i:02}: {}", "z".repeat(300));
+        fx.store
+            .insert_notification(pending_row(&text, T0))
+            .await
+            .unwrap();
+    }
+    fx.tg.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+        .up_to_n_times(1)
+        .mount(&fx.tg)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
+            {"ok": false, "error_code": 429, "description": "Too Many Requests",
+             "parameters": {"retry_after": 3600}}
+        )))
+        .mount(&fx.tg)
+        .await;
+    fx.notifier.tick().await.unwrap();
+
+    // Not an outage: no unreachable state, no ChannelDown event, retry scheduled.
+    let status = fx.notifier.status().await.unwrap();
+    assert!(status.telegram.unreachable_since_ms.is_none());
+    assert_eq!(status.telegram.next_retry_ms, Some(T0 + 3_600_000));
+    assert!(status.telegram.queued > 0 && status.telegram.queued < 40);
+    assert!(
+        !fx.events()
+            .await
+            .iter()
+            .any(|(k, _)| *k == EventKind::ChannelDown)
+    );
+
+    // Before the pause ends nothing is sent; afterwards the rest follows, without a
+    // "restored" message.
+    let before = fx.tg_texts().await.len();
+    fx.notifier.tick().await.unwrap();
+    assert_eq!(fx.tg_texts().await.len(), before);
+    fx.clock.advance_secs(3601);
+    fx.tg_up().await;
+    fx.notifier.tick().await.unwrap();
+    let texts = fx.tg_texts().await;
+    assert!(texts.iter().all(|t| !t.starts_with("Telegram restored")));
+    assert_eq!(fx.notifier.status().await.unwrap().telegram.queued, 0);
+}
+
+#[tokio::test]
+async fn old_telegram_rows_expire_instead_of_being_resent() {
+    let fx = fixture(true, false).await;
+    let day = 24 * 3600 * 1000;
+    let old = fx
+        .store
+        .insert_notification(pending_row("ancient alert", T0 - 8 * day))
+        .await
+        .unwrap();
+    let fresh = fx
+        .store
+        .insert_notification(pending_row("recent alert", T0 - 6 * day))
+        .await
+        .unwrap();
+    fx.notifier.tick().await.unwrap();
+
+    let texts = fx.tg_texts().await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("recent alert"));
+    assert!(!texts[0].contains("ancient"));
+    let row = fx.store.get_notification(old).await.unwrap().unwrap();
+    assert_eq!(row.telegram(), ChannelStatus::Failed);
+    assert!(row.last_error.unwrap().contains("7 days"));
+    assert_eq!(
+        fx.store
+            .get_notification(fresh)
+            .await
+            .unwrap()
+            .unwrap()
+            .telegram(),
+        ChannelStatus::Delivered
+    );
+    assert!(
+        fx.events()
+            .await
+            .iter()
+            .any(|(k, m)| *k == EventKind::NotificationFailed && m.contains("expired")),
+    );
+}
+
+#[tokio::test]
+async fn expiry_also_runs_while_telegram_is_down() {
+    let fx = fixture(true, false).await;
+    fx.tg_down().await;
+    fx.notifier.handle(fx.change("alpha")).await.unwrap();
+    let old = fx
+        .store
+        .insert_notification(pending_row("ancient", T0 - 8 * 24 * 3600 * 1000))
+        .await
+        .unwrap();
+    fx.clock.advance_secs(10); // the retry is not due yet
+    fx.notifier.tick().await.unwrap();
+    assert_eq!(
+        fx.store
+            .get_notification(old)
+            .await
+            .unwrap()
+            .unwrap()
+            .telegram(),
+        ChannelStatus::Failed
+    );
+}
+
+// ------------------------------------------------------------ failover details
+
+#[tokio::test]
+async fn due_probe_uses_the_new_alert_and_then_flushes_the_backlog() {
+    let fx = fixture(true, true).await;
+    fx.tg_down().await;
+    fx.notifier.handle(fx.change("alpha")).await.unwrap();
+    assert_eq!(fx.smtp.messages().len(), 1);
+
+    // The 1 minute backoff has passed and Telegram is back. No tick runs: the next
+    // alert itself is the probe.
+    fx.clock.advance_secs(61);
+    fx.tg_up().await;
+    fx.notifier.handle(fx.change("beta")).await.unwrap();
+
+    let texts = fx.tg_texts().await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].starts_with("beta:"), "{}", texts[0]);
+    assert!(texts[1].starts_with("[delayed (originally"), "{}", texts[1]);
+    assert!(texts[1].contains("alpha:"));
+    assert_eq!(fx.smtp.messages().len(), 1, "beta did not need email");
+    for (_, row) in fx.rows().await {
+        assert_eq!(row.telegram(), ChannelStatus::Delivered);
+    }
+    assert!(fx.notifier.status().await.unwrap().telegram.is_healthy());
+}
+
+#[tokio::test]
+async fn failing_bookkeeping_does_not_stop_the_failover() {
+    use std::sync::atomic::Ordering;
+    let fx = fixture(true, true).await;
+    let faults = &fx.notifier.inner.faults;
+    faults.health_writes.store(true, Ordering::SeqCst);
+    faults.event_writes.store(true, Ordering::SeqCst);
+    fx.tg_down().await;
+    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+
+    // The email went out and the queue row is right, although neither the health
+    // state nor any event could be written.
+    assert_eq!(fx.smtp.messages().len(), 1);
+    let rows = fx.rows().await;
+    assert_eq!(rows[0].1.telegram(), ChannelStatus::Pending);
+    assert_eq!(rows[0].1.email(), ChannelStatus::Delivered);
+    assert!(fx.events().await.is_empty());
+}
+
+#[tokio::test]
+async fn stalling_smtp_server_times_out_and_stays_queued() {
+    let fx = fixture(false, true).await;
+    fx.smtp.set_behavior(Behavior::Silent);
+    let notifier =
+        Notifier::with_clock(fx.store.clone(), key(), fx.clock.clone() as Arc<dyn Clock>)
+            .with_smtp_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    notifier.handle(fx.change("ie-node")).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let rows = fx.rows().await;
+    assert_eq!(rows[0].1.email(), ChannelStatus::Pending);
+    assert_eq!(
+        rows[0].1.last_error.as_deref(),
+        Some("email: connection timed out")
+    );
+}
+
+#[tokio::test]
+async fn attempts_are_counted_per_channel_and_giving_up_is_an_event() {
+    let fx = fixture(true, true).await;
+    fx.tg_down().await;
+    fx.smtp.set_behavior(Behavior::RejectAuth);
+    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    let row = &fx.rows().await[0].1;
+    assert_eq!((row.telegram_attempts, row.email_attempts), (1, 1));
+
+    for _ in 0..(MAX_EMAIL_ATTEMPTS - 1) {
+        fx.notifier.retry_now().await.unwrap();
+    }
+    let row = &fx.rows().await[0].1;
+    assert_eq!(row.email_attempts, MAX_EMAIL_ATTEMPTS);
+    assert_eq!(row.email(), ChannelStatus::Failed);
+    assert_eq!(row.telegram_attempts, MAX_EMAIL_ATTEMPTS);
+    assert!(
+        fx.events()
+            .await
+            .iter()
+            .any(|(k, m)| *k == EventKind::NotificationFailed && m.contains("given up")),
+    );
+}
+
+#[tokio::test]
+async fn discards_are_logged_as_events() {
+    let fx = fixture(true, false).await;
+    fx.tg_down().await;
+    fx.notifier.handle(fx.change("a")).await.unwrap();
+    fx.notifier.handle(fx.change("b")).await.unwrap();
+    let id = fx.rows().await[0].0;
+    fx.notifier.discard(id).await.unwrap();
+    save_telegram(&fx.store, &key(), &tg_config(false))
+        .await
+        .unwrap();
+    fx.notifier.retry_now().await.unwrap();
+    let discards: Vec<_> = fx
+        .events()
+        .await
+        .into_iter()
+        .filter(|(k, _)| *k == EventKind::NotificationDiscarded)
+        .collect();
+    assert_eq!(discards.len(), 2, "{discards:?}");
+    assert!(discards[0].1.contains("by the owner"));
+    assert!(discards[1].1.contains("disabled"));
+}
+
+#[tokio::test]
+async fn successful_heartbeat_ends_a_telegram_outage() {
+    use crate::notify::config::keys;
+    let fx = fixture(true, true).await;
+    fx.tg_down().await;
+    fx.notifier.handle(fx.change("alpha")).await.unwrap();
+    assert!(
+        fx.notifier
+            .status()
+            .await
+            .unwrap()
+            .telegram
+            .unreachable_since_ms
+            .is_some()
+    );
+    fx.store
+        .set_setting(keys::HEARTBEAT_ENABLED, "true")
+        .await
+        .unwrap();
+    fx.store
+        .set_setting(keys::HEARTBEAT_TIME, "13:00")
+        .await
+        .unwrap();
+    fx.tg_up().await;
+    let source = FakeSource {
+        calls: Mutex::new(0),
+    };
+    fx.notifier.heartbeat_tick(&source).await.unwrap();
+    assert!(fx.notifier.status().await.unwrap().telegram.is_healthy());
+    assert!(
+        fx.events()
+            .await
+            .iter()
+            .any(|(k, _)| *k == EventKind::ChannelRestored)
+    );
+}
+
+#[test]
+fn health_reads_old_json_with_missing_fields() {
+    let h: Health = serde_json::from_str("{}").unwrap();
+    assert_eq!(h, Health::default());
+    let h: Health =
+        serde_json::from_str(r#"{"unreachable_since_ms": 5, "future_field": 1}"#).unwrap();
+    assert_eq!(h.unreachable_since_ms, Some(5));
+    assert_eq!(h.retry_attempt, 0);
 }

@@ -171,6 +171,9 @@ u8_codes! {
         ChannelRestored = 4,
         TestMessage = 5,
         TargetChanged = 6,
+        /// A queued notification was dropped without being delivered (owner action,
+        /// or its channel was disabled).
+        NotificationDiscarded = 7,
     }
 }
 
@@ -234,6 +237,7 @@ mod tests {
         assert_eq!(FailureReason::ResolveFailed.code(), 10);
         assert_eq!(Trigger::Manual.code(), 2);
         assert_eq!(EventKind::TargetChanged.code(), 6);
+        assert_eq!(EventKind::NotificationDiscarded.code(), 7);
         assert_eq!(ChannelStatus::NotUsed.code(), 4);
     }
 }

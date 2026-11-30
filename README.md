@@ -129,6 +129,11 @@ below) and can be enabled independently.
 
 ### Failover
 
+0. The message is written to the **persistent queue first** (write-ahead), then sent.
+   A crash in the middle of a send leaves it queued, and the background task delivers
+   it after the restart. Delivery is therefore **at-least-once**: a crash between a
+   successful send and the queue update can deliver one message twice, the second
+   time marked `delayed`. A duplicate is better than a lost alert.
 1. The message goes to Telegram first (10 s timeout, one retry for transient errors).
 2. If Telegram fails, the same message is sent by email **immediately**, with the
    note `Telegram unreachable since <time>: <error>` (the outage itself is a data
@@ -139,14 +144,34 @@ below) and can be enabled independently.
 4. A background task retries Telegram with backoff 1, 2, 4, 8, 16, then every 30
    minutes. When it works again it sends `Telegram restored after <duration>`,
    then every queued message prefixed `[delayed (originally <time>)]`, oldest
-   first, and writes an event.
+   first, and writes an event. The delayed messages are **merged** into as few
+   Telegram messages as fit in 4000 characters (each keeps its own marker) and sent
+   about one per second.
 5. If **both** channels fail, the message stays queued for both (email is retried
    on the same backoff) and the status reports `both_failing`, which the dashboard
    shows as a warning.
 
 While Telegram is marked unreachable, new alerts skip the Telegram attempt and go
 straight to email plus the queue; otherwise every alert would stall for up to 20 s
-for nothing. The background probe notices when Telegram is back.
+for nothing. When the backoff clock says a retry is due, the next new alert is used
+as the probe; otherwise the background probe notices when Telegram is back.
+
+**Rate limits (HTTP 429)** are not outages. Telegram's `retry_after` is honoured:
+short waits inside the request, longer ones by pausing the flush until then. No
+`ChannelDown` event is written and no second "restored" message is sent.
+
+**Expiry:** a message still waiting for Telegram after 7 days is marked `failed`
+(with an event) and not resent, so the queue stays bounded.
+
+**Wrong `PINGWIN_ENCRYPTION_KEY`:** a channel whose stored secrets cannot be
+decrypted shows `config_error` in the status, counts as failing for `both_failing`,
+and a warning is logged at startup.
+
+**Proxy:** a proxy is used only if one is configured explicitly. The Telegram client
+ignores `HTTPS_PROXY` / `ALL_PROXY` from the environment. Credentials in the proxy URL
+are never shown in logs, errors or `Debug` output.
+
+Sending is bounded: 15 s per SMTP step and 60 s for a whole email.
 
 Test messages ("Send test", "Test failover") go straight to one channel, bypass
 failover and the queue, and are logged as events.
@@ -348,7 +373,8 @@ cargo build --release --target x86_64-unknown-linux-musl
   milliseconds and converted only for display. Version: `jiff` 1.0.
 - **Secrets are encrypted with XChaCha20-Poly1305** (`chacha20poly1305` 0.11, pure
   Rust) using `PINGWIN_ENCRYPTION_KEY`. Each value gets a random 24-byte nonce and
-  is stored as `base64(nonce || ciphertext)` in the settings table. The settings
+  is stored as `v1:base64(nonce || ciphertext)` in the settings table; the `v1:`
+  prefix names the format so the key or scheme can be rotated later. The settings
   key it is stored under is authenticated as associated data, so a ciphertext
   copied to another row does not decrypt. A wrong key gives a clear error naming
   `PINGWIN_ENCRYPTION_KEY`. Why encrypt: the database file ends up in backups,
@@ -375,9 +401,9 @@ cargo build --release --target x86_64-unknown-linux-musl
   (`notify.telegram.health`, `notify.email.health`): unreachable since, last
   success, last error, retry attempt, next retry. One write per update; no schema
   change needed.
-- **While Telegram is marked unreachable, new alerts do not try it again**
-  (deviation from "try Telegram first, always"): it would delay every alert by up
-  to 20 s. The background task probes Telegram with backoff (1, 2, 4, ... capped at
+- **While Telegram is marked unreachable, new alerts do not try it again until its
+  retry is due** (deviation from "try Telegram first, always"): it would delay every
+  alert by up to 20 s. The background task probes Telegram with backoff (1, 2, 4, ... capped at
   30 min) and sends the "restored" message as that probe.
 - **Queued messages are delivered even if the email copy already arrived.** The
   queue exists to give the Telegram history; a queued message whose email was
