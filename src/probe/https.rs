@@ -107,7 +107,10 @@ pub async fn probe(host: &str, addr: IpAddr, spec: &HttpsSpec, timeout: Duration
     let mut tls = match outcome {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {
-            let (reason, what) = classify_handshake_error(&e);
+            let (reason, mut what) = classify_handshake_error(&e);
+            if let Some(v) = &verdict {
+                what.push_str(&format!("; {v}"));
+            }
             let mut r = fail(reason, format!("{sock}: {what}"));
             r.rtt_ms = Some(rtt_ms(connect_time));
             // The certificate may have been checked before the handshake failed.
@@ -115,11 +118,14 @@ pub async fn probe(host: &str, addr: IpAddr, spec: &HttpsSpec, timeout: Duration
             return r;
         }
         Err(_) => {
-            let mut r = fail(
-                FailureReason::HandshakeTimeout,
-                format!("{sock}: TLS handshake not finished within {timeout:?}"),
-            );
+            let mut detail = format!("{sock}: TLS handshake not finished within {timeout:?}");
+            // The certificate may have been checked before the timeout.
+            if let Some(v) = &verdict {
+                detail.push_str(&format!("; {v}"));
+            }
+            let mut r = fail(FailureReason::HandshakeTimeout, detail);
             r.rtt_ms = Some(rtt_ms(connect_time));
+            r.cert_valid = verdict.as_ref().map(|v| *v == CertVerdict::Valid);
             return r;
         }
     };
@@ -252,9 +258,22 @@ impl ServerCertVerifier for RecordingVerifier {
 }
 
 /// Short reason first (for a quick read), then rustls' full message.
+// The deprecated variant is still matched: a verifier may still produce it.
+#[allow(deprecated)]
 fn describe_cert_error(e: &rustls::Error) -> String {
     let short = match e {
         rustls::Error::InvalidCertificate(ce) => match ce {
+            // webpki reports a CA certificate presented as the server certificate
+            // (what `openssl req -x509` produces) as an opaque `Other` error whose
+            // text is the webpki variant name.
+            CertificateError::Other(other) if other.to_string() == "CaUsedAsEndEntity" => {
+                "self-signed CA certificate used as server certificate"
+            }
+            CertificateError::UnsupportedSignatureAlgorithm
+            | CertificateError::UnsupportedSignatureAlgorithmContext { .. }
+            | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+                "certificate signed with an algorithm rustls does not support"
+            }
             CertificateError::UnknownIssuer => "unknown issuer (self-signed or untrusted CA)",
             CertificateError::Expired | CertificateError::ExpiredContext { .. } => "expired",
             CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
@@ -297,10 +316,49 @@ fn classify_handshake_error(e: &io::Error) -> (FailureReason, String) {
             format!("TLS handshake timed out ({e})"),
         );
     }
+    let rustls_error = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    if let Some(re) = rustls_error
+        && let Some(plain) = unsupported_by_rustls(re)
+    {
+        return (
+            FailureReason::HandshakeError,
+            format!("{plain}; rustls: {re}"),
+        );
+    }
     (
         FailureReason::HandshakeError,
         format!("TLS handshake failed: {e}"),
     )
+}
+
+/// If `e` means "the server answered but uses something rustls cannot do", say so
+/// in plain words. Without this, an old server (RSA < 2048 bit, TLS 1.0/1.1,
+/// SHA-1 signatures) would look like a broken one.
+#[allow(deprecated)]
+fn unsupported_by_rustls(e: &rustls::Error) -> Option<&'static str> {
+    use rustls::{AlertDescription, Error};
+    const UNSUPPORTED: &str = "TLS server answered, but uses a key, signature algorithm or \
+        protocol version rustls does not support (e.g. RSA < 2048 bit, TLS 1.0/1.1, SHA-1)";
+    match e {
+        Error::PeerIncompatible(_)
+        | Error::AlertReceived(AlertDescription::ProtocolVersion)
+        | Error::AlertReceived(AlertDescription::InsufficientSecurity)
+        | Error::InvalidCertificate(
+            CertificateError::UnsupportedSignatureAlgorithm
+            | CertificateError::UnsupportedSignatureAlgorithmContext { .. }
+            | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. },
+        ) => Some(UNSUPPORTED),
+        // ring also reports too-weak RSA keys and unsupported hashes as a bad
+        // signature, so this can equally be a key that does not match the cert.
+        Error::InvalidCertificate(CertificateError::BadSignature) => Some(
+            "TLS server answered, but its handshake signature did not verify: either it uses \
+             a key or signature algorithm rustls does not support (e.g. RSA < 2048 bit, SHA-1) \
+             or its key does not match its certificate",
+        ),
+        _ => None,
+    }
 }
 
 /// `Host` header value: the name, bracketed if it is an IPv6 address, with the
@@ -317,6 +375,9 @@ fn host_header(name: &str, port: u16) -> String {
         format!("{name}:{port}")
     }
 }
+
+/// How many bytes of the response we read while looking for the status line.
+const STATUS_LINE_LIMIT: usize = 1024;
 
 /// Send `GET /` over `stream` and return the status code. A hand-written
 /// HTTP/1.1 request is enough for this; no HTTP client crate needed.
@@ -335,14 +396,19 @@ where
     // Only the status line matters. `take` caps how much a misbehaving server can
     // make us read; `read_until` avoids failing on non-UTF-8 garbage.
     let mut line = Vec::new();
-    BufReader::new(stream.take(1024))
+    BufReader::new(stream.take(STATUS_LINE_LIMIT as u64))
         .read_until(b'\n', &mut line)
         .await?;
     let text = String::from_utf8_lossy(&line);
     parse_status_line(&text).ok_or_else(|| {
+        let why = if line.len() >= STATUS_LINE_LIMIT && !line.contains(&b'\n') {
+            format!("status line longer than {STATUS_LINE_LIMIT} bytes")
+        } else {
+            "not an HTTP response".to_owned()
+        };
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("not an HTTP response: \"{}\"", sanitize(&line, 64)),
+            format!("{why}: \"{}\"", sanitize(&line, 64)),
         )
     })
 }
@@ -353,7 +419,12 @@ pub fn parse_status_line(line: &str) -> Option<u16> {
     if !parts.next()?.starts_with("HTTP/1.") {
         return None;
     }
-    parts.next()?.parse().ok()
+    let code = parts.next()?;
+    // Exactly three digits (so no "+200", "0200" or "1000"), in 100..=599.
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok().filter(|c| (100..=599).contains(c))
 }
 
 #[cfg(test)]
@@ -375,6 +446,63 @@ mod tests {
         );
         assert_eq!(parse_status_line("SSH-2.0-OpenSSH"), None);
         assert_eq!(parse_status_line(""), None);
+        assert_eq!(parse_status_line("HTTP/1.1 100"), Some(100));
+        assert_eq!(parse_status_line("HTTP/1.1 599 x"), Some(599));
+        for bad in [
+            "HTTP/1.1 0",
+            "HTTP/1.1 99",
+            "HTTP/1.1 600",
+            "HTTP/1.1 1000",
+            "HTTP/1.1 0200",
+            "HTTP/1.1 +20",
+            "HTTP/1.1 2x0",
+            "HTTP/1.1",
+            "HTTP/1.1 OK",
+            "HTTP/2 200",
+            "\x00\x01garbage",
+        ] {
+            assert_eq!(parse_status_line(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_tls_is_explained() {
+        use rustls::{AlertDescription, Error, PeerIncompatible};
+        let wrap = |e: Error| io::Error::new(io::ErrorKind::InvalidData, e);
+        for e in [
+            Error::PeerIncompatible(PeerIncompatible::Tls12NotOffered),
+            Error::AlertReceived(AlertDescription::ProtocolVersion),
+            Error::InvalidCertificate(CertificateError::UnsupportedSignatureAlgorithmContext {
+                signature_algorithm_id: vec![1],
+                supported_algorithms: vec![],
+            }),
+            Error::InvalidCertificate(CertificateError::BadSignature),
+        ] {
+            let (reason, detail) = classify_handshake_error(&wrap(e.clone()));
+            assert_eq!(reason, FailureReason::HandshakeError, "{e:?}");
+            assert!(detail.starts_with("TLS server answered, but"), "{detail}");
+            assert!(detail.contains("rustls"), "{detail}");
+            assert!(detail.contains(&e.to_string()), "{detail}");
+        }
+        // Other TLS errors keep the generic wording.
+        let e = Error::AlertReceived(AlertDescription::UnrecognisedName);
+        let (reason, detail) = classify_handshake_error(&wrap(e));
+        assert_eq!(reason, FailureReason::HandshakeError);
+        assert!(detail.starts_with("TLS handshake failed"), "{detail}");
+    }
+
+    #[test]
+    fn cert_error_special_cases() {
+        let ca = rustls::OtherError(Arc::new(io::Error::other("CaUsedAsEndEntity")));
+        let e = rustls::Error::InvalidCertificate(CertificateError::Other(ca));
+        assert!(describe_cert_error(&e).starts_with("self-signed CA certificate used as server"));
+        let e = rustls::Error::InvalidCertificate(
+            CertificateError::UnsupportedSignatureAlgorithmContext {
+                signature_algorithm_id: vec![1],
+                supported_algorithms: vec![],
+            },
+        );
+        assert!(describe_cert_error(&e).starts_with("certificate signed with an algorithm"));
     }
 
     #[test]
@@ -406,6 +534,11 @@ mod tests {
     /// A TLS server with a fresh self-signed certificate for `localhost` that
     /// answers every request with `HTTP/1.1 418`.
     async fn tls_server() -> SocketAddr {
+        tls_server_replying(b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 0\r\n\r\n").await
+    }
+
+    /// Like [`tls_server`], but sends `reply` verbatim instead of a valid response.
+    async fn tls_server_replying(reply: &'static [u8]) -> SocketAddr {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -437,9 +570,7 @@ mod tests {
                             Ok(n) => head.extend_from_slice(&buf[..n]),
                         }
                     }
-                    let _ = tls
-                        .write_all(b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 0\r\n\r\n")
-                        .await;
+                    let _ = tls.write_all(reply).await;
                     let _ = tls.shutdown().await;
                 });
             }
@@ -522,6 +653,8 @@ mod tests {
         .await;
         let r = probe("127.0.0.1", addr.ip(), &spec(addr.port(), None, false), T).await;
         assert_eq!(r.failure, Some(FailureReason::HandshakeReset), "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.contains("connection closed during TLS handshake"), "{d}");
     }
 
     #[tokio::test]
@@ -535,7 +668,124 @@ mod tests {
         .await;
         let r = probe("127.0.0.1", addr.ip(), &spec(addr.port(), None, false), T).await;
         assert_eq!(r.failure, Some(FailureReason::HandshakeReset), "{r:?}");
-        assert!(r.detail.unwrap().contains("reset"));
+        let d = r.detail.unwrap();
+        assert!(d.contains("connection reset during TLS handshake"), "{d}");
+    }
+
+    /// `ResolvesServerCert` that presents certificate A but signs with the key of
+    /// certificate B, so the handshake signature cannot match A's public key.
+    #[derive(Debug)]
+    struct MismatchedResolver(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for MismatchedResolver {
+        fn resolve(
+            &self,
+            _: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_verifier_still_rejects_a_bad_handshake_signature() {
+        let a = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let b = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let key_b = PrivateKeyDer::Pkcs8(b.signing_key.serialize_der().into());
+        let signer = rustls::crypto::ring::sign::any_supported_type(&key_b).unwrap();
+        let certified = rustls::sign::CertifiedKey::new(vec![a.cert.der().clone()], signer);
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(MismatchedResolver(Arc::new(certified))));
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+
+        let r = probe(
+            "localhost",
+            addr.ip(),
+            &spec(addr.port(), Some("localhost"), false),
+            T,
+        )
+        .await;
+        assert_eq!(r.failure, Some(FailureReason::HandshakeError), "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.contains("handshake signature did not verify"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn ca_certificate_as_server_certificate_is_described() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+        let r = probe(
+            "localhost",
+            addr.ip(),
+            &spec(addr.port(), Some("localhost"), false),
+            T,
+        )
+        .await;
+        assert_eq!(r.outcome, ProbeOutcome::Success, "{r:?}");
+        assert_eq!(r.cert_valid, Some(false));
+        let d = r.detail.unwrap();
+        assert!(
+            d.contains("self-signed CA certificate used as server"),
+            "{d}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_on_non_http_reply_keeps_the_handshake_success() {
+        let addr = tls_server_replying(b"SSH-2.0-not-http\r\n").await;
+        let r = probe("localhost", addr.ip(), &spec(addr.port(), None, true), T).await;
+        assert_eq!(r.outcome, ProbeOutcome::Success, "{r:?}");
+        assert_eq!(r.http_status, None);
+        let d = r.detail.unwrap();
+        assert!(d.contains("GET / failed: not an HTTP response"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn get_on_oversized_status_line_keeps_the_handshake_success() {
+        let addr = tls_server_replying(&[b'a'; 2000]).await;
+        let r = probe("localhost", addr.ip(), &spec(addr.port(), None, true), T).await;
+        assert_eq!(r.outcome, ProbeOutcome::Success, "{r:?}");
+        assert_eq!(r.http_status, None);
+        let d = r.detail.unwrap();
+        assert!(d.contains("status line longer than 1024 bytes"), "{d}");
     }
 
     #[tokio::test]
