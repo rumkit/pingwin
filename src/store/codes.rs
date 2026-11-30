@@ -173,12 +173,14 @@ u8_codes! {
         ChannelRestored = 4,
         TestMessage = 5,
         TargetChanged = 6,
+        /// A queued notification was dropped without being delivered (owner action,
+        /// or its channel was disabled).
+        NotificationDiscarded = 7,
     }
 }
 
 u8_codes! {
     /// Delivery status of one notification on one channel.
-    #[allow(dead_code, reason = "used by notifications (milestone 4)")]
     pub enum ChannelStatus {
         Pending = 0,
         Delivered = 1,
@@ -237,6 +239,7 @@ mod tests {
         assert_eq!(FailureReason::ResolveFailed.code(), 10);
         assert_eq!(Trigger::Manual.code(), 2);
         assert_eq!(EventKind::TargetChanged.code(), 6);
+        assert_eq!(EventKind::NotificationDiscarded.code(), 7);
         assert_eq!(ChannelStatus::NotUsed.code(), 4);
     }
 }

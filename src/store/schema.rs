@@ -166,7 +166,10 @@ pub struct NotificationV1 {
     pub telegram_status: u8,
     /// [`super::codes::ChannelStatus`] code.
     pub email_status: u8,
-    pub attempts: u32,
+    /// Telegram send attempts so far.
+    pub telegram_attempts: u32,
+    /// Email send attempts so far (counted separately: the give-up limit is per channel).
+    pub email_attempts: u32,
     pub last_error: Option<String>,
     pub delivered_ms: Option<i64>,
 }

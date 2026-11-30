@@ -18,6 +18,7 @@ pub mod checks;
 pub mod codes;
 pub mod events;
 pub mod migrations;
+pub mod notifications;
 pub mod overview;
 pub mod schema;
 pub mod settings;

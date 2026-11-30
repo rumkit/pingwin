@@ -6,9 +6,11 @@
 mod admin;
 mod commands;
 mod config;
+mod crypto;
 mod logging;
-// Module stubs are empty until their milestone lands.
-#[allow(dead_code)]
+// The wired parts are used by `serve`; the rest of the notifier API (queue view, test
+// sends, settings forms) is for the dashboard (milestone 6).
+#[allow(dead_code, reason = "notifier API for the dashboard (milestone 6)")]
 mod notify;
 mod probe;
 mod scheduler;
@@ -16,11 +18,20 @@ mod state;
 mod store;
 mod web;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 use config::{Config, LogFormat};
+use notify::Notifier;
+use notify::wiring::{NotifySink, StoreSummary};
 use store::Store;
+
+/// How long `serve` waits at shutdown for alerts that are still being sent. An alert
+/// being sent is already in the persistent queue, so a timeout does not lose it.
+const NOTIFY_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Parser)]
 #[command(name = "pingwin", version, about)]
@@ -43,6 +54,12 @@ enum Command {
     ///
     /// Exits 0 if every probe succeeded, 1 otherwise. Needs no configuration.
     Probe(commands::ProbeArgs),
+    /// Configure the Telegram / email channels (temporary until the dashboard forms).
+    ///
+    /// Opens the database directly, so `serve` must be stopped.
+    NotifyConfig(notify::cli::ConfigArgs),
+    /// Send a test message through one channel using the saved settings.
+    NotifyTest(notify::cli::TestArgs),
     /// Add, list or remove targets (temporary, until the dashboard can).
     ///
     /// Opens the database directly, so `serve` must be stopped.
@@ -73,6 +90,13 @@ async fn main() -> anyhow::Result<()> {
         Command::History(args) => admin::history(args).await,
         Command::Probe(args) => {
             if !commands::probe(args).await? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::NotifyConfig(args) => notify::cli::run_config(args).await,
+        Command::NotifyTest(args) => {
+            if !notify::cli::run_test(args).await? {
                 std::process::exit(1);
             }
             Ok(())
@@ -119,14 +143,28 @@ async fn run_server() -> anyhow::Result<()> {
         "database ready"
     );
 
+    // Notifications: the notifier, its background task (queue retries and the daily
+    // heartbeat) and the sink that feeds it from the scheduler (see `notify::wiring`).
+    let notifier = Notifier::new(store.clone(), config.encryption_key.clone());
+    let background = notifier.spawn_background(StoreSummary(store.clone()));
+    let (sink, consumer) = NotifySink::start(notifier);
+
     // The scheduler runs checks in the background. Its handle is how the web layer
     // will add targets and press "check now" (milestone 6); nothing uses it yet.
-    let scheduler = scheduler::start(scheduler::Deps::production(store.clone())).await?;
+    let scheduler = scheduler::start(scheduler::Deps {
+        sink: Arc::new(sink),
+        ..scheduler::Deps::production(store.clone())
+    })
+    .await?;
     let _scheduler_handle = scheduler.handle();
 
     let served = web::serve(&config, shutdown_signal()).await;
-    // Stop the scheduler whether or not the web server ended cleanly.
+    // Shut down in dependency order: first the scheduler (no new alerts; its sink is
+    // dropped with it), then let the consumer finish the alerts already handed over,
+    // then stop the background task.
     scheduler.shutdown().await;
+    consumer.drain(NOTIFY_DRAIN_TIMEOUT).await;
+    background.abort();
     served?;
     tracing::info!("shut down");
     Ok(())
