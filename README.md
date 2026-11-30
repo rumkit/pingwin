@@ -79,13 +79,20 @@ without logging in.
   header (htmx requests get the header from `assets/pingwin.js`); otherwise 403.
   `POST /login` has no session yet, so it uses a double-submit token: `GET /login`
   sets a signed `pingwin_login` cookie and the form carries the same token.
-- **Rate limiting.** 5 failed logins per minute per client IP; the next attempts
-  get `429` with `Retry-After` until the oldest failure leaves the window. The
-  limiter is in memory (lost on restart) and bounded (4096 clients; IPv6 is keyed
-  by /64). The client IP is the TCP peer address; **`X-Forwarded-For` is not
-  trusted**, so behind a reverse proxy all users share the proxy's address and
-  one limit. That is a known limitation; the alternative (trusting the header
-  blindly) would let anyone bypass the limit by forging it.
+- **Rate limiting.** At most 5 login attempts per minute per client IP, and
+  50 per minute across all clients (a global budget, since this is a
+  single-user app: rotating addresses does not make guessing unlimited).
+  Attempts are counted when they start, in one locked step, so parallel
+  requests cannot slip past the limit; a successful login gives its attempts
+  back. Over a limit you get `429` with `Retry-After` until the oldest attempt
+  leaves the window. At most 2 password checks (argon2, ~19 MiB each) run at
+  once; when both slots are busy a login gets `429` with `Retry-After: 1`. The
+  limiter is in memory (lost on restart) and bounded (4096 clients; IPv6 is
+  keyed by /64, IPv4-mapped IPv6 as plain IPv4). The client IP is the TCP peer
+  address; **`X-Forwarded-For` is not trusted**, so behind a reverse proxy all
+  users share the proxy's address and one limit. That is a known limitation; the
+  alternative (trusting the header blindly) would let anyone bypass the limit by
+  forging it.
 - **Hardening.** Responses carry a Content-Security-Policy that only allows the
   binary's own scripts and styles, plus `nosniff`, `X-Frame-Options: DENY` and
   `Referrer-Policy: no-referrer`.
@@ -303,5 +310,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **Login CSRF uses a signed double-submit cookie**, because no session exists yet
   to hold a token.
 - **Rate limit ordering:** the limiter is consulted before the CSRF check and
-  argon2, so a locked-out client costs almost nothing; only wrong passwords
-  count as failures.
+  argon2, so a locked-out client costs almost nothing. It counts attempts, not
+  failures, because checking first and recording the failure after the slow
+  password check would let parallel requests all pass the check.
+- **Duplicate cookies:** if the browser sends several cookies of the same name
+  (cookie tossing), each is tried and the first valid one is used.
