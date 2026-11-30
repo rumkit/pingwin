@@ -56,7 +56,7 @@ pub fn gen_key() -> anyhow::Result<()> {
 /// Total time budget for the healthcheck (connect + request + response).
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// `pingwin healthcheck`: `GET /healthz` on the local server; Ok only on HTTP 200.
+/// `pingwin healthcheck`: `GET /health` on the local server; Ok only on HTTP 200.
 ///
 /// A hand-written HTTP/1.1 request is enough here and avoids pulling an HTTP client
 /// into the binary just for this.
@@ -74,7 +74,7 @@ async fn get_status(addr: SocketAddr) -> anyhow::Result<u16> {
     let mut stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("cannot connect to {addr}"))?;
-    let request = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
 
     // Only the status line matters, e.g. `HTTP/1.1 200 OK`. `take` caps how much a

@@ -9,11 +9,11 @@ use axum::routing::get;
 
 /// All HTTP routes.
 pub fn router() -> Router {
-    Router::new().route("/healthz", get(healthz))
+    Router::new().route("/health", get(health))
 }
 
 /// Liveness probe: 200 "ok" while the server is running.
-async fn healthz() -> &'static str {
+async fn health() -> &'static str {
     "ok"
 }
 

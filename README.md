@@ -59,7 +59,7 @@ as `$$`. In a shell, put the value in single quotes.
 
 ### Healthcheck
 
-`pingwin healthcheck` sends `GET /healthz` to the local server (using
+`pingwin healthcheck` sends `GET /health` to the local server (using
 `PINGWIN_LISTEN`; `0.0.0.0` / `::` are replaced by loopback) and exits 0 on
 HTTP 200, 1 otherwise. The Dockerfile uses it as `HEALTHCHECK`.
 

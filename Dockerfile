@@ -19,10 +19,15 @@ COPY src ./src
 RUN touch src/main.rs \
     && cargo build --release --target x86_64-unknown-linux-musl \
     && cp target/x86_64-unknown-linux-musl/release/pingwin /pingwin
+# scratch has no mkdir/chown, so prepare the data directory here. A new named
+# volume mounted on /data copies this ownership; otherwise Docker would create
+# it as root and the non-root user could not write the database.
+RUN mkdir /data && chown 10001:10001 /data
 
-# --- Final stage: nothing but the binary.
+# --- Final stage: nothing but the binary and the empty data directory.
 FROM scratch
 COPY --from=build /pingwin /pingwin
+COPY --from=build --chown=10001:10001 /data /data
 USER 10001:10001
 EXPOSE 8080
 VOLUME /data
