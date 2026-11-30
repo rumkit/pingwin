@@ -20,6 +20,9 @@ use super::rate_limit::LoginLimiter;
 use super::session::{self, LOGIN_COOKIE, SESSION_COOKIE};
 use super::{AppState, Clock, SharedState, router};
 use crate::config::{self, Config};
+use crate::store::Store;
+
+mod dashboard;
 
 const PASSWORD: &str = "correct horse battery";
 const SESSION_SECRET: &str = "0123456789abcdef0123456789abcdef";
@@ -76,6 +79,8 @@ struct Harness {
     state: SharedState,
     hash: String,
     clock: TestClock,
+    store: Store,
+    _dir: tempfile::TempDir,
 }
 
 fn harness_with(cookie_secure: bool, limiter: Option<LoginLimiter>) -> Harness {
@@ -83,8 +88,21 @@ fn harness_with(cookie_secure: bool, limiter: Option<LoginLimiter>) -> Harness {
 }
 
 fn harness_full(cookie_secure: bool, limiter: Option<LoginLimiter>, slots: usize) -> Harness {
+    harness_build(cookie_secure, limiter, slots, |_| {})
+}
+
+/// Like `harness_full`, but lets the caller adjust the state (install a notifier, ...).
+fn harness_build(
+    cookie_secure: bool,
+    limiter: Option<LoginLimiter>,
+    slots: usize,
+    tweak: impl FnOnce(&mut AppState),
+) -> Harness {
     let hash = cheap_hash(PASSWORD);
-    let mut state = AppState::new(&config(cookie_secure, &hash));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
+    let mut state = AppState::new(&config(cookie_secure, &hash), store.clone(), None, None);
+    tweak(&mut state);
     state.argon2_slots = Arc::new(tokio::sync::Semaphore::new(slots));
     if let Some(l) = limiter {
         state.login_limiter = l;
@@ -97,6 +115,8 @@ fn harness_full(cookie_secure: bool, limiter: Option<LoginLimiter>, slots: usize
         state,
         hash,
         clock,
+        store,
+        _dir: dir,
     }
 }
 
@@ -224,6 +244,8 @@ async fn unauthenticated_requests_are_redirected_to_login() {
     let h = harness();
     for path in [
         "/",
+        "/targets/1",
+        "/targets/nope",
         "/events",
         "/settings",
         "/notifications",
@@ -661,6 +683,8 @@ async fn post_to_every_route_is_never_a_success() {
     // about it.
     let paths = [
         "/",
+        "/targets/1",
+        "/targets/nope",
         "/fragments/overview",
         "/events",
         "/settings",
@@ -789,6 +813,8 @@ async fn secrets_never_appear_in_rendered_html() {
     let mut pages = vec![login_html];
     for path in [
         "/",
+        "/targets/1",
+        "/targets/nope",
         "/fragments/overview",
         "/events",
         "/settings",
