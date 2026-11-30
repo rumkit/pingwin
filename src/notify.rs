@@ -8,14 +8,17 @@
 //! - [`heartbeat`]: optional daily summary over Telegram.
 //! - [`cli`]: the temporary `notify-config` / `notify-test` subcommands.
 //!
-//! # Wiring (done by the scheduler milestone)
+//! - [`wiring`]: the scheduler-to-notifier hand-over (`NotifySink`, one consumer
+//!   task) and the heartbeat's data source.
+//!
+//! # Wiring (in `serve`, see `main.rs`)
 //!
 //! ```text
-//! let notifier = Notifier::new(store.clone(), config.encryption_key.clone());
-//! notifier.spawn_background(my_summary_source);          // retries + heartbeat
-//! // after each check run, from RunReport { target_id, target_name, started_ms, transitions }:
-//! notifier.handle(TargetChange::from_transitions(
-//!     report.target_id, &report.target_name, report.started_ms, &report.transitions)).await?;
+//! scheduler loop --RunReport--> NotifySink --TargetChange (try_send)--> consumer task
+//!                                   |                                       |
+//!                         channel full: enqueue()                   Notifier::handle()
+//!                         (write-ahead row only)                    (render, send, queue)
+//! Notifier::spawn_background(StoreSummary)  -> queue retries + daily heartbeat
 //! ```
 
 pub mod cli;
@@ -27,8 +30,8 @@ pub mod smtp;
 pub mod telegram;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod wiring;
 
-#[allow(unused_imports)]
-pub use dispatch::{Notifier, NotifyStatus, TestChannel, TestOutcome};
-#[allow(unused_imports)]
-pub use message::TargetChange;
+pub use dispatch::Notifier;
+#[allow(unused_imports, reason = "used by the dashboard (milestone 6)")]
+pub use dispatch::{NotifyStatus, TestChannel, TestOutcome};

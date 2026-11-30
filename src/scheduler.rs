@@ -72,13 +72,13 @@
 //! time already in the past means "now", staggered a few seconds apart so a restart
 //! does not fire every probe at once.
 //!
-//! # Seam to the notifier (milestone 4)
+//! # Seam to the notifier
 //!
 //! The state machine's `NotifyOffline` / `NotifyRecovery` effects are **not**
 //! acted on here. After every saved run the loop hands a [`RunReport`] with all
-//! transitions of the run to a [`NotificationSink`]. The notifier of milestone 4
-//! implements that trait (typically by pushing the report into its own queue) and
-//! picks the notify effects out of the transitions. Until then [`LogSink`] only logs.
+//! transitions of the run to a [`NotificationSink`]. `serve` plugs in
+//! `notify::wiring::NotifySink`, which pushes the report into the notifier's own
+//! queue. [`LogSink`] (the default of [`Deps::production`]) only logs.
 //!
 //! # Testing
 //!
@@ -154,10 +154,6 @@ impl ProbeRunner for RealProbes {
 
 /// What happened in one saved check run. This is the hand-over to notifications.
 #[derive(Debug, Clone)]
-#[allow(
-    dead_code,
-    reason = "target_id and started_ms are read by the notifier (milestone 4)"
-)]
 pub struct RunReport {
     pub target_id: u32,
     pub target_name: String,
@@ -169,7 +165,7 @@ pub struct RunReport {
     pub transitions: Vec<(SubjectKind, Transition)>,
 }
 
-/// Receives a [`RunReport`] after every saved run (**the seam to milestone 4**).
+/// Receives a [`RunReport`] after every saved run (the seam to the notifier).
 ///
 /// `run_finished` is called from the scheduler loop, so it must return quickly and
 /// must not block: an implementation that does real work (HTTP, SMTP, database)
@@ -178,7 +174,8 @@ pub trait NotificationSink: Send + Sync + 'static {
     fn run_finished(&self, report: RunReport);
 }
 
-/// The default sink until notifications exist: logs the alerts that would be sent.
+/// Logs every run report and the alerts in it. Sends nothing; the real sink
+/// (`notify::wiring::NotifySink`) logs through this too.
 pub struct LogSink;
 
 impl NotificationSink for LogSink {
@@ -191,13 +188,13 @@ impl NotificationSink for LogSink {
                         target = %report.target_name,
                         subject = kind.label(),
                         reason = reason.label(),
-                        "RunReport: subject went offline (notification not wired yet)"
+                        "RunReport: subject went offline"
                     ),
                     Effect::NotifyRecovery { outage, .. } => tracing::info!(
                         target = %report.target_name,
                         subject = kind.label(),
                         outage_secs = outage.as_secs(),
-                        "RunReport: subject recovered (notification not wired yet)"
+                        "RunReport: subject recovered"
                     ),
                     _ => {}
                 }

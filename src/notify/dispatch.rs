@@ -139,6 +139,7 @@ use super::smtp::{self, SMTP_OVERALL_TIMEOUT, SmtpError};
 use super::telegram::{ChatInfo, DEFAULT_BASE_URL, MAX_TEXT_CHARS, TelegramClient, TelegramError};
 use crate::config::Secret;
 use crate::store::codes::{ChannelStatus, EventKind};
+use crate::store::events::NewEvent;
 use crate::store::schema::NotificationV1;
 use crate::store::{Store, StoreError};
 
@@ -461,6 +462,31 @@ impl Notifier {
         Ok(())
     }
 
+    /// Put the alert into the persistent queue **without sending it now**; the
+    /// background task delivers it on its next tick (marked `delayed`).
+    ///
+    /// Used when the in-memory hand-over to the notifier is full (see
+    /// `NotifySink` in `main.rs`): the alert is not lost, only late. Takes no
+    /// notifier lock, because it does no sending: inserting one row is atomic.
+    pub async fn enqueue(&self, change: TargetChange) -> Result<(), NotifyError> {
+        let tz = load_display_tz(self.store()).await;
+        let Some(text) = message::render(&change, &tz) else {
+            return Ok(());
+        };
+        let tg_enabled = {
+            let cfg = self.telegram_config().await;
+            self.enabled(&cfg, keys::TELEGRAM_ENABLED, |c| c.enabled)
+                .await
+        };
+        let email_enabled = {
+            let cfg = self.smtp_config().await;
+            self.enabled(&cfg, keys::SMTP_ENABLED, |c| c.enabled).await
+        };
+        let row = new_row(&text, change.at_ms, tg_enabled, email_enabled);
+        self.store().insert_notification(row).await?;
+        Ok(())
+    }
+
     /// Send an already rendered text through the failover logic, stamped with the
     /// current time (shown as "originally" if the message is delayed). Returns the
     /// queue id.
@@ -507,28 +533,8 @@ impl Notifier {
 
         // 0. Write ahead: the alert is in the queue before anything is sent. If the
         //    process dies from here on, the background task delivers it later.
-        let mut row = NotificationV1 {
-            message: text.to_owned(),
-            created_ms,
-            telegram_status: if tg_enabled {
-                ChannelStatus::Pending
-            } else {
-                ChannelStatus::NotUsed
-            }
-            .code(),
-            email_status: if !tg_enabled && email_enabled {
-                ChannelStatus::Pending
-            } else {
-                ChannelStatus::NotUsed
-            }
-            .code(),
-            telegram_attempts: 0,
-            email_attempts: 0,
-            last_error: None,
-            delivered_ms: None,
-        };
+        let mut row = new_row(text, created_ms, tg_enabled, email_enabled);
         if !tg_enabled && !email_enabled {
-            row.last_error = Some("no notification channel is enabled".to_owned());
             tracing::warn!("notification not sent: no channel is enabled");
             return Ok(self.store().insert_notification(row).await?);
         }
@@ -1383,11 +1389,35 @@ impl Notifier {
         }
         if let Err(e) = self
             .store()
-            .append_event(self.now(), target_id, kind, &text)
+            .append_event(NewEvent::plain(self.now(), target_id, kind, text))
             .await
         {
             tracing::error!(error = %e, "could not write event");
         }
+    }
+}
+
+/// A fresh queue row with nothing attempted yet. Telegram is the first channel;
+/// email takes over as the main channel only when Telegram is off.
+fn new_row(text: &str, created_ms: i64, tg_enabled: bool, email_enabled: bool) -> NotificationV1 {
+    let status = |pending: bool| {
+        if pending {
+            ChannelStatus::Pending
+        } else {
+            ChannelStatus::NotUsed
+        }
+        .code()
+    };
+    NotificationV1 {
+        message: text.to_owned(),
+        created_ms,
+        telegram_status: status(tg_enabled),
+        email_status: status(!tg_enabled && email_enabled),
+        telegram_attempts: 0,
+        email_attempts: 0,
+        last_error: (!tg_enabled && !email_enabled)
+            .then(|| "no notification channel is enabled".to_owned()),
+        delivered_ms: None,
     }
 }
 
