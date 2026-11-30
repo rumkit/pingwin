@@ -10,16 +10,24 @@ anyhow = "1"
 argon2 = "0.6.0"
 axum = "0.8.9"
 base64 = "0.23.1"
+chacha20poly1305 = "0.11.0"
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
+# Time zones: only the bundled tz database (no system zoneinfo lookup), so behaviour is the
+# same on a FROM scratch image, in CI and on the dev machine.
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-fat", "tzdb-bundle-always"] }
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
 redb = "5.0.0"
 redb-derive = "0.2.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "socks", "json"] }
 rpassword = "7.5.5"
 # TLS: ring as the crypto provider (aws-lc-rs, the default, needs cmake/nasm to build).
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 surge-ping = "0.9.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -34,5 +42,7 @@ strip = true
 panic = "abort"
 
 [dev-dependencies]
+log = "0.4.35"
 rcgen = "0.14.10"
 tempfile = "3.27.0"
+wiremock = "0.6.5"

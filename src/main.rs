@@ -5,6 +5,8 @@
 
 mod commands;
 mod config;
+#[allow(dead_code)]
+mod crypto;
 mod logging;
 // Module stubs are empty until their milestone lands.
 #[allow(dead_code)]

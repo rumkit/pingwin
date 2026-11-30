@@ -11,6 +11,7 @@
 
 pub mod codes;
 pub mod migrations;
+pub mod notifications;
 pub mod schema;
 
 use std::path::{Path, PathBuf};

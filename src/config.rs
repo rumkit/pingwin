@@ -248,7 +248,7 @@ fn validate_password_hash(hash: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn decode_key(v: &str) -> Result<[u8; 32], ConfigError> {
+pub fn decode_key(v: &str) -> Result<[u8; 32], ConfigError> {
     let bytes = BASE64_STANDARD.decode(v.trim()).map_err(|_| {
         ConfigError::invalid(
             ENCRYPTION_KEY,
