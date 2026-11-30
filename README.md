@@ -112,6 +112,15 @@ cargo build --release --target x86_64-unknown-linux-musl
   milliseconds, UTC.
 - **redb calls run on `spawn_blocking`**: redb does blocking file I/O, which must
   not run on tokio's async worker threads.
+- **An unknown stored state code loads as Unchecked** (`State::from_stored`), so
+  the next probe decides the real state instead of guessing.
+- **Degraded -> Degraded is not logged, only re-scheduled** (SOW §4.3);
+  per-probe reasons are kept in probe history.
+- **Subject state is persisted, and restart does not replay history.** The
+  scheduler reads the stored subject states and each target's last check, then
+  derives the next run: any subject Degraded gives last check + retry delay,
+  otherwise last check + interval + jitter, never checked runs in a few seconds,
+  and a time in the past runs now (staggered).
 - **`healthcheck` speaks raw HTTP/1.1** over a `TcpStream` instead of using an
   HTTP client crate, to keep the binary small.
 - **`gen-key` uses `getrandom`** (the OS RNG) directly; `hash-password` uses the

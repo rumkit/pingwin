@@ -122,10 +122,12 @@ impl State {
 
 /// Everything the state machine remembers about one subject between runs.
 ///
-/// Mapping to storage is left to the scheduler (milestone 3b). `subjects_v1` holds
-/// `state`, `since_ms` and `retries_left`; `last_reason` and `failing_since_ms`
-/// are not in that row yet, so the scheduler must either add them (a new
-/// `subjects_v2` table via a migration) or rebuild them from the probe history.
+/// Persisted by the scheduler (milestone 3b) in the `subjects` table, in the same
+/// write transaction as the check results. `subjects_v1` already holds `state`,
+/// `since_ms` and `retries_left`; `last_reason` and `failing_since_ms` will be
+/// added to that row by editing the `seed` migration (allowed until the first
+/// deployment), so there is no `subjects_v2`. If `failing_since_ms` is missing on
+/// a Degraded or Offline status, [`step`] falls back to `since_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
@@ -189,7 +191,8 @@ pub enum Effect {
         failing_since_ms: i64,
         /// When it went Offline (now).
         offline_since_ms: i64,
-        reason: Option<FailureReason>,
+        /// The failure that took it Offline.
+        reason: FailureReason,
     },
     /// The subject just came back from Offline: alert the owner.
     NotifyRecovery {
@@ -234,7 +237,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
                 effects.push(Effect::NotifyOffline {
                     failing_since_ms: now_ms,
                     offline_since_ms: now_ms,
-                    reason: Some(reason),
+                    reason,
                 });
             } else {
                 new_status = Status {
@@ -257,7 +260,11 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
 
         // Degraded, re-check fails → one re-check used up.
         (State::Degraded, Observation::Failure(reason)) => {
-            let retries_left = status.retries_left.saturating_sub(1);
+            // Clamp to the current policy: lowering `retry_count` takes effect immediately.
+            let retries_left = status
+                .retries_left
+                .min(policy.retry_count)
+                .saturating_sub(1);
             let failing_since_ms = status.failing_since_ms.unwrap_or(status.since_ms);
             if retries_left > 0 {
                 // Retries remain → stay Degraded, schedule another re-check.
@@ -269,9 +276,10 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
                 new_status = offline(failing_since_ms, now_ms, reason);
                 effects.push(log(State::Degraded, State::Offline, Some(reason)));
                 effects.push(Effect::NotifyOffline {
-                    failing_since_ms,
+                    // If the clock went backwards, never report failing after offline.
+                    failing_since_ms: failing_since_ms.min(now_ms),
                     offline_since_ms: now_ms,
-                    reason: Some(reason),
+                    reason,
                 });
             }
         }
@@ -304,6 +312,11 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
 /// For the scheduler: given the transitions of all subjects of one target in one
 /// run, when should the target be re-checked? Returns the earliest
 /// [`Effect::ScheduleRecheck`] time, or `None` if no re-check is needed.
+///
+/// The scheduler keeps ONE next-run time per target. The result **replaces** the
+/// pending re-check, and `None` **cancels** it. A pending re-check takes priority
+/// over the regular interval run (SOW §4.4). Why: a stale timer left behind would
+/// fire a second probe and use up retries faster than `retry_delay` allows.
 pub fn recheck_at<'a>(transitions: impl IntoIterator<Item = &'a Transition>) -> Option<i64> {
     transitions
         .into_iter()

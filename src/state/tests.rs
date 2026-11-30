@@ -177,7 +177,7 @@ fn every_row_of_the_table() {
                 Effect::NotifyOffline {
                     failing_since_ms: T0,
                     offline_since_ms: now,
-                    reason: Some(HandshakeReset),
+                    reason: HandshakeReset,
                 },
             ],
         },
@@ -271,7 +271,7 @@ fn retry_exhaustion_with_retry_count_1() {
         Effect::NotifyOffline {
             failing_since_ms: T0 + 60 * MIN,
             offline_since_ms: T0 + 63 * MIN,
-            reason: Some(Timeout),
+            reason: Timeout,
         }
     );
 }
@@ -332,7 +332,7 @@ fn retry_count_0_goes_straight_to_offline() {
             Effect::NotifyOffline {
                 failing_since_ms: now,
                 offline_since_ms: now,
-                reason: Some(Timeout),
+                reason: Timeout,
             },
         ]
     );
@@ -370,6 +370,93 @@ fn recovery_with_clock_gone_backwards_reports_zero() {
         t.effects[1],
         Effect::NotifyRecovery { outage, .. } if outage == Duration::ZERO
     ));
+}
+
+#[test]
+fn missing_failing_since_falls_back_to_since_ms() {
+    let now = T0 + 60 * MIN;
+    // Offline since T0 + 3 min, but `failing_since_ms` was not restored.
+    let restored_offline = Status {
+        failing_since_ms: None,
+        ..offline(T0, T0 + 3 * MIN)
+    };
+    let t = step(restored_offline, Observation::Success, policy(1), now);
+    assert_eq!(
+        t.effects[1],
+        Effect::NotifyRecovery {
+            outage: Duration::from_millis(u64::try_from(now - (T0 + 3 * MIN)).unwrap()),
+            failing_since_ms: T0 + 3 * MIN,
+            offline_since_ms: T0 + 3 * MIN,
+        }
+    );
+
+    // Degraded since T0, `failing_since_ms` not restored, last retry fails.
+    let restored_degraded = Status {
+        failing_since_ms: None,
+        ..degraded(1, T0)
+    };
+    let t = step(
+        restored_degraded,
+        Observation::Failure(Refused),
+        policy(1),
+        now,
+    );
+    assert_eq!(t.new_status.state, State::Offline);
+    assert_eq!(t.new_status.failing_since_ms, Some(T0));
+    assert_eq!(
+        t.effects[1],
+        Effect::NotifyOffline {
+            failing_since_ms: T0,
+            offline_since_ms: now,
+            reason: Refused,
+        }
+    );
+}
+
+#[test]
+fn degraded_with_no_retries_left_goes_offline_on_failure() {
+    let now = T0 + 5 * MIN;
+    let t = step(
+        degraded(0, T0),
+        Observation::Failure(Timeout),
+        policy(1),
+        now,
+    );
+    assert_eq!(t.new_status.state, State::Offline);
+    assert_eq!(notifications(&t.effects), 1);
+}
+
+#[test]
+fn lowering_retry_count_takes_effect_immediately() {
+    let now = T0 + 5 * MIN;
+    let t = step(
+        degraded(3, T0),
+        Observation::Failure(Timeout),
+        policy(1),
+        now,
+    );
+    assert_eq!(t.new_status.state, State::Offline);
+    assert_eq!(notifications(&t.effects), 1);
+}
+
+#[test]
+fn offline_notice_clamps_failing_since_when_clock_went_backwards() {
+    // The first failure is "in the future" relative to now.
+    let now = T0;
+    let t = step(
+        degraded(1, T0 + 10 * MIN),
+        Observation::Failure(Timeout),
+        policy(1),
+        now,
+    );
+    assert_eq!(
+        t.effects[1],
+        Effect::NotifyOffline {
+            failing_since_ms: now,
+            offline_since_ms: now,
+            reason: Timeout,
+        }
+    );
 }
 
 #[test]
@@ -540,13 +627,26 @@ fn invariants_hold_for_random_sequences() {
                     }
                 }
             }
-            // Every real state change except Unchecked -> Online is logged.
+            // A LogEvent is emitted iff the state changed, except Unchecked -> Online.
             let logged = t
                 .effects
                 .iter()
                 .any(|e| matches!(e, Effect::LogEvent { .. }));
-            if old != new && !(old == State::Unchecked && new == State::Online) {
-                assert!(logged, "{old:?} -> {new:?} not logged");
+            let expect_log = old != new && !(old == State::Unchecked && new == State::Online);
+            assert_eq!(logged, expect_log, "{old:?} -> {new:?}, log mismatch");
+            // A failure that leaves the subject Degraded schedules exactly one
+            // re-check, exactly retry_delay from now.
+            if new == State::Degraded && matches!(obs, Observation::Failure(_)) {
+                let rechecks: Vec<_> = t
+                    .effects
+                    .iter()
+                    .filter_map(|e| match e {
+                        Effect::ScheduleRecheck { at_ms } => Some(*at_ms),
+                        _ => None,
+                    })
+                    .collect();
+                let delay = i64::try_from(pol.retry_delay.as_millis()).unwrap();
+                assert_eq!(rechecks, [now + delay]);
             }
             // Offline is entered only with an alert.
             if new == State::Offline && old != State::Offline {
