@@ -5,6 +5,12 @@ on:
     branches: [master]
   pull_request:
 
+# One run per PR (or per ref for pushes). New pushes to a PR cancel the older run;
+# runs on master are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -27,8 +33,11 @@ jobs:
 
   docker:
     name: docker build
-    needs: check
     runs-on: ubuntu-latest
+    env:
+      # PRs only need to prove the image builds, so use a faster profile.
+      # master (and anything else) builds the real release settings.
+      PROFILE: ${{ github.event_name == 'pull_request' && 'pr-fast' || 'release' }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -38,10 +47,14 @@ jobs:
           push: false
           load: true
           tags: pingwin:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: |
+            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'off' || 'true' }}
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${{ github.event_name == 'pull_request' && '16' || '1' }}
+          cache-from: type=gha,scope=docker-${{ env.PROFILE == 'pr-fast' && 'pr' || 'release' }}
+          cache-to: type=gha,mode=max,scope=docker-${{ env.PROFILE == 'pr-fast' && 'pr' || 'release' }}
       - name: Smoke test and image size
         run: |
+          echo "Docker build profile: $PROFILE"
           docker run --rm pingwin:ci --version
           docker run --rm pingwin:ci gen-key
           docker image ls pingwin:ci

@@ -27,6 +27,8 @@ macro_rules! u8_codes {
             Unknown(u8),
         }
 
+        // Same attributes as the enum, so an `allow(dead_code)` there covers the helpers too.
+        $(#[$meta])*
         impl $name {
             /// Every known variant, in code order. Used by tests.
             #[allow(dead_code)]
@@ -179,6 +181,7 @@ u8_codes! {
 
 u8_codes! {
     /// Delivery status of one notification on one channel.
+    #[allow(dead_code, reason = "used by notifications (milestone 4)")]
     pub enum ChannelStatus {
         Pending = 0,
         Delivered = 1,
