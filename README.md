@@ -314,6 +314,17 @@ cargo build --release --target x86_64-unknown-linux-musl
   and a results channel from the spawned check tasks. One time per target means a
   re-check replaces the regular run (re-checks have priority) and no stale timer
   can fire an extra probe. No polling.
+- **Changing the global `retry_delay` / `retry_count` does not re-plan pending
+  re-checks.** A re-check already waiting keeps the time it was given; the new
+  values apply from the next failure on. (Per-target values behave the same.)
+- **Computed run times are capped against a wrong wall clock.** A next run is
+  never more than interval + 5 minutes (regular) or `retry_delay` (re-check) in
+  the future, so a host booted with its clock far behind cannot sleep for days.
+  A warning is logged when the cap applies.
+- **A check that cannot be saved (or whose task panics) does not lose a pending
+  re-check:** a failed re-check is repeated after `retry_delay`.
+- **State-change events carry structured fields** (subject, from, to, reason) next
+  to the readable message; per-target event reads are a filtered scan.
 - **`RunReport` is the seam to notifications.** The state machine's
   `NotifyOffline` / `NotifyRecovery` effects are not acted on by the scheduler.
   After each saved run it calls `NotificationSink::run_finished(RunReport)`

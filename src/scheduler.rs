@@ -7,16 +7,40 @@
 //! Nothing else touches it, so there are no locks: other parts of the program talk
 //! to the loop by sending [`Command`]s through a [`SchedulerHandle`].
 //!
-//! The loop is a `tokio::select!` over three things and nothing else; there is no
+//! The loop is a `tokio::select!` over a few things and nothing else; there is no
 //! polling and no fixed tick:
 //!
 //! 1. `sleep_until(earliest next run)`: wakes exactly when the first target is due;
-//! 2. the **command channel**: a target was added, changed or deleted, or the user
+//! 2. `sleep_until(earliest reload retry)`: a target that could not be read from
+//!    the database after an add/edit command is tried again;
+//! 3. the **command channel**: a target was added, changed or deleted, or the user
 //!    pressed "check now";
-//! 3. the **results channel**: a spawned check task finished.
+//! 4. the **[`JoinSet`] of check tasks**: a spawned check task finished (or died).
 //!
 //! Whichever happens first is handled, then the loop goes around again and
 //! recomputes what it sleeps until.
+//!
+//! # Why a `JoinSet`
+//!
+//! A [`JoinSet`] is a group of spawned tasks you can wait on with `join_next()`
+//! ("give me whichever task finishes next"). The check tasks return their
+//! [`Finished`] report as their result, so no results channel is needed, and a
+//! task that **panics** shows up as an `Err` we can act on (the target is
+//! rescheduled) instead of being lost together with its "in flight" mark.
+//!
+//! # Telling the dashboard what is next
+//!
+//! Next-run times only exist in memory, so the loop publishes them through a
+//! [`tokio::sync::watch`] channel (one current value, many readers, readers only
+//! ever see the latest). [`SchedulerHandle::next_runs`] hands out a receiver of
+//! the map `target id -> NextRunInfo`.
+//!
+//! # Wall clock versus monotonic clock
+//!
+//! Stored times and computed run times are wall-clock (they must survive a
+//! restart); sleeping uses the monotonic clock. When the wall clock is wrong the
+//! two disagree, so every computed run is capped to what it could legitimately be
+//! ([`cap_ahead`]) and a warning is logged when the cap applies.
 //!
 //! # One next-run time per target
 //!
@@ -33,6 +57,9 @@
 //! most one check per target is in flight; triggers for a target that is busy are
 //! ignored. "Check now" (manual) leaves the regular schedule alone, unless it finds
 //! a failure, in which case the re-check it schedules replaces the pending time.
+//! If a check cannot be saved (database error) or its task panics, a pending
+//! re-check is not lost: a failed re-check is repeated after `retry_delay`, and
+//! otherwise the regular schedule continues.
 //!
 //! # After a restart
 //!
@@ -69,16 +96,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{self, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::probe::{self, CheckSpec, ProbeResult};
 use crate::state::{self, State, Status, Transition};
 use crate::store::codes::{SubjectKind, Trigger};
-use crate::store::{Store, StoreError};
+use crate::store::{Settings, Store, StoreError, Target};
 use check::{Finished, Outcome};
-use queue::{NextRuns, Rng};
+use queue::{MAX_JITTER, NextRuns, Rng};
 
 /// A new (or re-enabled) target is first checked this long after it appears.
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(3);
@@ -223,7 +250,13 @@ pub(crate) struct Env {
 /// For `TargetAdded`, `TargetChanged` and `TargetDeleted`, change the database
 /// **first**, then send the command: the scheduler re-reads the target from the
 /// database when it gets the command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `CheckNow` and `CheckAll` carry a [`oneshot`] sender: a channel that delivers
+/// exactly one value. The scheduler answers through it, which is how "check now"
+/// can tell the user whether anything was started. Use the
+/// [`SchedulerHandle::check_now`] / [`SchedulerHandle::check_all`] wrappers
+/// instead of building these by hand.
+#[derive(Debug)]
 #[allow(
     dead_code,
     reason = "sent by the web layer (milestone 6); only tests send them yet"
@@ -237,17 +270,63 @@ pub enum Command {
     /// A target was deleted: forget it. A check still in flight is dropped.
     TargetDeleted(u32),
     /// "Check now" for one target.
-    CheckNow(u32),
+    CheckNow {
+        id: u32,
+        reply: oneshot::Sender<CheckNowResult>,
+    },
     /// "Check now" for every enabled target.
-    CheckAll,
+    CheckAll {
+        reply: oneshot::Sender<CheckAllResult>,
+    },
     /// Stop the loop.
     Shutdown,
 }
+
+/// What happened to a "check now" for one target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "shown by the web layer (milestone 6)")]
+pub enum CheckNowResult {
+    /// A manual check was started.
+    Started,
+    /// A check of this target is already running; nothing was started.
+    Busy,
+    /// The target exists but is disabled, so it is not scheduled.
+    Disabled,
+    /// No such target.
+    Unknown,
+}
+
+/// What happened to a "check now" for all targets: how many enabled targets got a
+/// check and how many were skipped because one was already running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "shown by the web layer (milestone 6)")]
+pub struct CheckAllResult {
+    pub started: usize,
+    pub busy: usize,
+}
+
+/// When a target runs next, as published for the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by the dashboard (milestone 5)")]
+pub struct NextRunInfo {
+    /// Wall-clock time (Unix ms) of the next run. A run that is already due or in
+    /// progress reports the time it was published.
+    pub at_ms: i64,
+    /// The next run is a re-check of a Degraded subject, not a regular run.
+    pub retry: bool,
+    /// A check of this target is running right now.
+    pub in_flight: bool,
+}
+
+/// The published next-run info of every enabled target, by target id. Shared
+/// through an `Arc`, so handing a copy to a reader costs a pointer clone.
+pub type NextRunMap = Arc<HashMap<u32, NextRunInfo>>;
 
 /// A cheap-to-clone way to talk to the scheduler loop (hand it to the web layer).
 #[derive(Clone)]
 pub struct SchedulerHandle {
     tx: mpsc::Sender<Command>,
+    next_rx: watch::Receiver<NextRunMap>,
 }
 
 #[allow(
@@ -257,7 +336,7 @@ pub struct SchedulerHandle {
 impl SchedulerHandle {
     pub async fn send(&self, command: Command) {
         if self.tx.send(command).await.is_err() {
-            tracing::warn!(?command, "scheduler is not running, command dropped");
+            tracing::warn!("scheduler is not running, command dropped");
         }
     }
     pub async fn target_added(&self, id: u32) {
@@ -269,11 +348,36 @@ impl SchedulerHandle {
     pub async fn target_deleted(&self, id: u32) {
         self.send(Command::TargetDeleted(id)).await;
     }
-    pub async fn check_now(&self, id: u32) {
-        self.send(Command::CheckNow(id)).await;
+
+    /// Ask for a manual check of one target and wait for the answer. `None` if the
+    /// scheduler is not running (the reply channel was dropped unanswered).
+    pub async fn check_now(&self, id: u32) -> Option<CheckNowResult> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::CheckNow { id, reply }).await;
+        answer.await.ok()
     }
-    pub async fn check_all(&self) {
-        self.send(Command::CheckAll).await;
+
+    /// Ask for a manual check of every enabled target. `None` if the scheduler is
+    /// not running.
+    pub async fn check_all(&self) -> Option<CheckAllResult> {
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::CheckAll { reply }).await;
+        answer.await.ok()
+    }
+
+    /// When each enabled target runs next.
+    ///
+    /// A [`watch`] channel keeps **one current value** that many readers can
+    /// look at: the scheduler overwrites it whenever a next-run time, a re-check
+    /// flag or an in-flight flag changes, and a reader always sees the latest
+    /// value (intermediate ones may be skipped, which is what a dashboard wants).
+    /// `receiver.borrow()` gives the current map without waiting;
+    /// `receiver.changed().await` waits for the next update.
+    ///
+    /// The dashboard reads this instead of asking the database, because next-run
+    /// times only exist in the scheduler's memory.
+    pub fn next_runs(&self) -> watch::Receiver<NextRunMap> {
+        self.next_rx.clone()
     }
 }
 
@@ -300,25 +404,18 @@ impl Scheduler {
 /// Load the stored state, plan every enabled target and start the loop.
 pub async fn start(deps: Deps) -> Result<Scheduler, StoreError> {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
-    let (res_tx, res_rx) = mpsc::channel(64);
-    let mut lp = Loop {
-        env: Arc::new(Env {
-            store: deps.store,
-            clock: deps.clock,
-            runner: deps.runner,
-        }),
-        sink: deps.sink,
-        rng: deps.rng,
-        queue: NextRuns::default(),
-        intervals: HashMap::new(),
-        in_flight: HashSet::new(),
-        tasks: JoinSet::new(),
-        results_tx: res_tx,
-    };
+    let (next_tx, next_rx) = watch::channel(NextRunMap::default());
+    let mut lp = Loop::new(deps, next_tx);
     lp.plan_startup().await?;
-    let task = tokio::spawn(lp.run(cmd_rx, res_rx));
+    // Publish the startup plan before the handle exists, so the first reader
+    // already sees every target.
+    lp.publish();
+    let task = tokio::spawn(lp.run(cmd_rx));
     Ok(Scheduler {
-        handle: SchedulerHandle { tx: cmd_tx },
+        handle: SchedulerHandle {
+            tx: cmd_tx,
+            next_rx,
+        },
         task,
     })
 }
@@ -337,71 +434,194 @@ struct Loop {
     intervals: HashMap<u32, Duration>,
     /// Targets with a check task running.
     in_flight: HashSet<u32>,
-    /// The spawned check tasks (so they can be aborted on shutdown).
-    tasks: JoinSet<()>,
-    results_tx: mpsc::Sender<Finished>,
+    /// A re-check came due while a manual check of the target was still running,
+    /// so it was not started. If the manual check then fails to run (database
+    /// error), the re-check must not be lost.
+    retry_due_while_busy: HashSet<u32>,
+    /// The spawned check tasks.
+    ///
+    /// A [`JoinSet`] owns a group of spawned tasks and lets us wait for "whichever
+    /// finishes next" with `join_next()`. Each task returns its [`Finished`] value
+    /// as its result, so there is no separate results channel. It also reports a
+    /// task that **panicked** as an `Err` instead of silently losing it, and
+    /// `abort_all()` stops every task on shutdown.
+    tasks: JoinSet<Finished>,
+    /// Which target and trigger each spawned task belongs to. A task that panics
+    /// returns no [`Finished`], so this is how the loop learns whose check died.
+    running: HashMap<task::Id, (u32, Trigger)>,
+    /// Targets whose reload from the database failed, and when to try again.
+    reloads: HashMap<u32, Instant>,
+    /// The sender side of [`SchedulerHandle::next_runs`].
+    next_tx: watch::Sender<NextRunMap>,
+    /// What was last published (to skip publishing identical state).
+    published: HashMap<u32, PublishedSlot>,
 }
+
+/// (next run, is a re-check, is in flight) of one target, as last published.
+type PublishedSlot = (Option<Instant>, bool, bool);
 
 fn interval_secs(secs: u32) -> Duration {
     Duration::from_secs(u64::from(secs))
 }
 
+fn millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Sleep until `at`, or forever if there is nothing to wait for (the other
+/// `select!` branches can still wake the loop).
+async fn sleep_until_opt(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Limit how far in the future a computed run may be.
+///
+/// Next-run times are computed from the **wall clock** (they come from stored
+/// timestamps), but the loop sleeps on the monotonic clock. If the wall clock is
+/// wrong (a host booted with its clock far behind, a clock stepped backwards, a
+/// stored last check in the future), "wall time minus now" can be days or years
+/// and the target would not be checked for just as long. Every computed run
+/// therefore has a ceiling: what it could legitimately be at most (an interval
+/// plus jitter, or a retry delay). Returns the delay to use and whether the cap
+/// applied.
+fn cap_ahead(ahead_ms: i64, max_ahead: Duration) -> (Duration, bool) {
+    let ahead = Duration::from_millis(u64::try_from(ahead_ms.max(0)).unwrap_or(0));
+    if ahead > max_ahead {
+        (max_ahead, true)
+    } else {
+        (ahead, false)
+    }
+}
+
 impl Loop {
+    fn new(deps: Deps, next_tx: watch::Sender<NextRunMap>) -> Self {
+        Self {
+            env: Arc::new(Env {
+                store: deps.store,
+                clock: deps.clock,
+                runner: deps.runner,
+            }),
+            sink: deps.sink,
+            rng: deps.rng,
+            queue: NextRuns::default(),
+            intervals: HashMap::new(),
+            in_flight: HashSet::new(),
+            retry_due_while_busy: HashSet::new(),
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+            reloads: HashMap::new(),
+            next_tx,
+            published: HashMap::new(),
+        }
+    }
+
     /// The select loop; see the module docs.
-    async fn run(
-        mut self,
-        mut commands: mpsc::Receiver<Command>,
-        mut results: mpsc::Receiver<Finished>,
-    ) {
+    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         loop {
-            // Collect finished task handles so the JoinSet does not grow.
-            while let Some(joined) = self.tasks.try_join_next() {
-                if let Err(e) = joined {
-                    tracing::error!(error = %e, "check task failed");
-                }
-            }
-
-            let next = self.queue.next_at();
+            let next_run = self.queue.next_at();
+            let next_reload = self.reloads.values().min().copied();
             tokio::select! {
-                // 1. The earliest run is due. With nothing scheduled, wait forever
-                //    (the other two branches can still wake us).
-                () = async {
-                    match next {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => self.start_due_runs(),
+                // 1. The earliest run is due.
+                () = sleep_until_opt(next_run) => self.start_due_runs(),
 
-                // 2. Someone sent a command. `None` means every sender is gone.
+                // 2. A target that could not be loaded is due for another try.
+                () = sleep_until_opt(next_reload) => self.reload_due().await,
+
+                // 3. Someone sent a command. `None` means every sender is gone.
                 command = commands.recv() => match command {
                     Some(Command::Shutdown) | None => break,
                     Some(command) => self.handle_command(command).await,
                 },
 
-                // 3. A check task finished. We hold a sender ourselves, so the
-                //    channel never closes while the loop runs.
-                Some(finished) = results.recv() => self.finished(finished),
+                // 4. A check task finished, or died. `join_next_with_id` also
+                //    yields the task id, so a panicked task can be traced to its
+                //    target. With no tasks it would return `None` at once, hence
+                //    the guard: the branch is simply off then.
+                Some(joined) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
+                    self.task_joined(joined);
+                }
             }
+            // Whatever happened, tell the readers of `next_runs()` (if it changed).
+            self.publish();
         }
         self.tasks.abort_all();
         tracing::info!("scheduler stopped");
     }
 
-    // ---- time helpers
+    // ---- publishing
 
-    /// Convert a wall-clock time to an `Instant` to sleep until. Times in the past
-    /// become "now".
-    fn instant_at(&self, wall_ms: i64) -> Instant {
-        let ahead_ms = wall_ms.saturating_sub(self.env.clock.now_ms()).max(0);
-        Instant::now() + Duration::from_millis(u64::try_from(ahead_ms).unwrap_or(0))
+    /// Update the [`NextRunInfo`] map readers see through
+    /// [`SchedulerHandle::next_runs`], if anything changed.
+    fn publish(&mut self) {
+        let mut state: HashMap<u32, PublishedSlot> = HashMap::new();
+        for &id in self.intervals.keys() {
+            let slot = self.queue.get(id);
+            state.insert(
+                id,
+                (
+                    slot.map(|s| s.at),
+                    slot.is_some_and(|s| s.retry),
+                    self.in_flight.contains(&id),
+                ),
+            );
+        }
+        // Compare the monotonic times, not the derived wall times: those drift a
+        // millisecond between calls and would make every call look like a change.
+        if state == self.published {
+            return;
+        }
+        let now_ms = self.env.clock.now_ms();
+        let now = Instant::now();
+        let map: HashMap<u32, NextRunInfo> = state
+            .iter()
+            .map(|(&id, &(at, retry, in_flight))| {
+                let at_ms = at.map_or(now_ms, |at| {
+                    now_ms.saturating_add(millis(at.saturating_duration_since(now)))
+                });
+                (
+                    id,
+                    NextRunInfo {
+                        at_ms,
+                        retry,
+                        in_flight,
+                    },
+                )
+            })
+            .collect();
+        // `send_replace` works even when nobody is listening (plain `send` would
+        // report an error then).
+        self.next_tx.send_replace(Arc::new(map));
+        self.published = state;
     }
 
-    /// The next regular run of a run that started at `started_ms`.
+    // ---- time helpers
+
+    /// Convert a wall-clock time to an `Instant` to sleep until. Times in the
+    /// past become "now". `max_ahead` caps how far away the result may be (see
+    /// [`cap_ahead`]); `what` names the run in the warning when the cap applies.
+    fn instant_at(&self, wall_ms: i64, max_ahead: Duration, what: &str) -> Instant {
+        let ahead_ms = wall_ms.saturating_sub(self.env.clock.now_ms());
+        let (ahead, capped) = cap_ahead(ahead_ms, max_ahead);
+        if capped {
+            tracing::warn!(
+                what,
+                computed_secs = ahead_ms / 1000,
+                used_secs = ahead.as_secs(),
+                "computed run is implausibly far ahead (is the system clock wrong?), using the cap"
+            );
+        }
+        Instant::now() + ahead
+    }
+
+    /// The next regular run of a run that started at `started_ms`: one interval
+    /// plus jitter later, never more than `interval + MAX_JITTER` from now.
     fn regular_run_after(&mut self, started_ms: i64, interval: Duration) -> Instant {
         let jitter = queue::jitter(interval, &mut self.rng);
-        let at_ms = started_ms
-            .saturating_add(i64::try_from((interval + jitter).as_millis()).unwrap_or(i64::MAX));
-        self.instant_at(at_ms)
+        let at_ms = started_ms.saturating_add(millis(interval + jitter));
+        self.instant_at(at_ms, interval + MAX_JITTER, "regular run")
     }
 
     // ---- startup
@@ -448,8 +668,18 @@ impl Loop {
             if plan.at_ms <= now_ms {
                 overdue.push((target.id, plan.retry));
             } else {
-                self.queue
-                    .set(target.id, self.instant_at(plan.at_ms), plan.retry);
+                // A stored last check in the future (clock was wrong) would give
+                // a plan far beyond what an interval or retry delay allows.
+                let (max_ahead, what) = if plan.retry {
+                    (policy.retry_delay, "re-check after restart")
+                } else {
+                    (interval + MAX_JITTER, "regular run after restart")
+                };
+                self.queue.set(
+                    target.id,
+                    self.instant_at(plan.at_ms, max_ahead, what),
+                    plan.retry,
+                );
             }
         }
 
@@ -475,27 +705,57 @@ impl Loop {
             };
             // If a manual check of this target is still running, it counts as
             // this run: when it finishes it schedules the next one.
-            self.start_run(id, trigger);
+            if !self.start_run(id, trigger) && slot.retry {
+                self.retry_due_while_busy.insert(id);
+            }
         }
     }
 
-    /// Spawn a check task unless one is already running for this target.
-    fn start_run(&mut self, id: u32, trigger: Trigger) {
+    /// Spawn a check task unless one is already running for this target. Returns
+    /// whether a task was started.
+    fn start_run(&mut self, id: u32, trigger: Trigger) -> bool {
         if !self.in_flight.insert(id) {
             tracing::debug!(
                 target_id = id,
                 ?trigger,
                 "check already in flight, ignoring"
             );
-            return;
+            return false;
         }
         let env = Arc::clone(&self.env);
-        let results_tx = self.results_tx.clone();
-        self.tasks.spawn(async move {
-            let finished = check::run(&env, id, trigger).await;
-            // The loop only goes away on shutdown, when nobody needs the result.
-            let _ = results_tx.send(finished).await;
-        });
+        let handle = self
+            .tasks
+            .spawn(async move { check::run(&env, id, trigger).await });
+        self.running.insert(handle.id(), (id, trigger));
+        true
+    }
+
+    /// A task left the [`JoinSet`]: it finished normally, or it panicked.
+    fn task_joined(&mut self, joined: Result<(task::Id, Finished), task::JoinError>) {
+        match joined {
+            Ok((task_id, finished)) => {
+                self.running.remove(&task_id);
+                self.finished(finished);
+            }
+            Err(error) => {
+                // The task died before it could report (a panic in a probe, say).
+                // Without this the target would stay "in flight" forever and
+                // never be scheduled again. Report it as a run that failed to
+                // run, which reschedules the target like any other error.
+                let Some((id, trigger)) = self.running.remove(&error.id()) else {
+                    tracing::error!(%error, "an unknown check task failed");
+                    return;
+                };
+                tracing::error!(target_id = id, %error, "check task panicked");
+                self.finished(Finished {
+                    target_id: id,
+                    trigger,
+                    started_ms: self.env.clock.now_ms(),
+                    retry_delay: Settings::default().retry_delay,
+                    outcome: Outcome::Error("the check task panicked".into()),
+                });
+            }
+        }
     }
 
     /// A check task is done: decide the target's next run and report the run.
@@ -504,9 +764,11 @@ impl Loop {
             target_id: id,
             trigger,
             started_ms,
+            retry_delay,
             outcome,
         } = finished;
         self.in_flight.remove(&id);
+        let retry_was_due = self.retry_due_while_busy.remove(&id);
 
         let (recheck_at_ms, report) = match outcome {
             Outcome::TargetGone => {
@@ -517,19 +779,24 @@ impl Loop {
             }
             Outcome::Error(message) => {
                 tracing::error!(target_id = id, error = %message, "check failed to run");
-                (None, None)
+                self.reschedule_after_error(
+                    id,
+                    trigger == Trigger::Retry || retry_was_due,
+                    started_ms,
+                    retry_delay,
+                );
+                return;
             }
             Outcome::Done {
                 recheck_at_ms,
                 report,
-            } => (recheck_at_ms, Some(report)),
+            } => (recheck_at_ms, report),
         };
         // A re-check REPLACES whatever was pending (see `reschedule`).
-        let recheck = recheck_at_ms.map(|ms| self.instant_at(ms));
+        let recheck =
+            recheck_at_ms.map(|ms| self.instant_at(ms, retry_delay, "re-check after a failure"));
         self.reschedule(id, recheck, trigger, started_ms);
-        if let Some(report) = report {
-            self.sink.run_finished(report);
-        }
+        self.sink.run_finished(report);
     }
 
     /// Set the target's next run after a check. `recheck` is the re-check the
@@ -557,6 +824,35 @@ impl Loop {
         }
     }
 
+    /// The run could not be saved (database error, or the task panicked), so the
+    /// state machine has not seen it. Do not lose what was pending:
+    ///
+    /// - if the target has a pending run (a manual run leaves the regular run or
+    ///   a re-check in the queue), keep it as it is;
+    /// - a failed **re-check** is tried again after `retry_delay`, instead of
+    ///   waiting a whole interval with the target stuck in Degraded;
+    /// - anything else continues the regular schedule.
+    fn reschedule_after_error(
+        &mut self,
+        id: u32,
+        retry_was_due: bool,
+        started_ms: i64,
+        retry_delay: Duration,
+    ) {
+        let Some(interval) = self.intervals.get(&id).copied() else {
+            return;
+        };
+        if self.queue.get(id).is_some() {
+            return;
+        }
+        if retry_was_due {
+            self.queue.set(id, Instant::now() + retry_delay, true);
+        } else {
+            let at = self.regular_run_after(started_ms, interval);
+            self.queue.set(id, at, false);
+        }
+    }
+
     // ---- commands
 
     async fn handle_command(&mut self, command: Command) {
@@ -565,30 +861,83 @@ impl Loop {
             Command::TargetDeleted(id) => {
                 self.intervals.remove(&id);
                 self.queue.remove(id);
+                self.reloads.remove(&id);
             }
-            Command::CheckNow(id) => {
-                if self.intervals.contains_key(&id) {
-                    self.start_run(id, Trigger::Manual);
+            Command::CheckNow { id, reply } => {
+                let result = if self.intervals.contains_key(&id) {
+                    if self.start_run(id, Trigger::Manual) {
+                        CheckNowResult::Started
+                    } else {
+                        CheckNowResult::Busy
+                    }
                 } else {
-                    tracing::debug!(target_id = id, "check now: target is not scheduled");
-                }
+                    // Not scheduled: disabled, or not there at all?
+                    match self.env.store.get_target(id).await {
+                        Ok(Some(_)) => CheckNowResult::Disabled,
+                        Ok(None) => CheckNowResult::Unknown,
+                        Err(e) => {
+                            tracing::warn!(target_id = id, error = %e, "check now: cannot read target");
+                            CheckNowResult::Unknown
+                        }
+                    }
+                };
+                // The asker may have gone away; nothing to do then.
+                let _ = reply.send(result);
             }
-            Command::CheckAll => {
+            Command::CheckAll { reply } => {
                 let ids: Vec<u32> = self.intervals.keys().copied().collect();
+                let mut result = CheckAllResult {
+                    started: 0,
+                    busy: 0,
+                };
                 for id in ids {
-                    self.start_run(id, Trigger::Manual);
+                    if self.start_run(id, Trigger::Manual) {
+                        result.started += 1;
+                    } else {
+                        result.busy += 1;
+                    }
                 }
+                let _ = reply.send(result);
             }
             Command::Shutdown => {}
         }
     }
 
-    /// Re-read a target after it was added or edited and fix its schedule.
+    /// Load a target after it was added or edited and fix its schedule.
     async fn reload_target(&mut self, id: u32) {
-        let target = match self.env.store.get_target(id).await {
+        self.reloads.remove(&id);
+        let loaded = self.env.store.get_target(id).await;
+        self.apply_reload(id, loaded).await;
+    }
+
+    /// Try again the reloads whose delay is over.
+    async fn reload_due(&mut self) {
+        let now = Instant::now();
+        let due: Vec<u32> = self
+            .reloads
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            self.reload_target(id).await;
+        }
+    }
+
+    /// Act on what was read from the database for a changed target.
+    async fn apply_reload(&mut self, id: u32, loaded: Result<Option<Target>, StoreError>) {
+        let target = match loaded {
             Ok(target) => target,
             Err(e) => {
-                tracing::error!(target_id = id, error = %e, "cannot reload target");
+                // Without this the command is lost and a new target would never
+                // be scheduled. Try again in a moment.
+                tracing::warn!(
+                    target_id = id,
+                    error = %e,
+                    retry_in_secs = FIRST_CHECK_DELAY.as_secs(),
+                    "cannot load target, will try again"
+                );
+                self.reloads.insert(id, Instant::now() + FIRST_CHECK_DELAY);
                 return;
             }
         };
@@ -630,7 +979,7 @@ impl Loop {
         let at = if plan.at_ms <= now_ms {
             Instant::now() + FIRST_CHECK_DELAY
         } else {
-            self.instant_at(plan.at_ms)
+            self.instant_at(plan.at_ms, interval + MAX_JITTER, "regular run after edit")
         };
         self.queue.set(id, at, false);
     }

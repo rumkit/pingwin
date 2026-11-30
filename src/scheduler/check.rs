@@ -5,6 +5,7 @@
 //! scheduler decides what runs next.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use super::{Env, RunReport};
 use crate::probe::{CheckSpec, HttpsSpec, ProbeResult};
@@ -22,6 +23,11 @@ pub struct Finished {
     pub trigger: Trigger,
     /// Wall-clock start of the run (Unix ms); the regular schedule counts from it.
     pub started_ms: i64,
+    /// The re-check delay that applies to this target. Used when the run itself
+    /// failed to run (so no re-check time came out of the state machine) and to
+    /// cap a re-check time computed from a wrong clock. Falls back to the global
+    /// default when the settings could not be read.
+    pub retry_delay: Duration,
     pub outcome: Outcome,
 }
 
@@ -42,7 +48,8 @@ pub enum Outcome {
 /// Run one check of `target_id` and save the result.
 pub async fn run(env: &Env, target_id: u32, trigger: Trigger) -> Finished {
     let started_ms = env.clock.now_ms();
-    let outcome = match run_inner(env, target_id, trigger, started_ms).await {
+    let mut retry_delay = Settings::default().retry_delay;
+    let outcome = match run_inner(env, target_id, trigger, started_ms, &mut retry_delay).await {
         Ok(outcome) => outcome,
         Err(e) => Outcome::Error(e.to_string()),
     };
@@ -50,6 +57,7 @@ pub async fn run(env: &Env, target_id: u32, trigger: Trigger) -> Finished {
         target_id,
         trigger,
         started_ms,
+        retry_delay,
         outcome,
     }
 }
@@ -59,12 +67,15 @@ async fn run_inner(
     target_id: u32,
     trigger: Trigger,
     started_ms: i64,
+    retry_delay: &mut Duration,
 ) -> Result<Outcome, crate::store::StoreError> {
     // Read the target fresh on every run, so edits apply from the next check on.
     let Some(target) = env.store.get_target(target_id).await? else {
         return Ok(Outcome::TargetGone);
     };
     let settings = env.store.load_settings().await?;
+    let policy = settings.policy_for(&target.row);
+    *retry_delay = policy.retry_delay;
     let stored: HashMap<SubjectKind, Status> = env
         .store
         .subjects(target_id)
@@ -77,7 +88,6 @@ async fn run_inner(
     let finished_ms = env.clock.now_ms();
 
     // Feed every probe result through the state machine.
-    let policy = settings.policy_for(&target.row);
     let mut transitions: Vec<(SubjectKind, Transition)> = Vec::new();
     for result in &results {
         let status = stored
@@ -192,11 +202,14 @@ fn events_of(
                 if let Some(reason) = reason {
                     message.push_str(&format!(" ({})", reason.label()));
                 }
+                // The readable message and the structured fields say the same
+                // thing; the timeline (milestone 5) reads the fields.
                 Some(NewEvent {
-                    time_ms,
-                    target_id: Some(target_id),
-                    kind: EventKind::StateChange,
-                    message,
+                    subject: Some(kind),
+                    from_state: Some(from.to_stored()),
+                    to_state: Some(to.to_stored()),
+                    reason: *reason,
+                    ..NewEvent::plain(time_ms, Some(target_id), EventKind::StateChange, message)
                 })
             }
             _ => None,

@@ -8,6 +8,7 @@
 //! virtual time".) The fake wall clock follows the same virtual time.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,10 +30,12 @@ fn secs(n: u64) -> Duration {
 
 // ------------------------------------------------------------------ fakes
 
-/// Wall clock that moves with tokio's (paused) clock.
+/// Wall clock that moves with tokio's (paused) clock, and that a test can step
+/// forwards or backwards (like an NTP correction or a wrong boot-time clock).
 struct TestClock {
     wall_at_start_ms: i64,
     started: Instant,
+    offset_ms: AtomicI64,
 }
 
 impl TestClock {
@@ -40,13 +43,21 @@ impl TestClock {
         Arc::new(Self {
             wall_at_start_ms: wall_ms,
             started: Instant::now(),
+            offset_ms: AtomicI64::new(0),
         })
+    }
+
+    /// Step the wall clock (the monotonic clock is not affected).
+    fn jump(&self, delta_ms: i64) {
+        self.offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
     }
 }
 
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
-        self.wall_at_start_ms + i64::try_from(self.started.elapsed().as_millis()).unwrap()
+        self.wall_at_start_ms
+            + i64::try_from(self.started.elapsed().as_millis()).unwrap()
+            + self.offset_ms.load(Ordering::SeqCst)
     }
 }
 
@@ -67,6 +78,8 @@ struct Behaviour {
 struct FakeInner {
     hosts: HashMap<String, Behaviour>,
     delay: Duration,
+    /// Probes of these hosts panic (after the delay), like a bug in a probe would.
+    panicking: bool,
     calls: Vec<Call>,
 }
 
@@ -92,6 +105,10 @@ impl FakeProbes {
     fn set_delay(&self, delay: Duration) {
         self.inner.lock().unwrap().delay = delay;
     }
+    /// Make every probe run panic (or stop doing so).
+    fn set_panicking(&self, panicking: bool) {
+        self.inner.lock().unwrap().panicking = panicking;
+    }
     fn calls(&self) -> Vec<Call> {
         self.inner.lock().unwrap().calls.clone()
     }
@@ -104,7 +121,7 @@ impl ProbeRunner for FakeProbes {
     fn run(&self, spec: CheckSpec) -> BoxFuture<Vec<ProbeResult>> {
         let this = self.clone();
         Box::pin(async move {
-            let (behaviour, delay) = {
+            let (behaviour, delay, panicking) = {
                 let mut inner = this.inner.lock().unwrap();
                 inner.calls.push(Call {
                     host: spec.host.clone(),
@@ -114,11 +131,12 @@ impl ProbeRunner for FakeProbes {
                     ping_up: true,
                     ssh_up: true,
                 });
-                (b, inner.delay)
+                (b, inner.delay, inner.panicking)
             };
             if !delay.is_zero() {
                 sleep(delay).await;
             }
+            assert!(!panicking, "the fake probe panics on purpose");
             let mut out = Vec::new();
             if behaviour.ping_up {
                 let mut ping = ProbeResult::success(SubjectKind::Ping, "fake");
@@ -627,17 +645,440 @@ async fn skipped_services_keep_their_state() {
         .unwrap();
     assert_eq!(ssh.state, State::Degraded);
     assert_eq!(ssh.retries_left, 1); // no retry was used up
-    let probes = h
+    let runs = h
         .store
-        .probe_results_between(id, i64::MIN, i64::MAX, 10)
+        .runs_between(id, i64::MIN, i64::MAX, 10)
         .await
         .unwrap();
     assert!(
-        probes
-            .iter()
+        runs.iter()
+            .flat_map(|(_, probes)| probes)
             .any(|p| p.kind == SubjectKind::Ssh && p.row.outcome == ProbeOutcome::Skipped.code())
     );
     h.stop().await;
+}
+
+// ---- gaps found in review
+
+fn approx(actual: i64, expected: i64) {
+    assert!(
+        (actual - expected).abs() <= 1,
+        "{actual} is not {expected} (+-1 ms)"
+    );
+}
+
+#[test]
+fn cap_ahead_limits_far_futures_only() {
+    let max = secs(10);
+    assert_eq!(cap_ahead(1_000, max), (Duration::from_secs(1), false));
+    assert_eq!(cap_ahead(10_000, max), (max, false));
+    assert_eq!(cap_ahead(10_001, max), (max, true));
+    assert_eq!(cap_ahead(i64::MAX, max), (max, true));
+    // The past means "now".
+    assert_eq!(cap_ahead(-5, max), (Duration::ZERO, false));
+    assert_eq!(cap_ahead(i64::MIN, max), (Duration::ZERO, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stored_last_check_in_the_future_does_not_delay_the_first_run() {
+    // The host booted with its clock far behind earlier, so the last check is
+    // stamped ten days from "now". Without a cap the next run would be 10 days away.
+    let (dir, store) = open_store();
+    let target = store
+        .create_target(target_row("web", "10.0.0.1", HOUR_SECS))
+        .await
+        .unwrap();
+    seed_run(&store, &target, T0_MS + 10 * 86_400_000, State::Online).await;
+    let h = start_with(dir, store, TestClock::new(T0_MS), Some(Box::new(|_| 0))).await;
+
+    sleep(secs(3899)).await;
+    assert!(h.probes.calls().is_empty());
+    sleep(secs(2)).await;
+    // The cap is interval + MAX_JITTER (5 minutes).
+    assert_eq!(h.probes.times_ms(), [T0_MS + 3_900_000]);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_degraded_target_with_a_future_last_check_rechecks_after_retry_delay() {
+    let (dir, store) = open_store();
+    let target = store
+        .create_target(target_row("web", "10.0.0.1", HOUR_SECS))
+        .await
+        .unwrap();
+    seed_run(&store, &target, T0_MS + 10 * 86_400_000, State::Degraded).await;
+    let h = start_with(dir, store, TestClock::new(T0_MS), Some(Box::new(|_| 0))).await;
+
+    sleep(secs(179)).await;
+    assert!(h.probes.calls().is_empty());
+    sleep(secs(2)).await;
+    assert_eq!(h.probes.times_ms(), [T0_MS + 180_000]);
+    let ran = h
+        .checks(target.id)
+        .await
+        .into_iter()
+        .find(|c| c.0 == T0_MS + 180_000)
+        .unwrap();
+    assert_eq!(ran.1, Trigger::Retry);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_stepped_back_during_a_check_does_not_postpone_the_next_run_for_days() {
+    let h = harness().await;
+    h.probes.set_delay(secs(100));
+    h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
+    sleep(secs(50)).await; // the first check (started at 3 s) is still running
+    assert_eq!(h.probes.calls().len(), 1);
+    h.clock.jump(-10 * 86_400_000); // NTP sets the clock ten days back
+
+    // The run finishes at 103 s; its next run is capped at interval + 5 min.
+    sleep(secs(3760)).await; // 3810 s
+    assert_eq!(h.probes.calls().len(), 1);
+    sleep(secs(250)).await; // 4060 s: due at 103 + 3900 = 4003 s
+    assert_eq!(h.probes.calls().len(), 2);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_regular_run_that_comes_due_during_a_manual_check_is_not_doubled() {
+    let h = harness().await;
+    let id = h.add(target_row("web", "10.0.0.1", 600)).await;
+    sleep(secs(4)).await;
+    h.probes.set_delay(secs(100));
+    sleep(secs(586)).await; // 590 s after the first run
+    assert_eq!(h.handle.check_now(id).await, Some(CheckNowResult::Started));
+
+    // The regular run (first + 600 s) comes due while the manual check runs.
+    sleep(secs(40)).await;
+    sleep(secs(100)).await;
+    assert_eq!(h.probes.calls().len(), 2);
+
+    // The manual check counts as that run: the next one is one interval after it.
+    sleep(secs(600)).await;
+    let times = h.probes.times_ms();
+    assert_eq!(times.len(), 3);
+    assert_eq!(times[2] - times[1], 600_000);
+    let triggers: Vec<Trigger> = h.checks(id).await.iter().map(|c| c.1).collect();
+    assert_eq!(
+        triggers,
+        [Trigger::Scheduled, Trigger::Manual, Trigger::Scheduled]
+    );
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lengthening_the_interval_pushes_the_next_run_out() {
+    let h = harness().await;
+    let mut row = target_row("web", "10.0.0.1", HOUR_SECS);
+    let id = h.add(row.clone()).await;
+    sleep(secs(4)).await;
+    let first = h.probes.times_ms()[0];
+
+    sleep(secs(60)).await;
+    row.interval_secs = 2 * HOUR_SECS;
+    h.store.update_target(id, row).await.unwrap();
+    h.handle.target_changed(id).await;
+    // The old interval would have run it at first + 1 h.
+    sleep(secs(3700)).await;
+    assert_eq!(h.probes.calls().len(), 1);
+    sleep(secs(3600)).await;
+    let times = h.probes.times_ms();
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[1] - first, 7_200_000);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn editing_the_interval_does_not_move_a_pending_recheck() {
+    let h = harness().await;
+    h.probes.set_ping("10.0.0.1", false);
+    let mut row = target_row("web", "10.0.0.1", HOUR_SECS);
+    let id = h.add(row.clone()).await;
+    sleep(secs(4)).await; // Degraded, re-check pending 180 s after the run
+    let first = h.probes.times_ms()[0];
+
+    sleep(secs(10)).await;
+    row.interval_secs = 600;
+    h.store.update_target(id, row).await.unwrap();
+    h.handle.target_changed(id).await;
+    sleep(secs(200)).await;
+    let times = h.probes.times_ms();
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[1] - first, 180_000);
+    assert_eq!(h.checks(id).await[1].1, Trigger::Retry);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_all_starts_every_enabled_target_and_counts_the_busy_ones() {
+    let h = harness().await;
+    let mut ids = Vec::new();
+    for n in 1..=3 {
+        let host = format!("10.0.0.{n}");
+        ids.push(h.add(target_row(&format!("t{n}"), &host, HOUR_SECS)).await);
+    }
+    let mut off = target_row("off", "10.0.0.9", HOUR_SECS);
+    off.enabled = false;
+    h.add(off).await;
+    sleep(secs(10)).await; // the three first checks are done
+    assert_eq!(h.probes.calls().len(), 3);
+
+    let result = h.handle.check_all().await.unwrap();
+    assert_eq!(
+        result,
+        CheckAllResult {
+            started: 3,
+            busy: 0
+        }
+    );
+    sleep(secs(1)).await;
+    assert_eq!(h.probes.calls().len(), 6); // the disabled target was left out
+    for id in ids {
+        assert_eq!(h.checks(id).await.last().unwrap().1, Trigger::Manual);
+    }
+
+    // With slow probes the second press finds everything busy.
+    h.probes.set_delay(secs(100));
+    let result = h.handle.check_all().await.unwrap();
+    assert_eq!(
+        result,
+        CheckAllResult {
+            started: 3,
+            busy: 0
+        }
+    );
+    let result = h.handle.check_all().await.unwrap();
+    assert_eq!(
+        result,
+        CheckAllResult {
+            started: 0,
+            busy: 3
+        }
+    );
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_now_says_what_it_did() {
+    let h = harness().await;
+    h.probes.set_delay(secs(100));
+    let id = h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
+    let mut off = target_row("off", "10.0.0.2", HOUR_SECS);
+    off.enabled = false;
+    let off_id = h.add(off).await;
+
+    assert_eq!(h.handle.check_now(999).await, Some(CheckNowResult::Unknown));
+    assert_eq!(
+        h.handle.check_now(off_id).await,
+        Some(CheckNowResult::Disabled)
+    );
+    sleep(secs(10)).await; // the first check of "web" is running
+    assert_eq!(h.handle.check_now(id).await, Some(CheckNowResult::Busy));
+    sleep(secs(200)).await;
+    assert_eq!(h.handle.check_now(id).await, Some(CheckNowResult::Started));
+    sleep(secs(1)).await;
+    assert_eq!(h.probes.calls().len(), 2);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabling_a_target_while_its_check_runs_keeps_it_unscheduled() {
+    let h = harness().await;
+    h.probes.set_delay(secs(100));
+    let mut row = target_row("web", "10.0.0.1", HOUR_SECS);
+    let id = h.add(row.clone()).await;
+    sleep(secs(10)).await; // in flight
+    row.enabled = false;
+    h.store.update_target(id, row.clone()).await.unwrap();
+    h.handle.target_changed(id).await;
+
+    sleep(secs(200)).await; // the check finishes and is saved...
+    assert_eq!(h.checks(id).await.len(), 1);
+    assert_eq!(h.sink.reports().len(), 1);
+    // ...but nothing is scheduled afterwards.
+    sleep(secs(2 * 3600)).await;
+    assert_eq!(h.probes.calls().len(), 1);
+    assert!(!h.handle.next_runs().borrow().contains_key(&id));
+
+    // It can be enabled again, and then it is not stuck "in flight".
+    row.enabled = true;
+    h.store.update_target(id, row).await.unwrap();
+    h.handle.target_changed(id).await;
+    sleep(secs(5)).await;
+    assert_eq!(h.probes.calls().len(), 2);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_check_does_not_leave_the_target_stuck() {
+    let h = harness().await;
+    h.probes.set_panicking(true);
+    let id = h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
+    sleep(secs(4)).await;
+    assert_eq!(h.probes.calls().len(), 1);
+    // Nothing was saved, and the target is not "in flight" any more.
+    assert!(h.checks(id).await.is_empty());
+    assert!(!h.handle.next_runs().borrow()[&id].in_flight);
+
+    h.probes.set_panicking(false);
+    assert_eq!(h.handle.check_now(id).await, Some(CheckNowResult::Started));
+    sleep(secs(1)).await;
+    assert_eq!(h.probes.calls().len(), 2);
+    assert_eq!(h.ping_state(id).await, State::Online);
+
+    // The regular schedule continues from the panicked run: one interval later.
+    sleep(secs(3600)).await;
+    assert_eq!(h.probes.calls().len(), 3);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_recheck_is_repeated_after_retry_delay_not_after_an_interval() {
+    let h = harness().await;
+    h.probes.set_ping("10.0.0.1", false);
+    let id = h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
+    sleep(secs(4)).await; // Degraded, re-check due 180 s later
+    let first = h.probes.times_ms()[0];
+
+    // The re-check cannot run (the task dies before it saves anything).
+    h.probes.set_panicking(true);
+    sleep(secs(180)).await;
+    assert_eq!(h.probes.calls().len(), 2);
+    assert_eq!(h.ping_state(id).await, State::Degraded);
+
+    // So it is tried again after another retry_delay, still as a re-check.
+    h.probes.set_panicking(false);
+    sleep(secs(180)).await;
+    let times = h.probes.times_ms();
+    assert_eq!(times.len(), 3);
+    assert_eq!(times[2] - times[1], 180_000);
+    assert_eq!(times[1] - first, 180_000);
+    assert_eq!(h.checks(id).await.last().unwrap().1, Trigger::Retry);
+    assert_eq!(h.ping_state(id).await, State::Offline);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_manual_check_keeps_the_pending_recheck() {
+    let h = harness().await;
+    h.probes.set_ping("10.0.0.1", false);
+    let id = h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
+    sleep(secs(4)).await;
+    let first = h.probes.times_ms()[0];
+
+    sleep(secs(60)).await;
+    h.probes.set_panicking(true);
+    h.handle.check_now(id).await;
+    sleep(secs(1)).await;
+    h.probes.set_panicking(false);
+
+    // The re-check still comes at its original time.
+    sleep(secs(130)).await;
+    let times = h.probes.times_ms();
+    assert_eq!(times.len(), 3);
+    assert_eq!(times[2] - first, 180_000);
+    assert_eq!(h.checks(id).await.last().unwrap().1, Trigger::Retry);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recheck_that_came_due_during_a_failing_manual_check_is_not_lost() {
+    let h = harness().await;
+    h.probes.set_ping("10.0.0.1", false);
+    let id = h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
+    sleep(secs(4)).await; // Degraded; re-check due at 183 s
+    h.probes.set_delay(secs(100));
+    h.probes.set_panicking(true);
+    sleep(secs(116)).await; // 120 s
+    h.handle.check_now(id).await; // runs from 120 s to 220 s, then panics
+    sleep(secs(150)).await; // 270 s: the re-check came due at 183 s, busy
+    h.probes.set_panicking(false);
+    h.probes.set_delay(Duration::ZERO);
+    assert_eq!(h.probes.calls().len(), 2);
+
+    // The panic at 220 s must not lose the re-check: another one 180 s later.
+    sleep(secs(140)).await; // 410 s
+    assert_eq!(h.probes.calls().len(), 3);
+    assert_eq!(h.checks(id).await.last().unwrap().1, Trigger::Retry);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn next_runs_are_published_for_the_dashboard() {
+    let h = harness().await;
+    let next = h.handle.next_runs();
+    assert!(next.borrow().is_empty());
+
+    h.probes.set_ping("10.0.0.1", false);
+    let id = h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
+    sleep(secs(1)).await;
+    let info = next.borrow()[&id];
+    assert_eq!((info.retry, info.in_flight), (false, false));
+    approx(info.at_ms, T0_MS + 3_000);
+
+    // While the first check runs it is marked in flight.
+    h.probes.set_delay(secs(20));
+    sleep(secs(5)).await; // 6 s: running until 23 s
+    assert!(next.borrow()[&id].in_flight);
+
+    // After a failure the re-check is published, flagged as a re-check.
+    sleep(secs(30)).await;
+    let info = next.borrow()[&id];
+    assert_eq!((info.retry, info.in_flight), (true, false));
+    // Finished at 23 s, plus the 180 s retry delay.
+    approx(info.at_ms, T0_MS + 23_000 + 180_000);
+
+    // A watcher is woken by changes.
+    let mut watcher = h.handle.next_runs();
+    watcher.borrow_and_update();
+    sleep(secs(200)).await;
+    assert!(watcher.has_changed().unwrap());
+
+    // Deleting the target removes it from the map.
+    h.store.delete_target(id).await.unwrap();
+    h.handle.target_deleted(id).await;
+    sleep(secs(1)).await;
+    assert!(next.borrow().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_reload_is_retried_instead_of_forgetting_the_target() {
+    let (_dir, store) = open_store();
+    let clock = TestClock::new(T0_MS);
+    let (next_tx, _next_rx) = watch::channel(NextRunMap::default());
+    let mut lp = Loop::new(
+        Deps {
+            store: store.clone(),
+            clock: clock.clone(),
+            runner: Arc::new(FakeProbes {
+                inner: Arc::default(),
+                clock,
+            }),
+            sink: Arc::new(CollectingSink::default()),
+            rng: Box::new(|_| 0),
+        },
+        next_tx,
+    );
+    let target = store
+        .create_target(target_row("web", "10.0.0.1", HOUR_SECS))
+        .await
+        .unwrap();
+
+    // The database fails when the scheduler reads the new target.
+    let failure = StoreError::Migration("disk on fire".into());
+    lp.apply_reload(target.id, Err(failure)).await;
+    assert!(lp.queue.get(target.id).is_none());
+    assert!(lp.reloads.contains_key(&target.id));
+
+    // After the delay the reload runs again and, now that the database works,
+    // the target gets scheduled.
+    sleep(FIRST_CHECK_DELAY).await;
+    lp.reload_due().await;
+    assert!(lp.reloads.is_empty());
+    assert!(lp.intervals.contains_key(&target.id));
+    assert!(lp.queue.get(target.id).is_some());
 }
 
 // ---- restart
@@ -695,6 +1136,53 @@ async fn restart_with_a_degraded_subject_rechecks_at_last_check_plus_retry_delay
     // subject goes Offline at once (a fresh state would only be Degraded).
     assert_eq!(h.ping_state(target.id).await, State::Offline);
     assert_eq!(h.sink.notify_counts(), (1, 0));
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_with_overdue_degraded_targets_staggers_them_as_rechecks() {
+    let (dir, store) = open_store();
+    let a = store
+        .create_target(target_row("a", "10.0.0.1", HOUR_SECS))
+        .await
+        .unwrap();
+    let b = store
+        .create_target(target_row("b", "10.0.0.2", HOUR_SECS))
+        .await
+        .unwrap();
+    seed_run(&store, &a, T0_MS, State::Degraded).await;
+    seed_run(&store, &b, T0_MS, State::Degraded).await;
+
+    // Restarted an hour later: both re-checks are long overdue.
+    let now = T0_MS + 3_600_000;
+    let h = start_with(dir, store, TestClock::new(now), Some(Box::new(|_| 0))).await;
+    sleep(secs(20)).await;
+
+    let first = STARTUP_DELAY.as_millis() as i64;
+    let step = STARTUP_STAGGER.as_millis() as i64;
+    let at: Vec<(String, i64)> = h
+        .probes
+        .calls()
+        .into_iter()
+        .map(|c| (c.host, c.at_ms - now))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("10.0.0.1".to_owned(), first),
+            ("10.0.0.2".to_owned(), first + step),
+        ]
+    );
+    // Labelled as re-checks, not as regular runs.
+    for id in [a.id, b.id] {
+        let ran = h
+            .checks(id)
+            .await
+            .into_iter()
+            .find(|c| c.0 > T0_MS)
+            .unwrap();
+        assert_eq!(ran.1, Trigger::Retry);
+    }
     h.stop().await;
 }
 
