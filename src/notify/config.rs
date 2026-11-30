@@ -77,7 +77,9 @@ pub enum ConfigStoreError {
 // ------------------------------------------------------------------ Telegram
 
 /// Telegram channel settings.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// `Debug` is written by hand below because the proxy URL may contain `user:pass@`.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct TelegramConfig {
     pub enabled: bool,
     /// `None` = not set. The `Secret` wrapper keeps the token out of logs.
@@ -85,7 +87,52 @@ pub struct TelegramConfig {
     /// Numeric chat id (may be negative for groups) or `@channelusername`.
     pub chat_id: String,
     /// `socks5://`, `socks5h://`, `http://` or `https://` URL; `None` = direct.
+    /// Environment variables such as `HTTPS_PROXY` are **not** consulted: a proxy is
+    /// used only if it is set here.
     pub proxy_url: Option<String>,
+}
+
+impl std::fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramConfig")
+            .field("enabled", &self.enabled)
+            .field("bot_token", &self.bot_token)
+            .field("chat_id", &self.chat_id)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_url_credentials),
+            )
+            .finish()
+    }
+}
+
+/// The URL with `user:password@` replaced by `***@`. Text that does not parse as a
+/// URL is replaced entirely, so nothing sensitive can slip through.
+pub fn redact_url_credentials(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("***");
+                let _ = parsed.set_password(None);
+            }
+            parsed.to_string()
+        }
+        Err(_) => "<invalid url>".to_owned(),
+    }
+}
+
+/// User name and password of a proxy URL (as written in the URL), so error texts can
+/// be scrubbed of them.
+pub fn proxy_credentials(url: &str) -> Vec<String> {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Vec::new();
+    };
+    [Some(parsed.username()), parsed.password()]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 impl TelegramConfig {

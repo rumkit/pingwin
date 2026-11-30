@@ -26,6 +26,20 @@
 //!    (`reqwest::Error::without_url`).
 //!
 //! No log statement in this module prints a URL.
+//!
+//! # Proxy
+//!
+//! A proxy is used **only** when one is configured explicitly. The client is built with
+//! `no_proxy()`, so the `HTTPS_PROXY` / `ALL_PROXY` environment variables are ignored:
+//! a stray variable in the container must not silently reroute (or break) alerts. The
+//! proxy credentials (`user:pass@`) are scrubbed from every error text and from `Debug`.
+//!
+//! # Rate limiting (HTTP 429)
+//!
+//! Telegram answers `429 Too Many Requests` with `parameters.retry_after` (seconds).
+//! That is **not** an outage: [`TelegramError::RateLimited`] carries the wait. A short
+//! wait (up to [`MAX_INLINE_WAIT`]) is honoured here and the request is tried once
+//! more; a longer one is returned to the caller, which schedules the next attempt.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,8 +55,12 @@ pub const DEFAULT_BASE_URL: &str = "https://api.telegram.org";
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause before the single retry.
 pub const RETRY_DELAY: Duration = Duration::from_secs(1);
-/// Telegram rejects messages longer than 4096 characters.
-const MAX_TEXT_CHARS: usize = 4000;
+/// Telegram rejects messages longer than 4096 characters; we stay below with margin.
+pub const MAX_TEXT_CHARS: usize = 4000;
+/// A `retry_after` up to this long is waited out inside [`TelegramClient::send_message`].
+pub const MAX_INLINE_WAIT: Duration = Duration::from_secs(30);
+/// Used when a 429 carries no `retry_after`.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TelegramError {
@@ -57,6 +75,9 @@ pub enum TelegramError {
     /// The API answered with `ok: false`.
     #[error("{}", api_message(*code, description))]
     Api { code: u16, description: String },
+    /// HTTP 429: too many requests. The service works; we must slow down.
+    #[error("Telegram rate limit hit (retry after {} s)", retry_after.as_secs())]
+    RateLimited { retry_after: Duration },
     #[error("unexpected response from Telegram (HTTP {0})")]
     BadResponse(u16),
     #[error("invalid proxy URL: {0}")]
@@ -81,7 +102,9 @@ impl TelegramError {
     fn is_transient(&self) -> bool {
         match self {
             TelegramError::Timeout | TelegramError::Proxy(_) | TelegramError::Connect(_) => true,
-            TelegramError::Api { code, .. } => *code == 429 || *code >= 500,
+            TelegramError::Api { code, .. } => *code >= 500,
+            // Handled separately in `call_with_retry`: Telegram dictates the wait.
+            TelegramError::RateLimited { .. } => false,
             TelegramError::BadResponse(status) => *status >= 500,
             TelegramError::NotConfigured | TelegramError::InvalidProxy(_) => false,
         }
@@ -104,6 +127,8 @@ pub struct TelegramClient {
     token: Secret<String>,
     chat_id: String,
     has_proxy: bool,
+    /// Proxy user name and password, scrubbed from error texts.
+    proxy_secrets: Vec<String>,
     retry_delay: Duration,
 }
 
@@ -124,21 +149,26 @@ impl TelegramClient {
         let mut builder = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(REQUEST_TIMEOUT)
-            .tls_backend_preconfigured(tls_config()?);
+            .tls_backend_preconfigured(tls_config()?)
+            // Never pick up HTTPS_PROXY / ALL_PROXY from the environment.
+            .no_proxy();
+        let mut proxy_secrets = Vec::new();
         if let Some(proxy) = &cfg.proxy_url {
+            proxy_secrets = super::config::proxy_credentials(proxy);
             let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|_| TelegramError::InvalidProxy("not a valid proxy URL".into()))?;
             builder = builder.proxy(proxy);
         }
-        let http = builder
-            .build()
-            .map_err(|e| TelegramError::Connect(redact(&chain(&e), token.expose())))?;
+        let http = builder.build().map_err(|e| {
+            TelegramError::Connect(scrub(&chain(&e), token.expose(), &proxy_secrets))
+        })?;
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),
             token,
             chat_id: cfg.chat_id.clone(),
             has_proxy: cfg.proxy_url.is_some(),
+            proxy_secrets,
             retry_delay: RETRY_DELAY,
         })
     }
@@ -181,6 +211,11 @@ impl TelegramClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, TelegramError> {
         match self.call(method, body).await {
+            Err(TelegramError::RateLimited { retry_after }) if retry_after <= MAX_INLINE_WAIT => {
+                tracing::warn!(?retry_after, method, "Telegram rate limit, waiting");
+                tokio::time::sleep(retry_after).await;
+                self.call(method, body).await
+            }
             Err(e) if e.is_transient() => {
                 tracing::warn!(error = %e, method, "Telegram request failed, retrying once");
                 tokio::time::sleep(self.retry_delay).await;
@@ -216,6 +251,12 @@ impl TelegramClient {
             .as_u64()
             .and_then(|c| u16::try_from(c).ok())
             .unwrap_or(status);
+        if code == 429 {
+            let retry_after = json["parameters"]["retry_after"]
+                .as_u64()
+                .map_or(DEFAULT_RETRY_AFTER, Duration::from_secs);
+            return Err(TelegramError::RateLimited { retry_after });
+        }
         let description = json["description"].as_str().unwrap_or("").to_owned();
         Err(TelegramError::Api {
             code,
@@ -224,7 +265,7 @@ impl TelegramClient {
     }
 
     fn classify(&self, e: &reqwest::Error) -> TelegramError {
-        let detail = redact(&chain(e), self.token.expose());
+        let detail = scrub(&chain(e), self.token.expose(), &self.proxy_secrets);
         if e.is_timeout() {
             TelegramError::Timeout
         } else if e.is_connect() && self.has_proxy {
@@ -307,6 +348,15 @@ pub fn redact(text: &str, token: &str) -> String {
             out.replace_range(start..end, "<token>");
         }
         search_from = start;
+    }
+    out
+}
+
+/// [`redact`] plus removal of the proxy credentials.
+fn scrub(text: &str, token: &str, proxy_secrets: &[String]) -> String {
+    let mut out = redact(text, token);
+    for secret in proxy_secrets {
+        out = out.replace(secret.as_str(), "<proxy-credential>");
     }
     out
 }
@@ -523,6 +573,58 @@ mod tests {
             "error for url (https://api.telegram.org/bot<token>/sendMessage)"
         );
         assert_eq!(redact("nothing here", ""), "nothing here");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_waits_retry_after_and_retries() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
+                {"ok": false, "error_code": 429, "description": "Too Many Requests: retry after 1",
+                 "parameters": {"retry_after": 1}}
+            )))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+            .mount(&server)
+            .await;
+        let started = std::time::Instant::now();
+        client(&server).send_message("x").await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    #[tokio::test]
+    async fn long_rate_limit_is_returned_not_waited() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
+                {"ok": false, "error_code": 429, "description": "Too Many Requests",
+                 "parameters": {"retry_after": 3600}}
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = client(&server).send_message("x").await.unwrap_err();
+        assert_eq!(
+            err,
+            TelegramError::RateLimited {
+                retry_after: Duration::from_secs(3600)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_credentials_never_appear_in_errors_or_debug() {
+        let proxy = "socks5h://proxyuser:proxy-pw-99@127.0.0.1:1";
+        let c = TelegramClient::new(&cfg(Some(proxy)), "http://example.invalid")
+            .unwrap()
+            .with_retry_delay(Duration::ZERO);
+        let err = c.send_message("x").await.unwrap_err();
+        let text = format!("{err} {err:?} {c:?} {:?}", cfg(Some(proxy)));
+        assert!(!text.contains("proxy-pw-99"), "{text}");
+        assert!(!text.contains("proxyuser"), "{text}");
     }
 
     #[test]

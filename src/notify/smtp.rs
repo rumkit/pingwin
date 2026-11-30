@@ -24,6 +24,10 @@ use super::config::{SmtpConfig, TlsMode};
 
 /// Time allowed for each step of an SMTP conversation (connect, each command).
 pub const SMTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Time allowed for the whole send. The per-step timeout alone is not enough: a server
+/// that answers slowly but steadily could keep a conversation going for minutes, and
+/// the notifier holds a lock while it sends.
+pub const SMTP_OVERALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SmtpError {
@@ -46,6 +50,24 @@ pub enum SmtpError {
 /// Send one plain-text email using `cfg`. The `enabled` flag is ignored: the caller
 /// decides whether the channel should be used (a "Send test" works while disabled).
 pub async fn send_email(cfg: &SmtpConfig, subject: &str, body: &str) -> Result<(), SmtpError> {
+    send_email_with_timeout(cfg, subject, body, SMTP_OVERALL_TIMEOUT).await
+}
+
+/// Like [`send_email`] with an explicit overall time limit (tests use a short one).
+/// When it runs out, the send future is dropped (which closes the connection) and
+/// [`SmtpError::Timeout`] is returned.
+pub async fn send_email_with_timeout(
+    cfg: &SmtpConfig,
+    subject: &str,
+    body: &str,
+    overall: Duration,
+) -> Result<(), SmtpError> {
+    tokio::time::timeout(overall, send_inner(cfg, subject, body))
+        .await
+        .unwrap_or(Err(SmtpError::Timeout))
+}
+
+async fn send_inner(cfg: &SmtpConfig, subject: &str, body: &str) -> Result<(), SmtpError> {
     if !cfg.is_complete() {
         return Err(SmtpError::NotConfigured);
     }
@@ -284,16 +306,36 @@ mod tests {
         assert!(err.to_string().starts_with("TLS handshake failed"));
     }
 
+    /// The overall limit turns a stalled server into `Timeout` (the per-step limit is
+    /// 15 s, far longer than this test waits).
     #[tokio::test]
-    async fn timeout_when_server_never_answers() {
+    async fn overall_timeout_stops_a_stalling_server() {
         let server = FakeSmtp::start(Behavior::Silent).await;
-        // Use a short timeout by racing; the real timeout is 15 s, too long for a test.
-        let result = tokio::time::timeout(
+        let started = std::time::Instant::now();
+        let err = send_email_with_timeout(
+            &cfg_for(server.port()),
+            "s",
+            "b",
             Duration::from_millis(300),
-            send_email(&cfg_for(server.port()), "s", "b"),
         )
-        .await;
-        assert!(result.is_err(), "expected the send to still be waiting");
+        .await
+        .unwrap_err();
+        assert_eq!(err, SmtpError::Timeout);
+        assert_eq!(err.to_string(), "connection timed out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// STARTTLS is mandatory: a server that does not offer it is never sent
+    /// credentials or mail in clear text.
+    #[tokio::test]
+    async fn starttls_without_server_support_fails_before_authenticating() {
+        let server = FakeSmtp::start(Behavior::Accept).await;
+        let mut cfg = cfg_for(server.port());
+        cfg.tls = TlsMode::StartTls;
+        let err = send_email(&cfg, "s", "b").await.unwrap_err();
+        assert!(matches!(err, SmtpError::Tls(_)), "{err:?}");
+        assert_eq!(server.auth_attempts(), 0);
+        assert!(server.messages().is_empty());
     }
 
     #[tokio::test]
@@ -310,12 +352,5 @@ mod tests {
             send_email(&cfg, "s", "b").await.unwrap_err(),
             SmtpError::Address { field: "to" }
         );
-    }
-
-    #[test]
-    fn classify_maps_timeouts() {
-        // Covered end to end above; this documents the messages the UI shows.
-        assert_eq!(SmtpError::Timeout.to_string(), "connection timed out");
-        assert_eq!(SmtpError::Refused.to_string(), "connection refused");
     }
 }

@@ -51,7 +51,8 @@ pub enum ConfigCommand {
     Show,
 }
 
-#[derive(Debug, Args)]
+/// `Debug` is written by hand: `--token` and `--proxy` may hold literal secrets.
+#[derive(Args)]
 pub struct TelegramArgs {
     /// Bot token from @BotFather. Use `-` to read it from a prompt or stdin instead
     /// (command line arguments end up in shell history).
@@ -72,7 +73,8 @@ pub struct TelegramArgs {
     pub disable: bool,
 }
 
-#[derive(Debug, Args)]
+/// `Debug` is written by hand: `--password` may hold a literal secret.
+#[derive(Args)]
 pub struct SmtpArgs {
     #[arg(long)]
     pub host: Option<String>,
@@ -97,6 +99,43 @@ pub struct SmtpArgs {
     pub enable: bool,
     #[arg(long)]
     pub disable: bool,
+}
+
+/// Show whether a secret argument was given, never its value.
+fn presence<T>(value: &Option<T>) -> &'static str {
+    if value.is_some() { "<given>" } else { "<none>" }
+}
+
+impl std::fmt::Debug for TelegramArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramArgs")
+            .field("token", &presence(&self.token))
+            .field("chat_id", &self.chat_id)
+            .field(
+                "proxy",
+                &self.proxy.as_deref().map(config::redact_url_credentials),
+            )
+            .field("no_proxy", &self.no_proxy)
+            .field("enable", &self.enable)
+            .field("disable", &self.disable)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SmtpArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpArgs")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &presence(&self.password))
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("enable", &self.enable)
+            .field("disable", &self.disable)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -302,6 +341,9 @@ async fn print_status(notifier: &Notifier) -> anyhow::Result<()> {
             (true, Some(ms)) => format!("unreachable since {}", iso(ms)),
         };
         println!("{name} status: {health}, {} queued", v.queued);
+        if let Some(e) = &v.config_error {
+            println!("  SETTINGS UNREADABLE: {e}");
+        }
         if let Some(e) = &v.last_error {
             println!("  last error: {e}");
         }
@@ -399,6 +441,24 @@ mod tests {
         let err = Store::open(&path).err().unwrap();
         let text = explain_open_error(err, "x").to_string();
         assert!(text.contains("stop the server first"), "{text}");
+    }
+
+    #[test]
+    fn debug_of_arguments_hides_secrets() {
+        let w = Wrapper::try_parse_from([
+            "x",
+            "telegram",
+            "--token",
+            "1:literal-token",
+            "--proxy",
+            "socks5h://u:proxy-pw@host:1080",
+        ])
+        .unwrap();
+        let text = format!("{w:?}");
+        assert!(!text.contains("literal-token"), "{text}");
+        assert!(!text.contains("proxy-pw"), "{text}");
+        let w = Wrapper::try_parse_from(["x", "smtp", "--password", "smtp-literal-pw"]).unwrap();
+        assert!(!format!("{w:?}").contains("smtp-literal-pw"));
     }
 
     #[test]

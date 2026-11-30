@@ -76,7 +76,7 @@ impl TargetChange {
     ///
     /// ```text
     /// notifier.handle(TargetChange::from_transitions(
-    ///     report.target_id, report.target_name, report.started_ms, &report.transitions))
+    ///     report.target_id, &report.target_name, report.started_ms, &report.transitions))
     /// ```
     pub fn from_transitions(
         target_id: u32,
