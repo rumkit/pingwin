@@ -77,6 +77,9 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ## Design decisions
 
+- **Migrations are append-only from the first deployment.** Until then the `seed`
+  migration may be edited freely, since no database exists that could break. After
+  that, migrations are never edited, replaced, reordered or removed, `seed` included.
 - **Edition 2024** on the current stable toolchain.
 - **Dependencies are added per milestone**, only when the code that needs them
   lands, to keep the build and the image small.

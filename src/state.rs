@@ -273,11 +273,12 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
                 effects.push(recheck(policy, now_ms));
             } else {
                 // No retries left → Offline, logged, notify.
+                // If the clock went backwards, never report failing after offline.
+                let failing_since_ms = failing_since_ms.min(now_ms);
                 new_status = offline(failing_since_ms, now_ms, reason);
                 effects.push(log(State::Degraded, State::Offline, Some(reason)));
                 effects.push(Effect::NotifyOffline {
-                    // If the clock went backwards, never report failing after offline.
-                    failing_since_ms: failing_since_ms.min(now_ms),
+                    failing_since_ms,
                     offline_since_ms: now_ms,
                     reason,
                 });

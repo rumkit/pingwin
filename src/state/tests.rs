@@ -457,6 +457,25 @@ fn offline_notice_clamps_failing_since_when_clock_went_backwards() {
             reason: Timeout,
         }
     );
+    assert_eq!(t.new_status.failing_since_ms, Some(now));
+
+    // Recovering later: the outage is consistent with the clamped values.
+    let later = now + 5 * MIN;
+    let r = step(t.new_status, Observation::Success, policy(1), later);
+    match r.effects.iter().find_map(|e| match e {
+        Effect::NotifyRecovery {
+            outage,
+            failing_since_ms,
+            offline_since_ms,
+        } => Some((*outage, *failing_since_ms, *offline_since_ms)),
+        _ => None,
+    }) {
+        Some((outage, failing, offline)) => {
+            assert!(failing <= offline);
+            assert!(outage > Duration::ZERO);
+        }
+        None => panic!("expected NotifyRecovery"),
+    }
 }
 
 #[test]

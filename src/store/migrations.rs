@@ -4,9 +4,10 @@
 //! applied**. A brand-new database has no row (version 0); an up-to-date one has
 //! `MIGRATIONS.len()`. On startup we run `MIGRATIONS[current..]`.
 //!
-//! The list is **append-only history**: a shipped entry is never edited, reordered
-//! or removed (not even `seed`), because databases in the field have already run it
-//! and only remember *how many* entries they ran. A schema change is a new function
+//! The list is **append-only history**: from the first deployment on, an entry is
+//! never edited, replaced, reordered or removed (not even `seed`), because databases
+//! in the field have already run it and only remember *how many* entries they ran.
+//! Until that first deployment no database exists, so `seed` may be edited freely. A schema change is a new function
 //! appended at the end.
 
 use std::path::{Path, PathBuf};
