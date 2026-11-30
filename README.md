@@ -3,6 +3,8 @@
 </p>
 # pingwin
 
+## What it is
+
 A small, self-hosted reachability monitor for a handful of servers. It checks
 each target with ICMP ping and optional SSH and HTTPS probes, records *why* a
 probe failed (timeout, refused, reset during TLS handshake, ...), and sends
@@ -14,7 +16,7 @@ Ships as a single static Rust binary in a `FROM scratch` container.
 
 **Status:** under development.
 
-## Roadmap
+### Roadmap
 
 1. Skeleton: config, logging, redb store with migrations, helper subcommands
 2. Probes: ping, SSH, HTTPS with failure classification
@@ -23,7 +25,7 @@ Ships as a single static Rust binary in a `FROM scratch` container.
 5. Dashboard (read-only): login and layout, overview, target detail, events
 6. Dashboard (write): targets, settings, check now, CSV export
 7. Notifications UI
-8. Packaging: Dockerfile, compose example, docs
+8. Packaging: Dockerfile, compose example, acceptance checks, docs
 
 ## Configuration
 
@@ -227,41 +229,102 @@ days, default 1 hour), plus a random jitter of up to 10% of the interval (at mos
 - The scheduler does not send alerts. After every run it hands a `RunReport` to a
   `NotificationSink` (for now one that only logs).
 
-### Managing targets from the command line (temporary)
+## Quick start (compose)
 
-Until the dashboard (milestone 6) can do it, targets are managed with
-subcommands that read `PINGWIN_DATA_DIR` (default `/data`):
+Build the image from source (about 8 MB) and start it with the example compose
+file:
 
 ```sh
-pingwin target add --name N --host H [--interval 1h] [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get]
-pingwin target list
-pingwin target rm <name>
-pingwin history <name> [--limit 20]
+docker build -t pingwin .
+cp docker-compose.example.yml docker-compose.yml
+cp .env.example .env
+docker run --rm -it pingwin hash-password   # PINGWIN_PASSWORD_HASH, write every $ as $$
+docker run --rm pingwin gen-key             # PINGWIN_SESSION_SECRET
+docker run --rm pingwin gen-key             # PINGWIN_ENCRYPTION_KEY
+docker compose up -d
 ```
 
-`--interval` takes `5m`, `1h`, `2d` ... (5 minutes to 7 days). `history` prints
-the recent checks, newest first, with every probe's outcome, failure reason and
-RTT:
+Then open <http://localhost:8080> (set `PINGWIN_COOKIE_SECURE=false` in `.env` if
+there is no HTTPS in front). The example file sets the `ping_group_range` sysctl,
+drops all capabilities, makes the root filesystem read-only (only the `/data`
+volume is writable) and sets `no-new-privileges`. See [Generating the password
+hash and key](#generating-the-password-hash-and-key) and [How ICMP permissions
+work](#how-icmp-permissions-work).
+
+## Configuration
+
+pingwin is configured with environment variables. Everything else (targets,
+schedules, notification channels) is edited in the dashboard and stored in the
+database.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `PINGWIN_LISTEN` | no | `0.0.0.0:8080` | Web server address (`IP:port`) |
+| `PINGWIN_DATA_DIR` | no | `/data` | Directory of the database file `pingwin.redb` |
+| `PINGWIN_PASSWORD_HASH` | yes | | argon2 hash of the dashboard password (`pingwin hash-password`) |
+| `PINGWIN_SESSION_SECRET` | yes | | Key for signing session cookies, at least 32 characters (`pingwin gen-key` output works) |
+| `PINGWIN_COOKIE_SECURE` | no | `true` | Set `false` to serve the dashboard over plain HTTP |
+| `PINGWIN_SESSION_DAYS` | no | `7` | Dashboard session lifetime in days, 1 to 365 |
+| `PINGWIN_ENCRYPTION_KEY` | yes | | Base64 of exactly 32 bytes, encrypts stored secrets (`pingwin gen-key`) |
+| `PINGWIN_LOG_FORMAT` | no | `text` | `text` or `json` |
+| `RUST_LOG` | no | `info` | Log level filter, e.g. `debug` or `pingwin=debug,info` |
+
+pingwin refuses to start if a required variable is missing or invalid, and names
+the variable in the error. Secret values are never logged.
+
+## Generating the password hash and key
+
+```sh
+docker run --rm -it pingwin hash-password   # asks twice, prints $argon2id$v=19$...
+docker run --rm pingwin gen-key             # for PINGWIN_ENCRYPTION_KEY
+docker run --rm pingwin gen-key             # again, for PINGWIN_SESSION_SECRET
+```
+
+`hash-password` also reads a single line from stdin when it is not a terminal
+(`echo 'my password' | pingwin hash-password`).
+
+The hash contains `$` characters. In a docker-compose file (`environment:` or
+`env_file:`), compose treats `$` as variable interpolation, so write every `$`
+as `$$`. In a shell, put the value in single quotes.
+
+## How ICMP permissions work
+
+pingwin sends ICMP echo requests **without** raw sockets. It opens an
+unprivileged ICMP *datagram* socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): the kernel
+builds and parses the ICMP headers, and allows this only for processes whose group
+is inside the sysctl `net.ipv4.ping_group_range` (it also covers IPv6). That is why
+the container needs **no `NET_RAW` capability** and no root: the compose example
+drops every capability and sets the sysctl for the container's network namespace
+instead:
+
+```yaml
+sysctls:
+  net.ipv4.ping_group_range: "0 2147483647"
+cap_drop: [ALL]
+```
+
+With `docker run` the same is `--sysctl net.ipv4.ping_group_range="0 2147483647"
+--cap-drop ALL`. If the group is not allowed, the ping fails with `socket_error`
+and this message:
 
 ```text
-$ pingwin history local --limit 2
-local (127.0.0.1)
-2026-11-30 17:08:27 UTC  scheduled
-  ping   success                      1 ms
-  ssh    failure  refused
-  https  failure  refused
-2026-11-30 17:03:27 UTC  scheduled
-  ping   success                      1 ms
-  ssh    failure  refused
-  https  failure  refused
+cannot open an ICMP socket: permission denied. pingwin uses unprivileged ICMP
+datagram sockets, which Linux only allows for groups listed in the sysctl
+net.ipv4.ping_group_range (it also covers IPv6). Allow all groups with `sysctl -w
+net.ipv4.ping_group_range="0 2147483647"` on the host, or `--sysctl
+net.ipv4.ping_group_range="0 2147483647"` on `docker run`.
 ```
 
-These commands open the database file directly, and redb allows only one process
-to have it open. **They only work while `pingwin serve` is stopped**; otherwise
-they fail with "the database is in use by another pingwin process". A target
-added this way is picked up the next time `serve` starts.
+Newer Docker versions already default the sysctl to an open range inside
+containers; the explicit setting keeps it working on older engines and documents
+the requirement. Try it with `pingwin probe <host>` (see [Probing a host
+manually](#probing-a-host-manually)).
 
-## Notifications
+## Notifications setup
+
+Quick pointers: [SMTP: 465 or 587?](#smtp-setup-465-or-587) for email, and
+[the command line](#notifications-from-the-command-line-temporary) to set up
+Telegram (bot token and chat id) until the dashboard forms exist.
 
 pingwin alerts through two channels. **Telegram** is the primary one, **email
 (SMTP)** is the backup. Both are stored in the database (secrets encrypted, see
@@ -403,9 +466,10 @@ Use whatever your provider documents; 587 + `starttls` is the most common.
 Certificates are checked against the built-in Mozilla roots (no system store is
 needed). An empty username means no authentication.
 
-### Temporary CLI (until the dashboard forms, milestone 7)
+### Notifications from the command line (temporary)
 
 ```sh
+
 # Telegram: --token - reads the token from a hidden prompt, or from stdin if piped
 echo "$BOT_TOKEN" | pingwin notify-config telegram --token - --chat-id 123456789 --enable
 pingwin notify-config telegram --proxy socks5h://127.0.0.1:1080   # or --no-proxy
@@ -428,6 +492,193 @@ pingwin notify-test telegram      # or: email
 - `notify-test` exits 1 and prints the exact error (`401 Unauthorized`,
   `chat not found`, `connection timed out`, `SMTP auth failed`, ...).
 
+## Dashboard
+
+A password-protected htmx dashboard served on `PINGWIN_LISTEN` (default port
+8080). Behind a reverse proxy, terminate TLS there and keep
+`PINGWIN_COOKIE_SECURE=true`.
+
+### Dashboard login, sessions and CSRF
+
+The dashboard is protected by one password (the argon2 hash in
+`PINGWIN_PASSWORD_HASH`). Only `/health`, `/login` and `/assets/*` are reachable
+without logging in.
+
+- **Session.** A successful login sets a signed cookie
+  (`pingwin_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure`
+  unless `PINGWIN_COOKIE_SECURE=false`). The cookie holds the expiry time and a
+  random per-session CSRF token, signed with HMAC-SHA256 using
+  `PINGWIN_SESSION_SECRET`. The server stores nothing, so **logout only clears
+  the cookie** in the browser: a copied cookie stays valid until it expires.
+  **Rotating `PINGWIN_SESSION_SECRET` logs everyone out** (and is the way to
+  revoke sessions). The lifetime is `PINGWIN_SESSION_DAYS`.
+- **Expired sessions.** A normal request is redirected to `/login` (303). An htmx
+  request (the 10 s polling fragments) gets `401` with `HX-Redirect: /login`.
+- **CSRF.** Every state-changing request is a POST and must carry the session's
+  CSRF token, either in the form field `csrf_token` or in the `X-CSRF-Token`
+  header (htmx requests get the header from `assets/pingwin.js`); otherwise 403.
+  `POST /login` has no session yet, so it uses a double-submit token: `GET /login`
+  sets a signed `pingwin_login` cookie and the form carries the same token.
+- **Rate limiting.** At most 5 login attempts per minute per client IP, and
+  50 per minute across all clients (a global budget, since this is a
+  single-user app: rotating addresses does not make guessing unlimited).
+  Attempts are counted when they start, in one locked step, so parallel
+  requests cannot slip past the limit; a successful login, or a "busy" refusal,
+  gives its attempt back. Over a limit you get `429` with `Retry-After` until the oldest attempt
+  leaves the window. At most 2 password checks (argon2, ~19 MiB each) run at
+  once; when both slots are busy a login gets `429` with `Retry-After: 1`. The
+  limiter is in memory (lost on restart) and bounded (4096 clients; IPv6 is
+  keyed by /64, IPv4-mapped IPv6 as plain IPv4). The client IP is the TCP peer
+  address; **`X-Forwarded-For` is not trusted**, so behind a reverse proxy all
+  users share the proxy's address and one limit. That is a known limitation; the
+  alternative (trusting the header blindly) would let anyone bypass the limit by
+  forging it.
+- **Hardening.** Responses carry a Content-Security-Policy that only allows the
+  binary's own scripts and styles, plus `nosniff`, `X-Frame-Options: DENY` and
+  `Referrer-Policy: no-referrer`.
+
+### Embedded assets
+
+CSS and JavaScript are compiled into the binary and served under `/assets/`
+(see `assets/README.md`). The dashboard uses **htmx 2.0.11** (`htmx.min.js`,
+downloaded unchanged from unpkg, license Zero-Clause BSD).
+
+### Pages
+
+_To be documented with the dashboard pages._
+
+### Data retention and export
+
+_To be documented with the retention and export work._
+
+## CLI commands
+
+`pingwin` with no subcommand runs `serve`. Everything is in the one binary, so
+with Docker a command is `docker run --rm pingwin <command>`; the ones that open
+the database also need `-v pingwin-data:/data`.
+
+| Command | What it does |
+|---|---|
+| `serve` | Run the monitor and dashboard (default) |
+| `hash-password` | Print the argon2 hash for `PINGWIN_PASSWORD_HASH` |
+| `gen-key` | Print a random 32-byte base64 key |
+| `healthcheck` | Exit 0 if the local server answers `/health` |
+| `probe <host>` | Run one check and print a report |
+| `target add / list / rm`, `history` | Manage targets, show recent checks (`serve` must be stopped) |
+| `notify-config`, `notify-test` | Configure and test Telegram / email (`serve` must be stopped) |
+
+### Healthcheck
+
+`pingwin healthcheck` sends `GET /health` to the local server (using
+`PINGWIN_LISTEN`; `0.0.0.0` / `::` are replaced by loopback) and exits 0 on
+HTTP 200, 1 otherwise. The Dockerfile uses it as `HEALTHCHECK`.
+
+### Probing a host manually
+
+`pingwin probe` runs one check, the same way the scheduler will, and prints a
+report. It needs no configuration or secrets.
+
+```sh
+pingwin probe <host> [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get] [--timeout SECS]
+```
+
+- `<host>`: IPv4 or IPv6 address, or a host name (first address the resolver
+  returns). Put it before the options: `--ssh`/`--https` take an optional port.
+- `--ssh`: also check SSH (default port 22): TCP connect and an `SSH-` banner.
+- `--https`: also check HTTPS (default port 443): TCP connect and TLS handshake.
+  `--sni` sets the TLS server name and `Host` header (default: the host);
+  `--get` also sends `GET /` and shows the status code.
+- `--timeout`: timeout of each service probe, 1 to 60 seconds (default 5).
+
+Services only run if the ping succeeds; otherwise they are shown as `skipped`.
+Exit code 0 if every probe succeeded, 1 otherwise.
+
+```text
+$ pingwin probe 1.1.1.1 --https --get
+probing 1.1.1.1
+ping   success
+  detail     1.1.1.1
+  replies    11 ms, 11 ms, 11 ms
+https  success
+  detail     1.1.1.1:443; TLSv1_3; certificate valid; GET / -> HTTP 301
+  connect    12 ms
+  handshake  18 ms
+  cert       valid
+  http       301
+```
+
+Ping needs unprivileged ICMP sockets: the sysctl `net.ipv4.ping_group_range`
+must include pingwin's group (it also applies to IPv6), e.g.
+`sysctl -w net.ipv4.ping_group_range="0 2147483647"` on the host or
+`--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
+not, the ping fails with `socket_error` and a message saying so.
+
+### Managing targets from the command line (temporary)
+
+Until the dashboard (milestone 6) can do it, targets are managed with
+subcommands that read `PINGWIN_DATA_DIR` (default `/data`):
+
+```sh
+pingwin target add --name N --host H [--interval 1h] [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get]
+pingwin target list
+pingwin target rm <name>
+pingwin history <name> [--limit 20]
+```
+
+`--interval` takes `5m`, `1h`, `2d` ... (5 minutes to 7 days). `history` prints
+the recent checks, newest first, with every probe's outcome, failure reason and
+RTT:
+
+```text
+$ pingwin history local --limit 2
+local (127.0.0.1)
+2026-11-30 17:08:27 UTC  scheduled
+  ping   success                      1 ms
+  ssh    failure  refused
+  https  failure  refused
+2026-11-30 17:03:27 UTC  scheduled
+  ping   success                      1 ms
+  ssh    failure  refused
+  https  failure  refused
+```
+
+These commands open the database file directly, and redb allows only one process
+to have it open. **They only work while `pingwin serve` is stopped**; otherwise
+they fail with "the database is in use by another pingwin process". A target
+added this way is picked up the next time `serve` starts.
+
+The `notify-config` and `notify-test` commands are described in
+[Notifications from the command line](#notifications-from-the-command-line-temporary).
+
+## Acceptance
+
+`scripts/acceptance.sh` (bash: Linux, macOS, WSL or git bash, with Docker) builds
+the image and checks the deliverables:
+
+1. `probe` gets ping replies with only the sysctl, as non-root, with
+   `--cap-drop ALL`, a read-only root and `no-new-privileges` (no `cap_add`).
+2. Without the sysctl the same command fails with the `ping_group_range` message.
+3. The image is under 30 MB.
+4. `serve` with three targets turns healthy, uses under 50 MB after about two
+   minutes idle, and `docker stop` takes under 2 seconds.
+
+```sh
+scripts/acceptance.sh                                # build and check
+SKIP_BUILD=1 IMAGE=pingwin:ci scripts/acceptance.sh  # check an existing image
+PROBE_IP=192.168.1.1 scripts/acceptance.sh           # no internet: ping the gateway
+```
+
+Last local run (Docker Desktop):
+
+| Check | Result |
+|---|---|
+| Ping without capabilities | pass (replies from 1.1.1.1) |
+| Error without the sysctl | pass (`socket_error`, names `net.ipv4.ping_group_range`) |
+| Image size | 8,447,520 bytes (8.4 MB) |
+| Idle memory (3 targets, ~2 min) | 6.1 MiB |
+| Healthcheck | healthy |
+| `docker stop` | 0.47 s |
+
 ## Development
 
 The monitor is Linux-only (unprivileged ICMP sockets, musl static build).
@@ -440,7 +691,12 @@ cargo test
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-CI runs the checks and the Docker build in parallel. A newer push to a PR cancels
+CI runs the checks, a fast-profile musl build and the Docker build. On pull
+requests the musl binary is built in its own job (warm cargo cache) and the
+Docker job only packages it (`docker build --target package-prebuilt`, binary
+at `prebuilt/pingwin`), which takes seconds. On master Docker builds the
+release image from source (full LTO). A plain `docker build .` always builds
+from source. A newer push to a PR cancels
 that PR's older run; runs on master are never cancelled.
 
 ## Design decisions
