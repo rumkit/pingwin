@@ -79,8 +79,13 @@ struct Harness {
 }
 
 fn harness_with(cookie_secure: bool, limiter: Option<LoginLimiter>) -> Harness {
+    harness_full(cookie_secure, limiter, super::ARGON2_SLOTS)
+}
+
+fn harness_full(cookie_secure: bool, limiter: Option<LoginLimiter>, slots: usize) -> Harness {
     let hash = cheap_hash(PASSWORD);
     let mut state = AppState::new(&config(cookie_secure, &hash));
+    state.argon2_slots = Arc::new(tokio::sync::Semaphore::new(slots));
     if let Some(l) = limiter {
         state.login_limiter = l;
     }
@@ -492,7 +497,8 @@ async fn successful_login_resets_the_per_ip_counter() {
 #[tokio::test]
 async fn parallel_attempts_sharing_one_form_cannot_exceed_the_limit() {
     let limiter = LoginLimiter::with_limits(Duration::from_secs(60), 5, 1000, 100);
-    let h = harness_with(false, Some(limiter));
+    // Plenty of argon2 slots, so only the limiter can cap the result.
+    let h = harness_full(false, Some(limiter), 100);
     // One login form, reused by every request.
     let (cookie, token) = fetch_login_form(&h.app).await;
 
@@ -504,19 +510,26 @@ async fn parallel_attempts_sharing_one_form_cannot_exceed_the_limit() {
             &cookie,
             &[("password", "wrong"), ("csrf_token", &token)],
         );
-        tasks.spawn(async move { send(&app, req).await.status() });
+        tasks.spawn(async move {
+            let resp = send(&app, req).await;
+            (resp.status(), body_text(resp).await)
+        });
     }
     let (mut wrong, mut limited) = (0, 0);
-    while let Some(status) = tasks.join_next().await {
-        match status.unwrap() {
+    while let Some(result) = tasks.join_next().await {
+        let (status, body) = result.unwrap();
+        match status {
             StatusCode::UNAUTHORIZED => wrong += 1,
-            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            StatusCode::TOO_MANY_REQUESTS => {
+                // The rate limit, not the "busy" refusal.
+                assert!(body.contains("Too many"), "unexpected 429: {body}");
+                limited += 1;
+            }
             other => panic!("unexpected status {other}"),
         }
     }
-    // At most 5 reached the password check; every other request got 429.
-    assert!(wrong <= 5, "{wrong} requests reached the password check");
-    assert_eq!(wrong + limited, 10);
+    assert_eq!(wrong, 5, "requests that reached the password check");
+    assert_eq!(limited, 5);
 }
 
 #[tokio::test]
@@ -536,6 +549,34 @@ async fn busy_argon2_slots_give_429_with_retry_after() {
     assert!(body_text(resp).await.contains("busy"));
     // The slots come back once the work is done.
     drop(held);
+    assert_eq!(
+        attempt_login(&h.app, PASSWORD).await.status(),
+        StatusCode::SEE_OTHER
+    );
+}
+
+#[tokio::test]
+async fn busy_refusals_do_not_count_towards_the_limit() {
+    let limiter = LoginLimiter::with_limits(Duration::from_secs(60), 2, 1000, 100);
+    let h = harness_with(false, Some(limiter));
+    let held = h
+        .state
+        .argon2_slots
+        .clone()
+        .try_acquire_many_owned(super::ARGON2_SLOTS as u32)
+        .unwrap();
+    // Far more busy refusals than the limit of 2 ...
+    for _ in 0..10 {
+        let resp = attempt_login(&h.app, PASSWORD).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(body_text(resp).await.contains("busy"));
+    }
+    drop(held);
+    // ... and the client can still use its full allowance.
+    assert_eq!(
+        attempt_login(&h.app, "wrong").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         attempt_login(&h.app, PASSWORD).await.status(),
         StatusCode::SEE_OTHER
@@ -614,6 +655,10 @@ async fn dashboard_works_with_a_duplicate_session_cookie() {
 async fn post_to_every_route_is_never_a_success() {
     // Every path the router serves (the fallback included). POST /login is the
     // one route that legitimately accepts POSTs without a session.
+    //
+    // MAINTAINED BY HAND: axum cannot list its routes, so a route added to the
+    // router in `web/mod.rs` must also be added here, or this test says nothing
+    // about it.
     let paths = [
         "/",
         "/fragments/overview",

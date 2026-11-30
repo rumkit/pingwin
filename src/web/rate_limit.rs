@@ -5,7 +5,8 @@
 //!   until the oldest attempt leaves the window;
 //! - global: [`GLOBAL_MAX_ATTEMPTS`] attempts across all clients, so rotating
 //!   addresses (a botnet, or many IPv6 /64s) cannot make guessing unlimited.
-//!   This is a single-user app, so one global budget is no real hardship.
+//!   The trade-off (a distributed attacker can keep the global budget full and
+//!   block new logins) is explained in the README, "Design decisions".
 //!
 //! # Why attempts are counted up front, not failures afterwards
 //!
@@ -51,6 +52,23 @@ struct Attempts {
     global: Vec<Instant>,
 }
 
+/// Which limit refused an attempt, and for how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// This client used up its own attempts.
+    Client(Duration),
+    /// The budget shared by all clients is spent (this client may never have tried).
+    Global(Duration),
+}
+
+impl Refused {
+    pub fn wait(self) -> Duration {
+        match self {
+            Refused::Client(w) | Refused::Global(w) => w,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LoginLimiter {
     window: Duration,
@@ -81,12 +99,12 @@ impl LoginLimiter {
     }
 
     /// Ask to start a login attempt. `Ok(())` means the attempt is allowed *and
-    /// has been counted*; `Err(wait)` says how long until one would be allowed
-    /// (a refused attempt is not counted).
+    /// has been counted*; `Err(..)` says which limit hit and how long until an
+    /// attempt would be allowed (a refused attempt is not counted).
     ///
     /// Check and count happen under one lock, so concurrent requests cannot
     /// slip past the limit together (see the module docs).
-    pub fn try_begin(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+    pub fn try_begin(&self, ip: IpAddr, now: Instant) -> Result<(), Refused> {
         let mut a = self.lock();
         self.prune(&mut a, now);
         let key = client_key(ip);
@@ -99,10 +117,10 @@ impl LoginLimiter {
         if let Some(times) = a.per_client.get(&key)
             && times.len() >= self.max_attempts
         {
-            return Err(wait_for(times));
+            return Err(Refused::Client(wait_for(times)));
         }
         if a.global.len() >= self.global_max_attempts {
-            return Err(wait_for(&a.global));
+            return Err(Refused::Global(wait_for(&a.global)));
         }
 
         a.per_client.entry(key).or_default().push(now);
@@ -122,15 +140,30 @@ impl LoginLimiter {
         Ok(())
     }
 
-    /// The attempt succeeded: forget the client's attempts and give back the
-    /// global slots they used, so a correct password never eats the failure
-    /// budget.
+    /// The attempt succeeded: forget the client's attempts and remove exactly
+    /// those entries from the global window, so a correct password never eats
+    /// the budget.
     pub fn finish_success(&self, ip: IpAddr) {
         let mut a = self.lock();
-        let removed = a.per_client.remove(&client_key(ip)).map_or(0, |t| t.len());
-        // Drop the same number of (most recent) global entries.
-        let keep = a.global.len().saturating_sub(removed);
-        a.global.truncate(keep);
+        let times = a.per_client.remove(&client_key(ip)).unwrap_or_default();
+        for t in times {
+            remove_one(&mut a.global, t);
+        }
+    }
+
+    /// The attempt never got to check a password (the server was busy): give
+    /// back the one counted by [`try_begin`](Self::try_begin) at time `now`, so
+    /// a refusal that is not the client's fault does not push it towards the limit.
+    pub fn finish_aborted(&self, ip: IpAddr, now: Instant) {
+        let mut a = self.lock();
+        let key = client_key(ip);
+        if let Some(times) = a.per_client.get_mut(&key) {
+            remove_one(times, now);
+            if times.is_empty() {
+                a.per_client.remove(&key);
+            }
+        }
+        remove_one(&mut a.global, now);
     }
 
     #[cfg(test)]
@@ -153,6 +186,13 @@ impl LoginLimiter {
         // A poisoned lock only means another thread panicked mid-update; the
         // data is still valid, so keep going.
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Remove one occurrence of `t` (if still there; it may have left the window).
+fn remove_one(times: &mut Vec<Instant>, t: Instant) {
+    if let Some(i) = times.iter().position(|x| *x == t) {
+        times.remove(i);
     }
 }
 
@@ -189,7 +229,10 @@ mod tests {
         for _ in 0..5 {
             assert!(l.try_begin(a, t0).is_ok());
         }
-        let wait = l.try_begin(a, t0 + Duration::from_secs(10)).unwrap_err();
+        let wait = l
+            .try_begin(a, t0 + Duration::from_secs(10))
+            .unwrap_err()
+            .wait();
         assert_eq!(wait, Duration::from_secs(50));
         // Another client is unaffected.
         assert!(l.try_begin(ip("192.0.2.2"), t0).is_ok());
@@ -230,7 +273,9 @@ mod tests {
             assert!(l.try_begin(ip(&format!("192.0.2.{i}")), t0).is_ok());
         }
         // A fourth, brand-new client is refused: the global budget is spent.
-        let wait = l.try_begin(ip("192.0.2.9"), t0).unwrap_err();
+        let refused = l.try_begin(ip("192.0.2.9"), t0).unwrap_err();
+        assert!(matches!(refused, Refused::Global(_)));
+        let wait = refused.wait();
         assert_eq!(wait, Duration::from_secs(60));
         // One client logs in successfully: its slot comes back.
         l.finish_success(ip("192.0.2.1"));
@@ -284,5 +329,55 @@ mod tests {
         assert!(l.try_begin(ip("::ffff:192.0.2.1"), t0).is_ok());
         assert!(l.try_begin(ip("::ffff:192.0.2.2"), t0).is_ok());
         assert!(l.try_begin(ip("::ffff:192.0.2.1"), t0).is_err());
+    }
+
+    #[test]
+    fn success_removes_the_clients_own_entries_not_the_newest() {
+        let l = limiter(5, 3, 100);
+        let t0 = Instant::now();
+        let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+        assert!(l.try_begin(a, t0).is_ok());
+        assert!(l.try_begin(b, t0 + Duration::from_secs(10)).is_ok());
+        assert!(l.try_begin(b, t0 + Duration::from_secs(20)).is_ok());
+        // `a` succeeds: its (oldest) entry goes, b's two stay.
+        l.finish_success(a);
+        let at = t0 + Duration::from_secs(30);
+        assert!(l.try_begin(ip("192.0.2.3"), at).is_ok());
+        let wait = l.try_begin(ip("192.0.2.4"), at).unwrap_err().wait();
+        // The oldest remaining entry is b's, from t0+10.
+        assert_eq!(wait, Duration::from_secs(40));
+    }
+
+    #[test]
+    fn aborted_attempts_are_given_back() {
+        let l = limiter(2, 1000, 100);
+        let t0 = Instant::now();
+        let a = ip("192.0.2.1");
+        for _ in 0..50 {
+            assert!(l.try_begin(a, t0).is_ok());
+            l.finish_aborted(a, t0);
+        }
+        assert_eq!(l.len(), 0);
+        assert!(l.try_begin(a, t0).is_ok());
+        assert!(l.try_begin(a, t0).is_ok());
+        assert!(l.try_begin(a, t0).is_err());
+    }
+
+    #[test]
+    fn concurrent_try_begin_lets_exactly_the_limit_through() {
+        let l = limiter(5, 1000, 100);
+        let t0 = Instant::now();
+        let a = ip("192.0.2.1");
+        let allowed = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..64 {
+                s.spawn(|| {
+                    if l.try_begin(a, t0).is_ok() {
+                        allowed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(allowed.into_inner(), 5);
     }
 }

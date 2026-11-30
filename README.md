@@ -83,8 +83,8 @@ without logging in.
   50 per minute across all clients (a global budget, since this is a
   single-user app: rotating addresses does not make guessing unlimited).
   Attempts are counted when they start, in one locked step, so parallel
-  requests cannot slip past the limit; a successful login gives its attempts
-  back. Over a limit you get `429` with `Retry-After` until the oldest attempt
+  requests cannot slip past the limit; a successful login, or a "busy" refusal,
+  gives its attempt back. Over a limit you get `429` with `Retry-After` until the oldest attempt
   leaves the window. At most 2 password checks (argon2, ~19 MiB each) run at
   once; when both slots are busy a login gets `429` with `Retry-After: 1`. The
   limiter is in memory (lost on restart) and bounded (4096 clients; IPv6 is
@@ -163,6 +163,14 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ## Design decisions
 
+- **Login lockout trade-off (deviates from SOW §4.6).** The SOW asks for a
+  per-IP limit only; pingwin adds a global budget (50 attempts per minute across
+  all clients) so that rotating addresses cannot make password guessing
+  unlimited. The cost: a distributed attacker (about 10 IPv4 addresses, or one
+  IPv6 /60) can keep the global budget full and block *new* logins. Existing
+  sessions keep working (7 days by default), and restarting pingwin clears the
+  in-memory limiter. Accepted for a single-user tool, because it bounds password
+  guessing worldwide.
 - **Migrations are append-only from the first deployment.** Until then the `seed`
   migration may be edited freely, since no database exists that could break. After
   that, migrations are never edited, replaced, reordered or removed, `seed` included.

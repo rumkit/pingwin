@@ -2,11 +2,11 @@
 //!
 //! Flow: `GET /login` shows the form and sets a signed pre-login CSRF cookie.
 //! `POST /login` checks, in this order: the rate limiter (which counts the
-//! attempt), the CSRF token, a free argon2 slot, then the password. On success it sets the signed session cookie
-//! (see `session.rs`) and redirects to `/`.
+//! attempt), the CSRF token, a free argon2 slot, then the password. On success
+//! it sets the signed session cookie (see `session.rs`) and redirects to `/`.
 
 use std::net::SocketAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Argon2, PasswordVerifier};
@@ -17,6 +17,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
+use super::rate_limit::Refused;
 use super::session::{self, LOGIN_COOKIE, SESSION_COOKIE};
 use super::{SharedState, csrf, pages};
 
@@ -141,6 +142,12 @@ pub struct LoginForm {
     csrf_token: String,
 }
 
+/// `Retry-After` value for a wait: whole seconds, rounded up, at least 1 (so
+/// the client never retries a moment too early).
+fn retry_after_secs(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
 /// Check a password against the stored argon2 PHC hash. The parameters (cost,
 /// salt) are read from the hash itself. Returns `false` for any problem.
 fn verify_password(hash: &str, password: &str) -> bool {
@@ -167,15 +174,21 @@ pub async fn login_submit(
     // 1. Rate limit first, before spending CPU on argon2. `try_begin` checks and
     //    counts the attempt in one step; counting only after the password check
     //    would let many parallel requests all pass the check first.
-    if let Err(wait) = state.login_limiter.try_begin(ip, state.clock.now()) {
-        let secs = wait.as_secs().max(1);
-        tracing::warn!(%ip, "login rate limited");
+    let began = state.clock.now();
+    if let Err(refused) = state.login_limiter.try_begin(ip, began) {
+        let secs = retry_after_secs(refused.wait());
+        tracing::warn!(%ip, ?refused, "login rate limited");
+        let message = match refused {
+            Refused::Client(_) => format!("Too many failed attempts. Try again in {secs} s."),
+            // This client may never have tried: do not blame it.
+            Refused::Global(_) => {
+                format!("Too many login attempts right now, try again in {secs} s.")
+            }
+        };
         return login_form(
             &state,
             StatusCode::TOO_MANY_REQUESTS,
-            Some(format!(
-                "Too many failed attempts. Try again in {secs} seconds."
-            )),
+            Some(message),
             Some(secs),
         );
     }
@@ -204,6 +217,8 @@ pub async fn login_submit(
     //    until the work is really finished (even if the client hangs up).
     let Ok(permit) = state.argon2_slots.clone().try_acquire_owned() else {
         tracing::warn!(%ip, "login busy: all argon2 slots in use");
+        // Not the client's fault: give the counted attempt back.
+        state.login_limiter.finish_aborted(ip, began);
         return login_form(
             &state,
             StatusCode::TOO_MANY_REQUESTS,
@@ -270,4 +285,17 @@ pub async fn logout(State(state): State<SharedState>) -> Response {
         &session::set_cookie(SESSION_COOKIE, "", 0, state.cookie_secure),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_rounds_up_with_a_minimum_of_one() {
+        assert_eq!(retry_after_secs(Duration::from_secs_f64(50.1)), 51);
+        assert_eq!(retry_after_secs(Duration::from_secs(50)), 50);
+        assert_eq!(retry_after_secs(Duration::from_millis(1)), 1);
+        assert_eq!(retry_after_secs(Duration::ZERO), 1);
+    }
 }

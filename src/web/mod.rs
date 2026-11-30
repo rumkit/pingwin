@@ -147,7 +147,9 @@ pub fn router(state: SharedState) -> Router {
     // state-changing route (POST/PUT/PATCH/DELETE) here; it belongs in
     // `protected`. The one exception is `POST /login`, which does its own
     // double-submit CSRF check. A test (`post_to_every_route_is_never_a_success`)
-    // fails if a route here accepts an anonymous POST.
+    // fails if a route here accepts an anonymous POST, but axum cannot list
+    // routes: that test's path list is maintained by hand, so every route added
+    // to this router must also be added there.
     Router::new()
         .route("/login", get(auth::login_page).post(auth::login_submit))
         .route("/assets/{name}", get(assets::serve))
