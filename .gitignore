@@ -6,3 +6,5 @@
 *.db-*
 *.redb
 *.redb.bak-v*
+# Git worktrees created by Claude Code agents
+/.claude/worktrees/
