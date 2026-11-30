@@ -17,7 +17,7 @@ Ships as a single static Rust binary in a `FROM scratch` container.
 2. Probes: ping, SSH, HTTPS with failure classification
 3. State machine and scheduler
 4. Notifications: Telegram, SMTP, failover, persistent queue
-5. Dashboard (read-only)
+5. Dashboard (read-only): foundation with login and layout done, data pages to follow
 6. Dashboard (write): targets, settings, check now, CSV export
 7. Notifications UI
 8. Packaging: Dockerfile, compose example, docs
@@ -35,6 +35,7 @@ database.
 | `PINGWIN_PASSWORD_HASH` | yes | | argon2 hash of the dashboard password (`pingwin hash-password`) |
 | `PINGWIN_SESSION_SECRET` | yes | | Key for signing session cookies, at least 32 characters (`pingwin gen-key` output works) |
 | `PINGWIN_COOKIE_SECURE` | no | `true` | Set `false` to serve the dashboard over plain HTTP |
+| `PINGWIN_SESSION_DAYS` | no | `7` | Dashboard session lifetime in days, 1 to 365 |
 | `PINGWIN_ENCRYPTION_KEY` | yes | | Base64 of exactly 32 bytes, encrypts stored secrets (`pingwin gen-key`) |
 | `PINGWIN_LOG_FORMAT` | no | `text` | `text` or `json` |
 | `RUST_LOG` | no | `info` | Log level filter, e.g. `debug` or `pingwin=debug,info` |
@@ -56,6 +57,51 @@ docker run --rm pingwin gen-key             # again, for PINGWIN_SESSION_SECRET
 The hash contains `$` characters. In a docker-compose file (`environment:` or
 `env_file:`), compose treats `$` as variable interpolation, so write every `$`
 as `$$`. In a shell, put the value in single quotes.
+
+### Dashboard login, sessions and CSRF
+
+The dashboard is protected by one password (the argon2 hash in
+`PINGWIN_PASSWORD_HASH`). Only `/health`, `/login` and `/assets/*` are reachable
+without logging in.
+
+- **Session.** A successful login sets a signed cookie
+  (`pingwin_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure`
+  unless `PINGWIN_COOKIE_SECURE=false`). The cookie holds the expiry time and a
+  random per-session CSRF token, signed with HMAC-SHA256 using
+  `PINGWIN_SESSION_SECRET`. The server stores nothing, so **logout only clears
+  the cookie** in the browser: a copied cookie stays valid until it expires.
+  **Rotating `PINGWIN_SESSION_SECRET` logs everyone out** (and is the way to
+  revoke sessions). The lifetime is `PINGWIN_SESSION_DAYS`.
+- **Expired sessions.** A normal request is redirected to `/login` (303). An htmx
+  request (the 10 s polling fragments) gets `401` with `HX-Redirect: /login`.
+- **CSRF.** Every state-changing request is a POST and must carry the session's
+  CSRF token, either in the form field `csrf_token` or in the `X-CSRF-Token`
+  header (htmx requests get the header from `assets/pingwin.js`); otherwise 403.
+  `POST /login` has no session yet, so it uses a double-submit token: `GET /login`
+  sets a signed `pingwin_login` cookie and the form carries the same token.
+- **Rate limiting.** At most 5 login attempts per minute per client IP, and
+  50 per minute across all clients (a global budget, since this is a
+  single-user app: rotating addresses does not make guessing unlimited).
+  Attempts are counted when they start, in one locked step, so parallel
+  requests cannot slip past the limit; a successful login, or a "busy" refusal,
+  gives its attempt back. Over a limit you get `429` with `Retry-After` until the oldest attempt
+  leaves the window. At most 2 password checks (argon2, ~19 MiB each) run at
+  once; when both slots are busy a login gets `429` with `Retry-After: 1`. The
+  limiter is in memory (lost on restart) and bounded (4096 clients; IPv6 is
+  keyed by /64, IPv4-mapped IPv6 as plain IPv4). The client IP is the TCP peer
+  address; **`X-Forwarded-For` is not trusted**, so behind a reverse proxy all
+  users share the proxy's address and one limit. That is a known limitation; the
+  alternative (trusting the header blindly) would let anyone bypass the limit by
+  forging it.
+- **Hardening.** Responses carry a Content-Security-Policy that only allows the
+  binary's own scripts and styles, plus `nosniff`, `X-Frame-Options: DENY` and
+  `Referrer-Policy: no-referrer`.
+
+### Embedded assets
+
+CSS and JavaScript are compiled into the binary and served under `/assets/`
+(see `assets/README.md`). The dashboard uses **htmx 2.0.11** (`htmx.min.js`,
+downloaded unchanged from unpkg, license Zero-Clause BSD).
 
 ### Healthcheck
 
@@ -180,6 +226,14 @@ that PR's older run; runs on master are never cancelled.
 
 ## Design decisions
 
+- **Login lockout trade-off (deviates from SOW §4.6).** The SOW asks for a
+  per-IP limit only; pingwin adds a global budget (50 attempts per minute across
+  all clients) so that rotating addresses cannot make password guessing
+  unlimited. The cost: a distributed attacker (about 10 IPv4 addresses, or one
+  IPv6 /60) can keep the global budget full and block *new* logins. Existing
+  sessions keep working (7 days by default), and restarting pingwin clears the
+  in-memory limiter. Accepted for a single-user tool, because it bounds password
+  guessing worldwide.
 - **Migrations are append-only from the first deployment.** Until then the `seed`
   migration may be edited freely, since no database exists that could break. After
   that, migrations are never edited, replaced, reordered or removed, `seed` included.
@@ -377,3 +431,23 @@ that PR's older run; runs on master are never cancelled.
   milestone 6.
 - **Time**: wall-clock Unix ms (`Clock`) for everything stored, `tokio::time::Instant`
   for sleeping. Both are injected so tests run on paused virtual time.
+- **`PINGWIN_SESSION_DAYS` is an addition to the spec's variable list**: the spec
+  wants a configurable session lifetime (default 7 days) but lists no variable for
+  it. It accepts 1 to 365.
+- **Sessions are a stateless signed cookie**, not `tower-sessions`: HMAC-SHA256
+  (`hmac` 0.13, `sha2` 0.11, constant-time check) over `s1.<expiry>.<csrf token>`.
+  No session table, nothing to clean up, but no server-side revocation (see
+  "Dashboard login").
+- **Askama for templates** (`askama` 0.16, compile-time checked, no JS build
+  step); htmx 2.0.11 is vendored rather than loaded from a CDN, so the dashboard
+  works offline and the CSP can stay `default-src 'self'`.
+- **argon2 verification runs on `spawn_blocking`** because it is deliberately
+  CPU- and memory-heavy and would otherwise stall the async worker thread.
+- **Login CSRF uses a signed double-submit cookie**, because no session exists yet
+  to hold a token.
+- **Rate limit ordering:** the limiter is consulted before the CSRF check and
+  argon2, so a locked-out client costs almost nothing. It counts attempts, not
+  failures, because checking first and recording the failure after the slow
+  password check would let parallel requests all pass the check.
+- **Duplicate cookies:** if the browser sends several cookies of the same name
+  (cookie tossing), each is tried and the first valid one is used.

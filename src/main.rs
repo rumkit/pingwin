@@ -124,7 +124,7 @@ async fn run_server() -> anyhow::Result<()> {
     let scheduler = scheduler::start(scheduler::Deps::production(store.clone())).await?;
     let _scheduler_handle = scheduler.handle();
 
-    let served = web::serve(config.listen, shutdown_signal()).await;
+    let served = web::serve(&config, shutdown_signal()).await;
     // Stop the scheduler whether or not the web server ended cleanly.
     scheduler.shutdown().await;
     served?;

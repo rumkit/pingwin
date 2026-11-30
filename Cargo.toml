@@ -8,15 +8,21 @@ publish = false
 [dependencies]
 anyhow = "1"
 argon2 = "0.6.0"
+askama = "0.16.1"
 axum = "0.8.9"
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
+hmac = "0.13.0"
 redb = "5.0.0"
 redb-derive = "0.2.1"
 rpassword = "7.5.5"
 # TLS: ring as the crypto provider (aws-lc-rs, the default, needs cmake/nasm to build).
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_urlencoded = "0.7"
+sha2 = "0.11.3"
+subtle = "2.6.1"
 surge-ping = "0.9.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync"] }
@@ -36,6 +42,8 @@ strip = true
 # The size cost is small for this binary.
 
 [dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
 # `test-util` gives `tokio::time::pause()`: scheduler tests run on virtual time.
 tokio = { version = "1.54.1", features = ["test-util"] }
 rcgen = "0.14.10"

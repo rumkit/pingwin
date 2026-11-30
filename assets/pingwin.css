@@ -1,0 +1,90 @@
+:root {
+  --bg: #f7f8fa;
+  --card: #ffffff;
+  --fg: #1c2126;
+  --muted: #5d6874;
+  --border: #d9dee4;
+  --accent: #1f6feb;
+  --accent-fg: #ffffff;
+  --error: #b42318;
+  --error-bg: #fdecea;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12161b;
+    --card: #1b2128;
+    --fg: #e6e9ed;
+    --muted: #9aa5b1;
+    --border: #2d3640;
+    --accent: #5b9bff;
+    --accent-fg: #0b1220;
+    --error: #ff8a80;
+    --error-bg: #3a1c1a;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+a { color: var(--accent); }
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+  padding: 0.75rem 1rem;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+}
+.brand { font-weight: 700; color: var(--fg); text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; flex: 1; }
+nav a { color: var(--muted); text-decoration: none; padding: 0.25rem 0; }
+nav a.active { color: var(--fg); border-bottom: 2px solid var(--accent); }
+.logout { margin: 0; }
+main { max-width: 60rem; margin: 0 auto; padding: 1rem; }
+h1 { font-size: 1.5rem; margin: 0.5rem 0 1rem; }
+.muted { color: var(--muted); }
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+}
+.narrow { max-width: 24rem; margin: 2rem auto; }
+label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; }
+input[type="password"], input[type="text"] {
+  width: 100%;
+  padding: 0.6rem;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+button {
+  margin-top: 1rem;
+  padding: 0.6rem 1rem;
+  font: inherit;
+  color: var(--accent-fg);
+  background: var(--accent);
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+button.link {
+  margin: 0;
+  padding: 0.25rem 0;
+  color: var(--muted);
+  background: none;
+  text-decoration: underline;
+}
+.error {
+  padding: 0.5rem 0.75rem;
+  color: var(--error);
+  background: var(--error-bg);
+  border-radius: 6px;
+}
