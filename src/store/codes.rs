@@ -108,6 +108,50 @@ u8_codes! {
     }
 }
 
+impl SubjectKind {
+    /// Short lowercase name for display, e.g. `ping`.
+    pub fn label(self) -> &'static str {
+        match self {
+            SubjectKind::Ping => "ping",
+            SubjectKind::Ssh => "ssh",
+            SubjectKind::Https => "https",
+            SubjectKind::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl ProbeOutcome {
+    /// Short lowercase name for display, e.g. `success`.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProbeOutcome::Success => "success",
+            ProbeOutcome::Failure => "failure",
+            ProbeOutcome::Skipped => "skipped",
+            ProbeOutcome::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl FailureReason {
+    /// The snake_case name used in the spec and in reports, e.g. `handshake_reset`.
+    pub fn label(self) -> &'static str {
+        match self {
+            FailureReason::Timeout => "timeout",
+            FailureReason::Unreachable => "unreachable",
+            FailureReason::SocketError => "socket_error",
+            FailureReason::Refused => "refused",
+            FailureReason::ResetAfterConnect => "reset_after_connect",
+            FailureReason::NoBanner => "no_banner",
+            FailureReason::BadBanner => "bad_banner",
+            FailureReason::HandshakeTimeout => "handshake_timeout",
+            FailureReason::HandshakeReset => "handshake_reset",
+            FailureReason::HandshakeError => "handshake_error",
+            FailureReason::ResolveFailed => "resolve_failed",
+            FailureReason::Unknown(_) => "unknown",
+        }
+    }
+}
+
 u8_codes! {
     /// Why a check ran.
     pub enum Trigger {
@@ -172,6 +216,15 @@ mod tests {
     round_trip!(trigger, Trigger);
     round_trip!(event_kind, EventKind);
     round_trip!(channel_status, ChannelStatus);
+
+    #[test]
+    fn failure_labels_are_unique() {
+        let labels: std::collections::HashSet<_> =
+            FailureReason::ALL.iter().map(|r| r.label()).collect();
+        assert_eq!(labels.len(), FailureReason::ALL.len());
+        assert_eq!(FailureReason::HandshakeReset.label(), "handshake_reset");
+        assert_eq!(FailureReason::Unknown(200).label(), "unknown");
+    }
 
     /// Pin a few codes: if one of these fails, someone renumbered a shipped code.
     #[test]
