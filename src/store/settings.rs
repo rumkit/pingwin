@@ -32,6 +32,10 @@ pub struct Settings {
     /// History older than this many days is deleted by the daily retention job.
     /// Default 365, valid 1..=3650.
     pub retention_days: u32,
+    /// `retention_days` is set but unusable (not a number, or outside 1..=3650), so
+    /// the default is in effect. Only the retention job reports this, with a
+    /// warning: `load_settings` runs for every check and must stay quiet.
+    pub retention_days_ignored: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +45,7 @@ impl Default for Settings {
             retry_count: 1,
             service_timeout: ServiceTimeout::default(),
             retention_days: DEFAULT_RETENTION_DAYS,
+            retention_days_ignored: false,
         }
     }
 }
@@ -76,19 +81,15 @@ impl Settings {
             .unwrap_or(defaults.service_timeout);
         // Unlike the timeout, retention is not clamped: a typo such as 0 or 36500
         // would silently delete everything or keep everything, so an out-of-range
-        // value is ignored (with a warning) and the default applies.
-        let retention_days = parse(RETENTION_DAYS)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| {
-                let ok = RETENTION_DAYS_RANGE.contains(n);
-                if !ok {
-                    tracing::warn!(value = n, "retention_days out of range 1..=3650, ignoring");
-                }
-                ok
-            })
-            .unwrap_or(defaults.retention_days);
+        // or non-numeric value (`-5`, `soon`) is ignored and the default applies.
+        // No warning here (this runs for every check); the retention job warns.
+        let retention_days = raw
+            .get(RETENTION_DAYS)
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|n| RETENTION_DAYS_RANGE.contains(n));
         Self {
-            retention_days,
+            retention_days: retention_days.unwrap_or(defaults.retention_days),
+            retention_days_ignored: raw.contains_key(RETENTION_DAYS) && retention_days.is_none(),
             retry_delay: parse(RETRY_DELAY_SECS).map_or(defaults.retry_delay, Duration::from_secs),
             retry_count: parse(RETRY_COUNT)
                 .map_or(defaults.retry_count, |n| u8::try_from(n).unwrap_or(u8::MAX)),
@@ -156,12 +157,11 @@ mod tests {
         assert_eq!(settings(&[]).retention_days, 365);
         assert_eq!(settings(&[(RETENTION_DAYS, "30")]).retention_days, 30);
         assert_eq!(settings(&[(RETENTION_DAYS, "3650")]).retention_days, 3650);
+        assert!(!settings(&[(RETENTION_DAYS, "30")]).retention_days_ignored);
         for bad in ["0", "3651", "-5", "soon"] {
-            assert_eq!(
-                settings(&[(RETENTION_DAYS, bad)]).retention_days,
-                365,
-                "{bad}"
-            );
+            let s = settings(&[(RETENTION_DAYS, bad)]);
+            assert_eq!(s.retention_days, 365, "{bad}");
+            assert!(s.retention_days_ignored, "{bad}");
         }
     }
 

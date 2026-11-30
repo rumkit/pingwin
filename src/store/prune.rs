@@ -23,6 +23,8 @@ use super::{Store, StoreError};
 /// compacts the file at its next start and clears it (see [`Store::compact_if_requested`]).
 const COMPACT_REQUESTED_KEY: &str = "compact_requested";
 
+/// Key in [`META`]: `now` of the last retention run (Unix ms).
+const LAST_RETENTION_KEY: &str = "last_retention_now_ms";
 /// Key in [`META`]: failed or interrupted compaction attempts since the request.
 const COMPACT_ATTEMPTS_KEY: &str = "compact_attempts";
 /// After this many failed attempts the compaction request is dropped.
@@ -50,6 +52,11 @@ impl Store {
     /// The tables are keyed `(target_id, time, ...)`, so a target's old rows are
     /// one contiguous run at the start of its key range. The loop hops from target
     /// to target instead of scanning the whole table.
+    ///
+    /// **A target's newest run is never deleted**, however old: there is always
+    /// at least one run per target left. That also means a wrong (far future)
+    /// clock cannot empty the history completely, and a disabled target keeps its
+    /// last result.
     pub async fn prune_runs_batch(
         &self,
         cutoff_ms: i64,
@@ -76,6 +83,22 @@ impl Store {
                         .map(|(key, _)| key.value());
                     let Some(first) = first else { break };
                     let target_id = first.target_id;
+                    // Rows strictly before this time may go: older than the cutoff
+                    // and older than the target's newest run.
+                    let newest = checks
+                        .range(
+                            CheckKeyV1 {
+                                target_id,
+                                started_ms: i64::MIN,
+                            }..=CheckKeyV1 {
+                                target_id,
+                                started_ms: i64::MAX,
+                            },
+                        )?
+                        .next_back()
+                        .transpose()?
+                        .map_or(i64::MIN, |(key, _)| key.value().started_ms);
+                    let cutoff_ms = cutoff_ms.min(newest);
                     if first.started_ms < cutoff_ms {
                         let budget = limit.saturating_sub(done.rows() as usize).max(1);
                         let old: Range<CheckKeyV1> = CheckKeyV1 {
@@ -132,10 +155,14 @@ impl Store {
     /// subject was in at that moment, and that is what this event says. (If a
     /// subject has no state change older than the cutoff, nothing needs keeping
     /// for it.) A single read transaction scanning only the old part of the log.
+    ///
+    /// Subjects of targets that no longer exist are not kept: nothing can show
+    /// their timeline any more.
     pub async fn events_to_keep(&self, cutoff_ms: i64) -> Result<BTreeSet<EventKeyV1>, StoreError> {
         self.run(move |db| {
             let txn = db.begin_read()?;
             let table = txn.open_table(EVENTS_V1)?;
+            let targets = txn.open_table(TARGETS_V1)?;
             let mut latest: BTreeMap<(u32, u8), EventKeyV1> = BTreeMap::new();
             for item in table.range(events_before(cutoff_ms))? {
                 let (key, row) = item?;
@@ -145,6 +172,9 @@ impl Store {
                     row.subject,
                     row.kind == EventKind::StateChange.code(),
                 ) {
+                    if targets.get(target)?.is_none() {
+                        continue;
+                    }
                     // Ascending order: a later event overwrites an earlier one.
                     latest.insert((target, subject), key.value());
                 }
@@ -219,6 +249,42 @@ impl Store {
             Ok(removed)
         })
         .await
+    }
+
+    /// `now` of the last retention run (Unix ms), for the clock guard in
+    /// `crate::retention`. `None` if it never ran.
+    pub async fn last_retention_ms(&self) -> Result<Option<i64>, StoreError> {
+        self.run(|db| {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(META)?;
+            Ok(table
+                .get(LAST_RETENTION_KEY)?
+                .map(|v| i64::try_from(v.value()).unwrap_or(i64::MAX)))
+        })
+        .await
+    }
+
+    /// Remember `now_ms` as the time of the last retention run.
+    pub async fn set_last_retention_ms(&self, now_ms: i64) -> Result<(), StoreError> {
+        self.run(move |db| {
+            let txn = db.begin_write()?;
+            txn.open_table(META)?
+                .insert(LAST_RETENTION_KEY, u64::try_from(now_ms).unwrap_or(0))?;
+            txn.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Start time of the newest check of any target.
+    pub async fn newest_check_ms(&self) -> Result<Option<i64>, StoreError> {
+        let mut newest = None;
+        for target in self.list_targets().await? {
+            if let Some(check) = self.last_check(target.id).await? {
+                newest = newest.max(Some(check.started_ms));
+            }
+        }
+        Ok(newest)
     }
 
     /// Ask for the file to be compacted the next time `serve` starts.

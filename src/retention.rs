@@ -10,8 +10,27 @@
 //!   timeline of a range starting at the cutoff needs to know what state each
 //!   subject was in at that moment, and that single event says so, so it stays.
 //!
+//! A target's **newest run is never deleted**, however old (see
+//! `Store::prune_runs_batch`): every target keeps at least one run. A disabled
+//! target thus keeps its last result.
+//!
 //! Never deleted: targets, current subject states, and notifications that are still
 //! waiting for delivery (some channel `Pending`), whatever their age.
+//!
+//! # Wall-clock guard
+//! If the system clock jumps far ahead, "older than `retention_days`" would match
+//! all of the history. [`run_checked`], which the daily job uses, therefore skips
+//! a run (with a warning) when
+//! - `now` is more than [`MAX_CLOCK_JUMP`] (7 days) past the previous retention
+//!   run (`last_retention_now_ms` in `meta`), or
+//! - at least one target is enabled but the newest stored run is older than
+//!   [`MAX_RUN_AGE`] (2 days) before `now`: the scheduler writes runs all the
+//!   time, so either it is not running or the clock is wrong.
+//!
+//! A skipped run still records its `now`, so after a long legitimate downtime the
+//! next daily run goes through (a clock that stays wrong is stopped by the second
+//! rule while the newest run is stale, and by the "newest run per target stays"
+//! rule in any case).
 //!
 //! # Batches
 //! Rows go in batches of [`BATCH_ROWS`], each batch in its own write transaction
@@ -51,6 +70,11 @@ pub const FIRST_RUN_DELAY: Duration = Duration::from_secs(60);
 pub const RUN_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// A run that deleted at least this many rows asks for compaction at next start.
 pub const COMPACT_THRESHOLD: u64 = 10_000;
+
+/// A run is skipped if `now` is more than this past the previous run.
+pub const MAX_CLOCK_JUMP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A run is skipped if targets are enabled and the newest run is older than this.
+pub const MAX_RUN_AGE: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 
 const MS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
 
@@ -139,6 +163,59 @@ pub async fn run_once(
     Ok(report)
 }
 
+/// Why a run is skipped, see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    /// `now` is far past the previous run (or the clock was set forward).
+    ClockJumped { last_run_ms: i64 },
+    /// A target is enabled but there is no run from the last [`MAX_RUN_AGE`].
+    NoRecentRuns { newest_run_ms: Option<i64> },
+}
+
+/// Check the clock guard for `now_ms`.
+pub async fn check_clock(store: &Store, now_ms: i64) -> Result<Option<Skip>, StoreError> {
+    if let Some(last_run_ms) = store.last_retention_ms().await?
+        && now_ms.saturating_sub(last_run_ms) > duration_ms(MAX_CLOCK_JUMP)
+    {
+        return Ok(Some(Skip::ClockJumped { last_run_ms }));
+    }
+    let any_enabled = store.list_targets().await?.iter().any(|t| t.row.enabled);
+    if any_enabled {
+        let newest_run_ms = store.newest_check_ms().await?;
+        if newest_run_ms.is_none_or(|ms| ms < now_ms.saturating_sub(duration_ms(MAX_RUN_AGE))) {
+            return Ok(Some(Skip::NoRecentRuns { newest_run_ms }));
+        }
+    }
+    Ok(None)
+}
+
+fn duration_ms(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// [`run_once`] behind the clock guard. `Ok(None)` means the run was skipped (a
+/// warning is logged). Either way `now_ms` is remembered as the last run time.
+pub async fn run_checked(
+    store: &Store,
+    now_ms: i64,
+    retention_days: u32,
+    options: Options,
+) -> Result<Option<Report>, StoreError> {
+    let report = match check_clock(store, now_ms).await? {
+        Some(skip) => {
+            tracing::warn!(
+                ?skip,
+                now_ms,
+                "retention: system clock looks wrong, skipping this run"
+            );
+            None
+        }
+        None => Some(run_once(store, now_ms, retention_days, options).await?),
+    };
+    store.set_last_retention_ms(now_ms).await?;
+    Ok(report)
+}
+
 /// The running background task. Stop it with [`RetentionTask::shutdown`].
 pub struct RetentionTask {
     stop: watch::Sender<bool>,
@@ -195,8 +272,17 @@ async fn run_logged(store: &Store, now_ms: i64, options: Options) {
             return;
         }
     };
-    match run_once(store, now_ms, settings.retention_days, options).await {
-        Ok(report) => tracing::info!(
+    if settings.retention_days_ignored {
+        let value = store.get_setting("retention_days").await.ok().flatten();
+        tracing::warn!(
+            value = ?value,
+            used = settings.retention_days,
+            "retention_days is not a number from 1 to 3650, using the default"
+        );
+    }
+    match run_checked(store, now_ms, settings.retention_days, options).await {
+        Ok(None) => {}
+        Ok(Some(report)) => tracing::info!(
             retention_days = settings.retention_days,
             checks = report.checks,
             probe_results = report.probe_results,
