@@ -18,11 +18,14 @@ pub const DATA_DIR: &str = "PINGWIN_DATA_DIR";
 pub const PASSWORD_HASH: &str = "PINGWIN_PASSWORD_HASH";
 pub const SESSION_SECRET: &str = "PINGWIN_SESSION_SECRET";
 pub const COOKIE_SECURE: &str = "PINGWIN_COOKIE_SECURE";
+pub const SESSION_DAYS: &str = "PINGWIN_SESSION_DAYS";
 pub const ENCRYPTION_KEY: &str = "PINGWIN_ENCRYPTION_KEY";
 pub const LOG_FORMAT: &str = "PINGWIN_LOG_FORMAT";
 
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080);
 const DEFAULT_DATA_DIR: &str = "/data";
+const DEFAULT_SESSION_DAYS: u32 = 7;
+const MAX_SESSION_DAYS: u32 = 365;
 /// Minimum length of the session secret. `pingwin gen-key` output (44 chars) qualifies.
 const MIN_SESSION_SECRET_LEN: usize = 32;
 
@@ -115,6 +118,8 @@ pub struct Config {
     pub password_hash: Secret<String>,
     pub session_secret: Secret<String>,
     pub cookie_secure: bool,
+    /// Dashboard session lifetime in days (1..=365).
+    pub session_days: u32,
     pub encryption_key: Secret<[u8; 32]>,
     pub log_format: LogFormat,
 }
@@ -153,6 +158,21 @@ impl Config {
             })?,
         };
 
+        let session_days = match non_empty(&lookup, SESSION_DAYS) {
+            None => DEFAULT_SESSION_DAYS,
+            Some(v) => v
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|d| (1..=MAX_SESSION_DAYS).contains(d))
+                .ok_or_else(|| {
+                    ConfigError::invalid(
+                        SESSION_DAYS,
+                        format!("expected a whole number of days from 1 to {MAX_SESSION_DAYS}, got `{v}`"),
+                    )
+                })?,
+        };
+
         let encryption_key = decode_key(&required(&lookup, ENCRYPTION_KEY)?)?;
         let log_format = LogFormat::from_lookup(&lookup)?;
 
@@ -162,6 +182,7 @@ impl Config {
             password_hash: Secret::new(password_hash),
             session_secret: Secret::new(session_secret),
             cookie_secure,
+            session_days,
             encryption_key: Secret::new(encryption_key),
             log_format,
         })
@@ -300,6 +321,7 @@ mod tests {
         assert_eq!(c.listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(c.data_dir, PathBuf::from("/data"));
         assert!(c.cookie_secure);
+        assert_eq!(c.session_days, 7);
         assert_eq!(c.log_format, LogFormat::Text);
         assert_eq!(c.encryption_key.expose()[31], 31);
     }
@@ -311,7 +333,9 @@ mod tests {
         env.insert(DATA_DIR, "/tmp/x".into());
         env.insert(COOKIE_SECURE, "false".into());
         env.insert(LOG_FORMAT, "JSON".into());
+        env.insert(SESSION_DAYS, "30".into());
         let c = load(&env).unwrap();
+        assert_eq!(c.session_days, 30);
         assert_eq!(c.listen, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(c.data_dir, PathBuf::from("/tmp/x"));
         assert!(!c.cookie_secure);
@@ -354,6 +378,10 @@ mod tests {
         for (var, value) in [
             (LISTEN, "localhost"),
             (COOKIE_SECURE, "maybe"),
+            (SESSION_DAYS, "0"),
+            (SESSION_DAYS, "366"),
+            (SESSION_DAYS, "-1"),
+            (SESSION_DAYS, "a week"),
             (LOG_FORMAT, "xml"),
         ] {
             let mut env = base();

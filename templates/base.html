@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  {% if layout.authed %}<meta name="csrf-token" content="{{ layout.csrf_token }}">{% endif %}
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
+  <title>{% block title %}pingwin{% endblock %}</title>
+  <link rel="stylesheet" href="/assets/pingwin.css">
+  <script src="/assets/htmx.min.js" defer></script>
+  <script src="/assets/pingwin.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/">pingwin</a>
+    {% if layout.authed %}
+    <nav>
+      <a href="/"{% if layout.active == "overview" %} class="active" aria-current="page"{% endif %}>Overview</a>
+      <a href="/events"{% if layout.active == "events" %} class="active" aria-current="page"{% endif %}>Events</a>
+      <a href="/settings"{% if layout.active == "settings" %} class="active" aria-current="page"{% endif %}>Settings</a>
+      <a href="/notifications"{% if layout.active == "notifications" %} class="active" aria-current="page"{% endif %}>Notifications</a>
+    </nav>
+    <form method="post" action="/logout" class="logout">
+      <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+      <button type="submit" class="link">Log out</button>
+    </form>
+    {% endif %}
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

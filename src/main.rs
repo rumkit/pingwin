@@ -158,7 +158,7 @@ async fn run_server() -> anyhow::Result<()> {
     .await?;
     let _scheduler_handle = scheduler.handle();
 
-    let served = web::serve(config.listen, shutdown_signal()).await;
+    let served = web::serve(&config, shutdown_signal()).await;
     // Shut down in dependency order: first the scheduler (no new alerts; its sink is
     // dropped with it), then let the consumer finish the alerts already handed over,
     // then stop the background task.
