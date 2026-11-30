@@ -6,8 +6,6 @@
 mod commands;
 mod config;
 mod crypto;
-#[allow(dead_code)]
-mod crypto;
 mod logging;
 // Module stubs are empty until their milestone lands.
 #[allow(dead_code)]
@@ -49,6 +47,12 @@ enum Command {
     ///
     /// Exits 0 if every probe succeeded, 1 otherwise. Needs no configuration.
     Probe(commands::ProbeArgs),
+    /// Configure the Telegram / email channels (temporary until the dashboard forms).
+    ///
+    /// Opens the database directly, so `serve` must be stopped.
+    NotifyConfig(notify::cli::ConfigArgs),
+    /// Send a test message through one channel using the saved settings.
+    NotifyTest(notify::cli::TestArgs),
 }
 
 #[tokio::main]
@@ -70,6 +74,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Probe(args) => {
             if !commands::probe(args).await? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::NotifyConfig(args) => notify::cli::run_config(args).await,
+        Command::NotifyTest(args) => {
+            if !notify::cli::run_test(args).await? {
                 std::process::exit(1);
             }
             Ok(())
