@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="assets/pingwin.png" alt="pingwin: versatile pinging solution" height="320">
+</p>
 # pingwin
 
 A small, self-hosted reachability monitor for a handful of servers. It checks
