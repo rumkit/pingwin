@@ -9,7 +9,6 @@ mod logging;
 // Module stubs are empty until their milestone lands.
 #[allow(dead_code)]
 mod notify;
-#[allow(dead_code)]
 mod probe;
 #[allow(dead_code)]
 mod scheduler;
@@ -43,6 +42,10 @@ enum Command {
     GenKey,
     /// Exit 0 if the local web server responds (used by Docker HEALTHCHECK).
     Healthcheck,
+    /// Probe a host once (ping, optionally SSH/HTTPS) and print a report.
+    ///
+    /// Exits 0 if every probe succeeded, 1 otherwise. Needs no configuration.
+    Probe(commands::ProbeArgs),
 }
 
 #[tokio::main]
@@ -62,14 +65,33 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Command::Probe(args) => {
+            if !commands::probe(args).await? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
 async fn serve() -> anyhow::Result<()> {
     // Logging first, so everything after it (including config errors) is logged in
-    // the chosen format.
+    // the chosen format. Only an invalid PINGWIN_LOG_FORMAT itself is reported as
+    // plain text, because there is no logger yet at that point.
     logging::init(LogFormat::from_lookup(|name| std::env::var(name).ok())?);
 
+    // Report fatal errors through the logger rather than returning them to `main`,
+    // which would print them as plain text (not JSON) to stderr.
+    if let Err(e) = run_server().await {
+        // `{:#}` joins the error chain into one line.
+        tracing::error!(error = %format_args!("{e:#}"), "fatal error, exiting");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Everything `serve` does after the logger is installed.
+async fn run_server() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     // Only non-secret fields are logged here; secrets are `Secret<_>` anyway.
     tracing::info!(

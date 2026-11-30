@@ -1,5 +1,5 @@
 //! Helper subcommands that do not need the full configuration:
-//! `hash-password`, `gen-key` and `healthcheck`.
+//! `hash-password`, `gen-key`, `healthcheck` and `probe`.
 
 use std::io::{BufRead, IsTerminal};
 use std::net::SocketAddr;
@@ -11,6 +11,9 @@ use argon2::password_hash::PasswordHasher;
 use base64::prelude::*;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+
+use crate::probe::https::parse_status_line;
+use crate::probe::{self, CheckSpec, HttpsSpec, ProbeResult, ServiceTimeout};
 
 /// `pingwin hash-password`: read a password and print its argon2id PHC hash.
 ///
@@ -87,12 +90,97 @@ async fn get_status(addr: SocketAddr) -> anyhow::Result<u16> {
         .with_context(|| format!("unexpected response from {addr}: {:?}", line.trim_end()))
 }
 
-fn parse_status_line(line: &str) -> Option<u16> {
-    let mut parts = line.split_whitespace();
-    if !parts.next()?.starts_with("HTTP/1.") {
-        return None;
+/// Options of `pingwin probe`.
+#[derive(Debug, clap::Args)]
+pub struct ProbeArgs {
+    /// IP address (v4 or v6) or host name.
+    host: String,
+    /// Also probe SSH, on PORT (default 22).
+    #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "22")]
+    ssh: Option<u16>,
+    /// Also probe HTTPS, on PORT (default 443).
+    #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "443")]
+    https: Option<u16>,
+    /// TLS server name (SNI) and Host header for HTTPS; default: HOST.
+    #[arg(long, value_name = "NAME", requires = "https")]
+    sni: Option<String>,
+    /// With --https: also send `GET /` and show the status code.
+    #[arg(long, requires = "https")]
+    get: bool,
+    /// Timeout of each service probe in seconds (1-60).
+    #[arg(long, value_name = "SECS", default_value_t = 5,
+          value_parser = clap::value_parser!(u64).range(1..=60))]
+    timeout: u64,
+}
+
+/// `pingwin probe`: run one check like the scheduler would and print a report.
+/// Returns whether every probe succeeded (the caller turns that into the exit code).
+pub async fn probe(args: ProbeArgs) -> anyhow::Result<bool> {
+    let timeout = ServiceTimeout::new(Duration::from_secs(args.timeout))?;
+    let spec = CheckSpec {
+        host: args.host,
+        ssh_port: args.ssh,
+        https: args.https.map(|port| HttpsSpec {
+            port,
+            sni: args.sni,
+            get: args.get,
+        }),
+        timeout,
+    };
+    println!("probing {}", spec.host);
+    let results = probe::run_check(&spec).await;
+    print!("{}", format_report(&results));
+    Ok(results.iter().all(ProbeResult::is_success))
+}
+
+/// Human-readable report, one block per probe.
+fn format_report(results: &[ProbeResult]) -> String {
+    let mut out = String::new();
+    for r in results {
+        let mut head = format!("{:<6} {}", r.kind.label(), r.outcome.label());
+        if let Some(reason) = r.failure {
+            head.push_str(&format!(" ({})", reason.label()));
+        }
+        out.push_str(&head);
+        out.push('\n');
+        let mut line = |label: &str, value: String| {
+            out.push_str(&format!("  {label:<10} {value}\n"));
+        };
+        if let Some(detail) = &r.detail {
+            line("detail", detail.clone());
+        }
+        if !r.ping_rtts_ms.is_empty() {
+            let replies: Vec<String> = r
+                .ping_rtts_ms
+                .iter()
+                .map(|rtt| match rtt {
+                    Some(ms) => format!("{ms} ms"),
+                    None => "lost".to_owned(),
+                })
+                .collect();
+            line("replies", replies.join(", "));
+        } else if let Some(ms) = r.rtt_ms {
+            line("connect", format!("{ms} ms"));
+        }
+        if let Some(ms) = r.tls_handshake_ms {
+            line("handshake", format!("{ms} ms"));
+        }
+        if let Some(valid) = r.cert_valid {
+            line(
+                "cert",
+                if valid {
+                    "valid"
+                } else {
+                    "invalid (recorded, not enforced)"
+                }
+                .into(),
+            );
+        }
+        if let Some(status) = r.http_status {
+            line("http", status.to_string());
+        }
     }
-    parts.next()?.parse().ok()
+    out
 }
 
 #[cfg(test)]
@@ -121,14 +209,49 @@ mod tests {
     }
 
     #[test]
-    fn status_line_parsing() {
-        assert_eq!(parse_status_line("HTTP/1.1 200 OK\r\n"), Some(200));
-        assert_eq!(
-            parse_status_line("HTTP/1.0 503 Service Unavailable"),
-            Some(503)
+    fn probe_report_format() {
+        use crate::store::codes::{FailureReason, SubjectKind};
+        let mut ping = ProbeResult::success(SubjectKind::Ping, "192.0.2.1");
+        ping.rtt_ms = Some(3);
+        ping.ping_rtts_ms = vec![Some(3), None, Some(4)];
+        let mut https = ProbeResult::failure(
+            SubjectKind::Https,
+            FailureReason::HandshakeReset,
+            "192.0.2.1:443: reset",
         );
-        assert_eq!(parse_status_line("SSH-2.0-OpenSSH"), None);
-        assert_eq!(parse_status_line(""), None);
+        https.rtt_ms = Some(5);
+        let ssh = ProbeResult::skipped(SubjectKind::Ssh, "not run: ping failed");
+        let report = format_report(&[ping, ssh, https]);
+        assert_eq!(
+            report,
+            "ping   success\n  detail     192.0.2.1\n  replies    3 ms, lost, 4 ms\n\
+             ssh    skipped\n  detail     not run: ping failed\n\
+             https  failure (handshake_reset)\n  detail     192.0.2.1:443: reset\n  \
+             connect    5 ms\n"
+        );
+    }
+
+    #[test]
+    fn probe_args_parse() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ProbeArgs,
+        }
+        let a = Cli::try_parse_from(["x", "example.org", "--ssh", "--https", "--get"])
+            .unwrap()
+            .args;
+        assert_eq!(
+            (a.ssh, a.https, a.get, a.timeout),
+            (Some(22), Some(443), true, 5)
+        );
+        let a = Cli::try_parse_from(["x", "::1", "--https", "8443", "--timeout", "60"])
+            .unwrap()
+            .args;
+        assert_eq!((a.ssh, a.https, a.timeout), (None, Some(8443), 60));
+        assert!(Cli::try_parse_from(["x", "h", "--timeout", "61"]).is_err());
+        assert!(Cli::try_parse_from(["x", "h", "--get"]).is_err());
     }
 
     #[tokio::test]

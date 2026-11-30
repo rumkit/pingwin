@@ -63,6 +63,46 @@ as `$$`. In a shell, put the value in single quotes.
 `PINGWIN_LISTEN`; `0.0.0.0` / `::` are replaced by loopback) and exits 0 on
 HTTP 200, 1 otherwise. The Dockerfile uses it as `HEALTHCHECK`.
 
+### Probing a host manually
+
+`pingwin probe` runs one check, the same way the scheduler will, and prints a
+report. It needs no configuration or secrets.
+
+```sh
+pingwin probe <host> [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get] [--timeout SECS]
+```
+
+- `<host>`: IPv4 or IPv6 address, or a host name (first address the resolver
+  returns). Put it before the options: `--ssh`/`--https` take an optional port.
+- `--ssh`: also check SSH (default port 22): TCP connect and an `SSH-` banner.
+- `--https`: also check HTTPS (default port 443): TCP connect and TLS handshake.
+  `--sni` sets the TLS server name and `Host` header (default: the host);
+  `--get` also sends `GET /` and shows the status code.
+- `--timeout`: timeout of each service probe, 1 to 60 seconds (default 5).
+
+Services only run if the ping succeeds; otherwise they are shown as `skipped`.
+Exit code 0 if every probe succeeded, 1 otherwise.
+
+```text
+$ pingwin probe 1.1.1.1 --https --get
+probing 1.1.1.1
+ping   success
+  detail     1.1.1.1
+  replies    11 ms, 11 ms, 11 ms
+https  success
+  detail     1.1.1.1:443; TLSv1_3; certificate valid; GET / -> HTTP 301
+  connect    12 ms
+  handshake  18 ms
+  cert       valid
+  http       301
+```
+
+Ping needs unprivileged ICMP sockets: the sysctl `net.ipv4.ping_group_range`
+must include pingwin's group (it also applies to IPv6), e.g.
+`sysctl -w net.ipv4.ping_group_range="0 2147483647"` on the host or
+`--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
+not, the ping fails with `socket_error` and a message saying so.
+
 ## Development
 
 The monitor is Linux-only (unprivileged ICMP sockets, musl static build).
@@ -126,6 +166,71 @@ cargo build --release --target x86_64-unknown-linux-musl
   and a time in the past runs now (staggered).
 - **`healthcheck` speaks raw HTTP/1.1** over a `TcpStream` instead of using an
   HTTP client crate, to keep the binary small.
+- **Ping uses `surge-ping` on unprivileged ICMP datagram sockets** (no
+  `CAP_NET_RAW`). If the datagram socket cannot be opened, `surge-ping` tries a
+  raw socket, which only works with that capability. Version: `surge-ping` 0.9.
+- **ICMP errors are only partly visible.** Only a missing route, reported by
+  the kernel when sending (`ENETUNREACH`, `EHOSTUNREACH`), is classified
+  `unreachable`. A host that does not exist on the local subnet (failed ARP
+  lookup) shows as `timeout`: the locally generated host-unreachable error is
+  dropped too. ICMP "destination
+  unreachable" sent back by a *router* is not delivered to an unconnected ping
+  socket (Linux would need `IP_RECVERR` and the socket error queue, which
+  `surge-ping` does not use), so such a host shows as `timeout`. With a raw
+  socket (fallback with `CAP_NET_RAW`), those ICMP errors are seen and
+  classified `unreachable`. TCP connects, unlike ping, do report ICMP
+  unreachable errors (`EHOSTUNREACH`), so SSH/HTTPS probes get `unreachable`.
+  A firewall that rejects TCP with icmp-port-unreachable shows as `refused`,
+  because the kernel reports `ECONNREFUSED`.
+- **Legacy TLS servers are `handshake_error`.** rustls refuses weak or old
+  crypto (RSA keys under 2048 bit, TLS 1.0/1.1, SHA-1 signatures). Such a server
+  does answer, but the probe cannot finish the handshake, so it is recorded as
+  `handshake_error`. When rustls reports that it lacks something it needs, the
+  detail says "TLS peer answered, but the handshake needs something rustls does
+  not support (cipher suite, key exchange, key, signature algorithm or protocol
+  version)", followed by rustls' own message. It says "peer", not "server": an
+  alert injected by a middlebox looks identical. This is only a hint, not proof
+  of an old server. A `HandshakeFailure` alert is ambiguous: it can mean no
+  shared cipher suite (e.g. a server that only offers `TLS_RSA_*` or plain DHE)
+  or other reasons, so it keeps the generic "TLS handshake failed: received
+  fatal alert: HandshakeFailure" detail.
+- **A failed name lookup is recorded on the ping subject** as `resolve_failed`;
+  the services are then `skipped` like after any failed ping. A name resolves to
+  the first address the system resolver returns, and that address is used for
+  ping and all services of the check and written to each result's detail.
+- **Service timeout covers the whole service probe** (connect + banner, or
+  connect + handshake + `GET /`), not each step. It must be 1 to 60 seconds
+  (`probe::ServiceTimeout` rejects anything else).
+- **Probe results keep connect and TLS handshake time separately**
+  (`rtt_ms` = TCP connect, `tls_handshake_ms` = handshake). How they map onto the
+  stored row is decided when results are persisted (milestone 3).
+- **TLS uses rustls with the `ring` crypto provider**, not the default
+  `aws-lc-rs`, which needs cmake and more C tooling to build. Default features
+  of `rustls` / `tokio-rustls` are off and the provider is passed explicitly to
+  each config (`builder_with_provider`), so there is no global provider to
+  install. Roots come from `webpki-roots`. Versions: `rustls` 0.23,
+  `tokio-rustls` 0.26, `webpki-roots` 1.0; `rcgen` 0.14 for test certificates.
+- **Certificates are recorded, not enforced.** A custom rustls
+  `ServerCertVerifier` asks the standard webpki verifier, records the verdict
+  (valid, or why not: unknown issuer, expired, name mismatch, ...) and then
+  accepts. Handshake signatures are still verified normally, so the server must
+  hold the certificate's key. IP targets without `--sni` use the IP address as
+  the TLS server name (no SNI is sent, as TLS requires).
+- **TLS handshake classification:** connection closed (EOF) or reset (RST) by
+  the peer during the handshake are both `handshake_reset`; the detail says
+  which. TLS protocol errors are `handshake_error` with rustls' message.
+- **SSH reads lines until one starts with `SSH-`** (RFC 4253 §4.2 lets a server
+  send other lines first), within the probe timeout, giving up after 32 lines or
+  8 KiB; a line longer than 255 bytes counts as one line: its first 255 bytes are kept and the rest up to the newline is discarded (never matched as a banner). The success detail notes how many
+  pre-banner lines were skipped. Nothing (or EOF, or only a partial `SSH-`
+  prefix such as `SS`) is `no_banner`; other text without an `SSH-` line is
+  `bad_banner` with the first offending line (escaped) in the detail, ending with why reading stopped: "(then the connection was closed)", "(then timed out)" or "(gave up at the line/size limit)". A reset
+  before the banner is `reset_after_connect`; `EHOSTUNREACH`, `ENETUNREACH`,
+  `ENETDOWN` and `EHOSTDOWN` are `unreachable`.
+- **The TCP `timeout` test uses a full accept queue** (`listen(0)`, never
+  `accept`): Linux then silently drops new SYNs, like a firewall. That is local
+  and deterministic, unlike connecting to an unroutable address, which depending
+  on the machine's routes times out or fails at once with `unreachable`.
 - **`gen-key` uses `getrandom`** (the OS RNG) directly; `hash-password` uses the
   `argon2` crate's defaults (argon2id, random salt from the OS RNG).
 - **The state machine (`state`) is pure and clock-injected**: `step(status,
