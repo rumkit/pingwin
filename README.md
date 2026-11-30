@@ -310,8 +310,10 @@ cargo build --release --target x86_64-unknown-linux-musl
   retry used). A Degraded service whose host is down is re-evaluated in the next
   run where the ping succeeds.
 - **Scheduler: one task, one next-run time per target.** A single tokio task owns
-  the queue and runs a `select!` over "earliest run is due", a command channel
-  and a results channel from the spawned check tasks. One time per target means a
+  the queue and runs a `select!` over "earliest run is due" (a sleep), a command
+  channel, a `JoinSet` of the spawned check tasks (one that finishes or panics wakes
+  the loop) and a reload-retry branch for targets that could not be loaded. One time
+  per target means a
   re-check replaces the regular run (re-checks have priority) and no stale timer
   can fire an extra probe. No polling.
 - **Changing the global `retry_delay` / `retry_count` does not re-plan pending
@@ -322,7 +324,19 @@ cargo build --release --target x86_64-unknown-linux-musl
   the future, so a host booted with its clock far behind cannot sleep for days.
   A warning is logged when the cap applies.
 - **A check that cannot be saved (or whose task panics) does not lose a pending
-  re-check:** a failed re-check is repeated after `retry_delay`.
+  re-check:** a failed re-check is repeated after the target's effective
+  `retry_delay` (its own override, else the global setting). This holds in release
+  builds too, see the next entry.
+- **Release builds keep panic unwinding (no `panic = "abort"`).** Each check is a
+  spawned task in a `JoinSet`; a panicking probe is reported as a task error and
+  only that check is lost. With `panic = "abort"` the first probe panic would kill
+  the whole monitor, so the binary pays a little size for resilience.
+- **`check_now` on a target whose reload is pending answers `Busy`**, not `Disabled`:
+  the target is enabled but not scheduled yet because loading it failed and is
+  being retried. The caller can simply try again shortly.
+- **`NextRunInfo.at_ms` is optional:** `None` means a check is running and the next
+  run is not known until it finishes. `running` carries the trigger of the
+  in-flight check (for "re-check running" in the UI).
 - **State-change events carry structured fields** (subject, from, to, reason) next
   to the readable message; per-target event reads are a filtered scan.
 - **`RunReport` is the seam to notifications.** The state machine's

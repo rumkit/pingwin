@@ -1015,19 +1015,24 @@ async fn next_runs_are_published_for_the_dashboard() {
     sleep(secs(1)).await;
     let info = next.borrow()[&id];
     assert_eq!((info.retry, info.in_flight), (false, false));
-    approx(info.at_ms, T0_MS + 3_000);
+    assert_eq!(info.running, None);
+    approx(info.at_ms.unwrap(), T0_MS + 3_000);
 
     // While the first check runs it is marked in flight.
     h.probes.set_delay(secs(20));
     sleep(secs(5)).await; // 6 s: running until 23 s
-    assert!(next.borrow()[&id].in_flight);
+    let info = next.borrow()[&id];
+    assert!(info.in_flight);
+    // A check is running and nothing else is planned: the next run is unknown.
+    assert_eq!((info.running, info.at_ms), (Some(Trigger::Scheduled), None));
 
     // After a failure the re-check is published, flagged as a re-check.
     sleep(secs(30)).await;
     let info = next.borrow()[&id];
     assert_eq!((info.retry, info.in_flight), (true, false));
     // Finished at 23 s, plus the 180 s retry delay.
-    approx(info.at_ms, T0_MS + 23_000 + 180_000);
+    assert_eq!(info.running, None);
+    approx(info.at_ms.unwrap(), T0_MS + 23_000 + 180_000);
 
     // A watcher is woken by changes.
     let mut watcher = h.handle.next_runs();
@@ -1041,6 +1046,61 @@ async fn next_runs_are_published_for_the_dashboard() {
     sleep(secs(1)).await;
     assert!(next.borrow().is_empty());
     h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_recheck_uses_the_targets_own_retry_delay() {
+    let h = harness().await;
+    h.probes.set_ping("10.0.0.1", false);
+    let mut row = target_row("web", "10.0.0.1", HOUR_SECS);
+    row.retry_delay_secs = Some(60);
+    h.add(row).await;
+    sleep(secs(4)).await; // Degraded, re-check due 60 s later (not 180 s)
+    let first = h.probes.times_ms()[0];
+
+    // The re-check panics; the next one must be 60 s later, not the default 180 s.
+    h.probes.set_panicking(true);
+    sleep(secs(60)).await;
+    h.probes.set_panicking(false);
+    sleep(secs(61)).await;
+    let times = h.probes.times_ms();
+    assert_eq!(times.len(), 3);
+    assert_eq!(times[1] - first, 60_000);
+    assert_eq!(times[2] - times[1], 60_000);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_now_during_a_pending_reload_is_busy_not_disabled() {
+    let (_dir, store2) = open_store();
+    let clock2 = TestClock::new(T0_MS);
+    let (next_tx, _rx) = watch::channel(NextRunMap::default());
+    let mut lp = Loop::new(
+        Deps {
+            store: store2.clone(),
+            clock: clock2.clone(),
+            runner: Arc::new(FakeProbes {
+                inner: Arc::default(),
+                clock: clock2,
+            }),
+            sink: Arc::new(CollectingSink::default()),
+            rng: Box::new(|_| 0),
+        },
+        next_tx,
+    );
+    let t = store2
+        .create_target(target_row("web", "10.0.0.1", HOUR_SECS))
+        .await
+        .unwrap();
+    lp.apply_reload(t.id, Err(StoreError::Migration("disk on fire".into())))
+        .await;
+    let (tx, rx) = oneshot::channel();
+    lp.handle_command(Command::CheckNow {
+        id: t.id,
+        reply: tx,
+    })
+    .await;
+    assert_eq!(rx.await.unwrap(), CheckNowResult::Busy);
 }
 
 #[tokio::test(start_paused = true)]

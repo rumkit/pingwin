@@ -26,7 +26,9 @@
 //! ("give me whichever task finishes next"). The check tasks return their
 //! [`Finished`] report as their result, so no results channel is needed, and a
 //! task that **panics** shows up as an `Err` we can act on (the target is
-//! rescheduled) instead of being lost together with its "in flight" mark.
+//! rescheduled) instead of being lost together with its "in flight" mark. This
+//! only works because panics unwind: the release profile deliberately does not
+//! use `panic = "abort"`, which would kill the whole process on the first panic.
 //!
 //! # Telling the dashboard what is next
 //!
@@ -288,7 +290,8 @@ pub enum Command {
 pub enum CheckNowResult {
     /// A manual check was started.
     Started,
-    /// A check of this target is already running; nothing was started.
+    /// A check of this target is already running, or the target is still being
+    /// (re)loaded after a database error; nothing was started. Try again shortly.
     Busy,
     /// The target exists but is disabled, so it is not scheduled.
     Disabled,
@@ -309,13 +312,17 @@ pub struct CheckAllResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code, reason = "read by the dashboard (milestone 5)")]
 pub struct NextRunInfo {
-    /// Wall-clock time (Unix ms) of the next run. A run that is already due or in
-    /// progress reports the time it was published.
-    pub at_ms: i64,
+    /// Wall-clock time (Unix ms) of the next run. `None` means a check is running
+    /// right now and the next run is not known yet (it is decided when the check
+    /// finishes).
+    pub at_ms: Option<i64>,
     /// The next run is a re-check of a Degraded subject, not a regular run.
     pub retry: bool,
     /// A check of this target is running right now.
     pub in_flight: bool,
+    /// What started the check that is running right now (`None` when none is),
+    /// so the dashboard can say "re-check running".
+    pub running: Option<Trigger>,
 }
 
 /// The published next-run info of every enabled target, by target id. Shared
@@ -443,7 +450,8 @@ struct Loop {
     /// A [`JoinSet`] owns a group of spawned tasks and lets us wait for "whichever
     /// finishes next" with `join_next()`. Each task returns its [`Finished`] value
     /// as its result, so there is no separate results channel. It also reports a
-    /// task that **panicked** as an `Err` instead of silently losing it, and
+    /// task that **panicked** as an `Err` instead of silently losing it (needs
+    /// unwinding panics, so no `panic = "abort"` in the release profile), and
     /// `abort_all()` stops every task on shutdown.
     tasks: JoinSet<Finished>,
     /// Which target and trigger each spawned task belongs to. A task that panics
@@ -457,8 +465,12 @@ struct Loop {
     published: HashMap<u32, PublishedSlot>,
 }
 
-/// (next run, is a re-check, is in flight) of one target, as last published.
-type PublishedSlot = (Option<Instant>, bool, bool);
+/// (next run, is a re-check, trigger of the running check) of one target, as
+/// last published.
+type PublishedSlot = (Option<Instant>, bool, Option<Trigger>);
+
+/// How long shutdown waits for aborted check tasks to end.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
 
 fn interval_secs(secs: u32) -> Duration {
     Duration::from_secs(u64::from(secs))
@@ -541,13 +553,21 @@ impl Loop {
                 //    target. With no tasks it would return `None` at once, hence
                 //    the guard: the branch is simply off then.
                 Some(joined) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
-                    self.task_joined(joined);
+                    self.task_joined(joined).await;
                 }
             }
             // Whatever happened, tell the readers of `next_runs()` (if it changed).
             self.publish();
         }
         self.tasks.abort_all();
+        // Let the aborted tasks finish (they only need to be polled once more to
+        // notice the abort). Bounded, so a task stuck in blocking code cannot
+        // hold up shutdown. Harmless either way: dropping the `JoinSet` would
+        // abort them anyway, this only lets them end cleanly first.
+        let drain = async { while self.tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(SHUTDOWN_DRAIN, drain).await.is_err() {
+            tracing::warn!("some check tasks did not stop in time, abandoning them");
+        }
         tracing::info!("scheduler stopped");
     }
 
@@ -557,6 +577,7 @@ impl Loop {
     /// [`SchedulerHandle::next_runs`], if anything changed.
     fn publish(&mut self) {
         let mut state: HashMap<u32, PublishedSlot> = HashMap::new();
+        let running: HashMap<u32, Trigger> = self.running.values().copied().collect();
         for &id in self.intervals.keys() {
             let slot = self.queue.get(id);
             state.insert(
@@ -564,7 +585,7 @@ impl Loop {
                 (
                     slot.map(|s| s.at),
                     slot.is_some_and(|s| s.retry),
-                    self.in_flight.contains(&id),
+                    running.get(&id).copied(),
                 ),
             );
         }
@@ -577,16 +598,16 @@ impl Loop {
         let now = Instant::now();
         let map: HashMap<u32, NextRunInfo> = state
             .iter()
-            .map(|(&id, &(at, retry, in_flight))| {
-                let at_ms = at.map_or(now_ms, |at| {
-                    now_ms.saturating_add(millis(at.saturating_duration_since(now)))
-                });
+            .map(|(&id, &(at, retry, running))| {
+                let at_ms =
+                    at.map(|at| now_ms.saturating_add(millis(at.saturating_duration_since(now))));
                 (
                     id,
                     NextRunInfo {
                         at_ms,
                         retry,
-                        in_flight,
+                        in_flight: running.is_some(),
+                        running,
                     },
                 )
             })
@@ -731,7 +752,7 @@ impl Loop {
     }
 
     /// A task left the [`JoinSet`]: it finished normally, or it panicked.
-    fn task_joined(&mut self, joined: Result<(task::Id, Finished), task::JoinError>) {
+    async fn task_joined(&mut self, joined: Result<(task::Id, Finished), task::JoinError>) {
         match joined {
             Ok((task_id, finished)) => {
                 self.running.remove(&task_id);
@@ -747,15 +768,36 @@ impl Loop {
                     return;
                 };
                 tracing::error!(target_id = id, %error, "check task panicked");
+                // The panicked task never reported its policy, so load the
+                // target's effective `retry_delay` again (per-target override
+                // over the global setting); defaults if the database fails too.
+                let retry_delay = Self::effective_retry_delay(&self.env.store, id).await;
                 self.finished(Finished {
                     target_id: id,
                     trigger,
                     started_ms: self.env.clock.now_ms(),
-                    retry_delay: Settings::default().retry_delay,
+                    retry_delay,
                     outcome: Outcome::Error("the check task panicked".into()),
                 });
             }
         }
+    }
+
+    /// The `retry_delay` that applies to target `id` (its own override, else the
+    /// global setting), or the default if it cannot be read.
+    async fn effective_retry_delay(store: &Store, id: u32) -> Duration {
+        let loaded = async {
+            let settings = store.load_settings().await?;
+            let target = store.get_target(id).await?;
+            Ok::<_, StoreError>(match target {
+                Some(t) => settings.policy_for(&t.row).retry_delay,
+                None => settings.retry_delay,
+            })
+        };
+        loaded.await.unwrap_or_else(|e| {
+            tracing::warn!(target_id = id, error = %e, "cannot read retry delay, using the default");
+            Settings::default().retry_delay
+        })
     }
 
     /// A check task is done: decide the target's next run and report the run.
@@ -864,7 +906,13 @@ impl Loop {
                 self.reloads.remove(&id);
             }
             Command::CheckNow { id, reply } => {
-                let result = if self.intervals.contains_key(&id) {
+                let result = if self.reloads.contains_key(&id) {
+                    // A reload of this target failed and is waiting for its retry,
+                    // so the target is not scheduled yet even though it may be
+                    // enabled. Say "busy, try again shortly" rather than a wrong
+                    // "disabled".
+                    CheckNowResult::Busy
+                } else if self.intervals.contains_key(&id) {
                     if self.start_run(id, Trigger::Manual) {
                         CheckNowResult::Started
                     } else {
