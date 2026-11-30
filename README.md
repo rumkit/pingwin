@@ -444,8 +444,24 @@ It deletes everything older than the `retention_days` setting (default 365, vali
   event is the one that says what state the subject was in at the cutoff, which
   the timeline needs for a range that starts there.
 
-Never deleted: targets, current subject states, and notifications still waiting for
-delivery, however old.
+Never deleted: targets, current subject states, **the newest run of every target**
+(however old; a disabled target keeps its last result), and notifications still
+waiting for delivery, however old.
+
+**Wall-clock guard.** If the system clock jumped far ahead, "older than
+`retention_days`" would match the whole history. A run is therefore skipped, with a
+warning (`system clock looks wrong`), when `now` is more than 7 days past the
+previous retention run, or when at least one target is enabled but the newest stored
+run is older than 2 days (the scheduler writes runs all the time). A skipped run
+still records its time, so after a legitimately long downtime the next daily run
+goes ahead. The "newest run per target stays" rule limits the damage in any case.
+An unusable `retention_days` (not a number, `0`, `-5`, above 3650) is ignored with a
+warning from the retention job.
+
+**Compaction failures** never keep `serve` from starting: the error is logged and
+pingwin starts with the uncompacted file. Attempts are counted in the database, and
+after 3 failed attempts the request is dropped with a warning. (redb compaction is
+crash-consistent: a kill in the middle only means a repair at the next open.)
 
 Rows go in batches of 10,000, each in its own write transaction with a short pause
 in between, so a huge first prune never holds one giant transaction and the
@@ -478,6 +494,11 @@ display time zone; `failure_reason` is the snake_case label (`timeout`, `refused
 `handshake_reset`, ...); `ping_rtts` lists every echo request joined by `;` with `-`
 for a lost one (`12;13;-`); `cert_valid` is `true` or `false` (HTTPS only).
 
+**Spreadsheet formulas.** A free-text cell (`target`, `detail`, and in `pingwin dump`
+also names, hosts, event and notification texts) that starts with `=`, `+`, `-` or
+`@` gets a single quote `'` in front, so Excel and friends show it as text instead
+of evaluating it. Numeric columns are never touched.
+
 ### `pingwin dump`
 
 Writes everything for offline analysis (the redb file cannot be read by other
@@ -494,7 +515,13 @@ time. Files: `targets.csv`, `runs.csv` (the format above, all targets in one fil
 `events.csv`, and `notifications.csv` (time, per-channel status, attempts, last
 error and the message text; never credentials, since the notifier scrubs them from
 error texts and settings are not dumped). `--target` limits targets, runs and
-events; notifications belong to no target and are always included.
+events; notifications belong to no target and are always included. The name is
+matched like target names are made unique (trimmed, case-insensitive).
+
+The database must already exist (a wrong `PINGWIN_DATA_DIR` is an error, no empty
+database is created). Each file is written as `<name>.tmp` and renamed at the end,
+so an error never leaves a mix of old and new files; **existing files of the same
+names in the output directory are replaced.**
 
 ## Development
 
@@ -528,6 +555,14 @@ that PR's older run; runs on master are never cancelled.
   "Retention" above: events older than `retention_days` go except the latest state
   change per subject, and compaction happens at the next `serve` start because redb
   cannot compact while the database is shared.
+- **Retention also prunes notifications that failed (deviates from SOW §4.7).**
+  Notifications in `Failed`, `Discarded` or `NotUsed` states are deleted after
+  `retention_days` like delivered ones; only notifications still waiting for
+  delivery (some channel `Pending`) are kept.
+- **Retention clock guard and "newest run per target stays".** A run is skipped when
+  the clock is more than 7 days past the last run, or when enabled targets have no
+  run from the last 2 days; and a target's newest run is never deleted. See
+  "Retention" above.
 - **Edition 2024** on the current stable toolchain.
 - **Dependencies are added per milestone**, only when the code that needs them
   lands, to keep the build and the image small.
