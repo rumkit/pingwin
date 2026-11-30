@@ -47,14 +47,34 @@ impl TimeFmt {
             .map_or_else(|| "?".to_owned(), |z| z.strftime(pattern).to_string())
     }
 
-    /// `2026-11-30 14:00:00`
-    pub fn datetime(&self, ms: i64) -> String {
-        self.format(ms, "%Y-%m-%d %H:%M:%S")
+    /// Like [`Self::format`] for a full date-time, but with the UTC offset appended
+    /// (`... -04:00`) when the wall-clock time is ambiguous. When clocks go back
+    /// (DST ends), one local hour happens twice: `01:30` could be either instant,
+    /// and a log of events would look out of order without the offset. Outside such
+    /// hours the offset is left out to keep times compact; the page names the zone.
+    fn format_full(&self, ms: i64, pattern: &str) -> String {
+        let Some(z) = self.zoned(ms) else {
+            return "?".to_owned();
+        };
+        let ambiguous = self
+            .tz
+            .to_ambiguous_zoned_datetime(z.datetime())
+            .is_ambiguous();
+        if ambiguous {
+            z.strftime(&format!("{pattern} %:z")).to_string()
+        } else {
+            z.strftime(pattern).to_string()
+        }
     }
 
-    /// `2026-11-30 14:00`
+    /// `2026-11-30 14:00:00`, plus ` -04:00` during an ambiguous (repeated) hour.
+    pub fn datetime(&self, ms: i64) -> String {
+        self.format_full(ms, "%Y-%m-%d %H:%M:%S")
+    }
+
+    /// `2026-11-30 14:00`, plus ` -04:00` during an ambiguous (repeated) hour.
     pub fn minute(&self, ms: i64) -> String {
-        self.format(ms, "%Y-%m-%d %H:%M")
+        self.format_full(ms, "%Y-%m-%d %H:%M")
     }
 
     /// A short label for a chart axis tick. The longer the shown span, the less
@@ -95,6 +115,25 @@ mod tests {
         assert_eq!(dublin.minute(T0), "2026-11-30 14:00");
         assert_eq!(dublin.minute(1_782_907_200_000), "2026-07-01 13:00");
         assert_eq!(dublin.zone_name(), "Europe/Dublin");
+    }
+
+    #[test]
+    fn repeated_hour_at_dst_end_carries_the_offset() {
+        // New York clocks go back on 2026-11-01 at 02:00 EDT: 01:00-01:59 happens
+        // twice, first at -04:00 and then at -05:00.
+        let ny = TimeFmt::new(TimeZone::get("America/New_York").unwrap());
+        let at = |s: &str| s.parse::<Timestamp>().unwrap().as_millisecond();
+        assert_eq!(
+            ny.minute(at("2026-11-01T05:30:00Z")),
+            "2026-11-01 01:30 -04:00"
+        );
+        assert_eq!(
+            ny.datetime(at("2026-11-01T06:30:15Z")),
+            "2026-11-01 01:30:15 -05:00"
+        );
+        // Before and after the repeated hour: compact, no offset.
+        assert_eq!(ny.minute(at("2026-11-01T04:30:00Z")), "2026-11-01 00:30");
+        assert_eq!(ny.minute(at("2026-11-01T07:30:00Z")), "2026-11-01 02:30");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! with `from_state` / `to_state`). To draw the range `[start, end]` we need to know:
 //!
 //! 1. **the state at `start`**, and
-//! 2. every change inside `(start, end]`.
+//! 2. every change inside `[start, end]`.
 //!
 //! The state at `start` is, in order of preference:
 //! - the `to_state` of the newest change *before* the range (`before_range`);
@@ -48,7 +48,8 @@ pub struct Interval {
 ///
 /// - `before_range`: `to_state` of the newest change at or before `start`.
 /// - `changes`: changes of this subject, **oldest first**. Ones outside
-///   `(start, end]` are ignored.
+///   `[start, end]` are ignored. A change exactly at `start` counts as inside (the
+///   lookback for `before_range` only covers events strictly before `start`).
 /// - `current`: the subject's stored `(state, state_since_ms)`.
 pub fn build_intervals(
     start: i64,
@@ -63,7 +64,7 @@ pub fn build_intervals(
     let inside: Vec<StateChange> = changes
         .iter()
         .copied()
-        .filter(|c| c.at_ms > start && c.at_ms <= end)
+        .filter(|c| c.at_ms >= start && c.at_ms <= end)
         .collect();
 
     // The synthetic change is for the "current state only" case below.
@@ -142,16 +143,19 @@ const TICKS: i64 = 4;
 
 /// One labelled bar of the timeline.
 pub struct TimelineRow {
-    pub label: String,
+    /// A fixed label (the service name), so it never needs escaping in the SVG.
+    pub label: &'static str,
     pub intervals: Vec<Interval>,
 }
 
 /// Draw the rows as one SVG. Colours come from CSS classes (`st-online`, ...) in
-/// `assets/pingwin.css`; every bar also has a `<title>` with the state and times, and
-/// the SVG has an accessible name. The page adds the legend and text summary.
+/// `assets/dashboard.css`; every bar also has a `<title>` with the state and times,
+/// and the SVG has an accessible name. The page adds the legend and text summary.
 ///
-/// All text placed in the SVG is either a fixed label or a time we formatted
-/// ourselves, so nothing needs escaping.
+/// The SVG is inserted into the page unescaped, so every piece of text in it must be
+/// safe by construction: row labels are `&'static str`, state names are fixed
+/// strings and times are digits and punctuation formatted by [`TimeFmt`]. Never add
+/// user-supplied text (such as a target name) here without XML-escaping it.
 pub fn render_svg(rows: &[TimelineRow], start: i64, end: i64, fmt: &TimeFmt) -> String {
     let span = (end - start).max(1);
     let plot_w = PLOT_R - PLOT_L;
@@ -275,6 +279,29 @@ mod tests {
     }
 
     #[test]
+    fn a_change_exactly_at_the_range_start_is_not_lost() {
+        // The lookback for the state before the range only covers events strictly
+        // before `start`, so this change must be counted as inside.
+        let got = build_intervals(
+            100,
+            200,
+            None,
+            &[ch(100, Offline, Online), ch(150, Online, Degraded)],
+            Some((Degraded, 150)),
+        );
+        assert_eq!(got, vec![iv(100, 150, Online), iv(150, 200, Degraded)]);
+        // Also with a known earlier state: the zero-length first interval is dropped.
+        let got = build_intervals(
+            100,
+            200,
+            Some(Offline),
+            &[ch(100, Offline, Online)],
+            Some((Online, 100)),
+        );
+        assert_eq!(got, vec![iv(100, 200, Online)]);
+    }
+
+    #[test]
     fn empty_range_with_no_events_uses_the_current_state() {
         let got = build_intervals(0, 100, None, &[], Some((Online, -500)));
         assert_eq!(got, vec![iv(0, 100, Online)]);
@@ -329,7 +356,7 @@ mod tests {
     fn svg_has_one_bar_per_interval_and_text_alternatives() {
         let fmt = TimeFmt::new(TimeZone::UTC);
         let rows = [TimelineRow {
-            label: "ping".into(),
+            label: "ping",
             intervals: vec![iv(0, 50, Online), iv(50, 100, Offline)],
         }];
         let svg = render_svg(&rows, 0, 100, &fmt);

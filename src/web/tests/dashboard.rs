@@ -370,7 +370,7 @@ async fn target_without_data_still_renders() {
     let (status, page) = html(&h, &cookie, &format!("/targets/{id}")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("No ping results in this range"));
-    assert!(page.contains("No checks in this range"));
+    assert!(page.contains("No checks yet"));
     assert!(page.contains("<svg class=\"timeline\""));
 }
 
@@ -611,6 +611,198 @@ async fn events_of_a_deleted_target_are_still_listed() {
     let (status, page) = html(&h, &cookie, "/events").await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains(&format!("target #{alpha} (deleted)")));
+}
+
+#[tokio::test]
+async fn type_filter_reaches_every_match_when_a_read_is_a_bit_over_a_batch() {
+    // 250 events, every 5th a channel outage: the first read (200 + slack rows)
+    // returns all 250, more than one batch, so the rest must not be dropped.
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    for i in 0..250i64 {
+        let kind = if i % 5 == 0 {
+            EventKind::ChannelDown
+        } else {
+            EventKind::NotificationSent
+        };
+        h.store
+            .append_event(NewEvent::plain(
+                T0 + i * 1000,
+                None,
+                kind,
+                format!("event {i}"),
+            ))
+            .await
+            .unwrap();
+    }
+    let (sizes, messages) = walk_events(&h, &cookie, "?kind=channel_down").await;
+    assert_eq!(messages.len(), 50, "sizes {sizes:?}");
+    assert_eq!(messages.iter().collect::<HashSet<_>>().len(), 50);
+    assert_eq!(messages[0], "event 245");
+    assert_eq!(messages[49], "event 0");
+}
+
+#[tokio::test]
+async fn events_filter_accepts_a_deleted_target_id() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let (alpha, _) = seed(&h.store).await;
+    assert!(h.store.delete_target(alpha).await.unwrap());
+    let (status, page) = html(&h, &cookie, &format!("/events?target={alpha}")).await;
+    assert_eq!(status, StatusCode::OK);
+    // Only alpha's four events, not all six, and the filter says what it is.
+    assert_eq!(event_cards(&page), 4);
+    assert!(page.contains(&format!("deleted target #{alpha}")));
+    assert!(page.contains(&format!("<option value=\"{alpha}\" selected>")));
+    // A numeric id that never existed: nothing to show, still not "all".
+    let (_, none) = html(&h, &cookie, "/events?target=4242").await;
+    assert_eq!(event_cards(&none), 0);
+    assert!(none.contains("deleted target #4242"));
+}
+
+#[tokio::test]
+async fn markup_in_a_target_name_is_escaped_everywhere() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let evil = "</text><script>alert(1)</script>";
+    let id = h.store.create_target(target_row(evil)).await.unwrap().id;
+    h.store
+        .save_run(run(id, now_ms() - MIN, Some(4), true))
+        .await
+        .unwrap();
+    h.store
+        .append_event(change(
+            now_ms() - 30 * MIN,
+            id,
+            SubjectKind::Ping,
+            SubjectState::Unchecked,
+            SubjectState::Online,
+            None,
+            "came online",
+        ))
+        .await
+        .unwrap();
+    for uri in [
+        "/fragments/overview".to_owned(),
+        format!("/targets/{id}"),
+        format!("/events?target={id}"),
+        "/events".to_owned(),
+    ] {
+        let (status, page) = html(&h, &cookie, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(!page.contains("<script>alert"), "{uri}: {page}");
+        assert!(!page.contains("</text><script"), "{uri}");
+        assert!(page.contains("alert(1)"), "{uri}: name is shown, escaped");
+    }
+    // On the target page that covers the title, the h1 and every SVG.
+    let (_, page) = html(&h, &cookie, &format!("/targets/{id}")).await;
+    assert!(page.contains("<svg class=\"timeline\""));
+    let title = page.split("<title>").nth(1).unwrap();
+    assert!(!title[..title.find("</title>").unwrap()].contains('<'));
+    let h1 = page.split("<h1>").nth(1).unwrap();
+    assert!(!h1[..h1.find("</h1>").unwrap()].contains("<script"));
+    // The events filter `<option>` carries the escaped name.
+    let (_, events) = html(&h, &cookie, "/events").await;
+    let option = events.split("<option value=\"1\"").nth(1).unwrap();
+    assert!(!option[..option.find("</option>").unwrap()].contains('<'));
+}
+
+#[tokio::test]
+async fn bad_before_and_range_values_never_give_a_server_error() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let (alpha, _) = seed(&h.store).await;
+    for query in [
+        "before=abc",
+        "before=",
+        "before=-1",
+        "before=-9223372036854775808",
+        "before=9223372036854775807",
+        "before=99999999999999999999999",
+        "before=1.5",
+        "range=",
+        "range=bogus",
+        "range=1Y",
+        "range=%00",
+        "range=%FF",
+        "range=24h&range=1y",
+        "range=7d&before=0",
+    ] {
+        let (status, page) = html(&h, &cookie, &format!("/targets/{alpha}?{query}")).await;
+        assert!(
+            status == StatusCode::OK || status == StatusCode::BAD_REQUEST,
+            "{query}: {status}"
+        );
+        assert!(!status.is_server_error(), "{query}: {page}");
+    }
+    // The same for the events cursor.
+    for query in [
+        "before=x.y",
+        "before=-1.-1",
+        "before=9223372036854775807.4294967295",
+    ] {
+        let (status, _) = html(&h, &cookie, &format!("/events?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn history_pages_back_past_the_start_of_the_range() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let now = now_ms();
+    let id = h.store.create_target(target_row("old")).await.unwrap().id;
+    // 3 runs inside the 24 h range, 60 runs 3 to 4 days ago (outside it).
+    for i in 0..3 {
+        h.store
+            .save_run(run(id, now - (i + 1) * MIN, Some(5), i == 0))
+            .await
+            .unwrap();
+    }
+    for i in 0..60 {
+        h.store
+            .save_run(run(id, now - 3 * 24 * 60 * MIN - i * MIN, Some(5), false))
+            .await
+            .unwrap();
+    }
+    let (_, first) = html(&h, &cookie, &format!("/targets/{id}?range=24h")).await;
+    assert_eq!(count(&first, "<tr>") - 1, 50, "a full page, not 3 rows");
+    let older = link_to(&first, "Older checks").expect("older link past the range");
+    let (_, second) = html(&h, &cookie, &older).await;
+    assert_eq!(count(&second, "<tr>") - 1, 13);
+}
+
+#[tokio::test]
+async fn ping_series_is_oldest_first_and_keeps_only_ping_probes() {
+    let h = harness();
+    let (alpha, beta) = seed(&h.store).await;
+    let all = h.store.ping_series(alpha, 0, i64::MAX, 1000).await.unwrap();
+    assert_eq!(all.len(), 120, "ssh probes are not included");
+    assert!(all.windows(2).all(|w| w[0].0 < w[1].0), "oldest first");
+    assert_eq!(all.iter().filter(|p| p.1.is_none()).count(), 1);
+    assert!(all.iter().all(|p| p.1.is_some() != p.2 || p.1.is_none()));
+    // The limit keeps the newest points, still oldest first.
+    let newest = h.store.ping_series(alpha, 0, i64::MAX, 5).await.unwrap();
+    assert_eq!(newest, all[115..]);
+    // Time bounds are inclusive; other targets are not mixed in.
+    let (t0, t1) = (all[10].0, all[20].0);
+    let part = h.store.ping_series(alpha, t0, t1, 1000).await.unwrap();
+    assert_eq!(part, all[10..=20]);
+    assert_eq!(
+        h.store
+            .ping_series(beta, 0, i64::MAX, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        h.store
+            .ping_series(alpha, 0, i64::MAX, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // ------------------------------------------------------------- auth and CSP

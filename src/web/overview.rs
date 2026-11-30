@@ -1,9 +1,11 @@
 //! The overview page (`/`) and its htmx fragment (`/fragments/overview`).
 //!
 //! The page is a shell; the target cards are a fragment that htmx reloads every
-//! 10 seconds. One refresh costs ONE store call (`Store::overview()`, a single
-//! read transaction for all targets), one read of the scheduler's published
-//! next-run map (in memory) and one notifier status query.
+//! 10 seconds. One refresh reads: the display time zone (one settings read),
+//! `Store::overview()` (a single read transaction for all targets, no per-target
+//! queries), the scheduler's published next-run map (in memory) and the notifier
+//! status (open notifications plus the channel settings, a handful of small
+//! reads). Nothing grows with the length of the history.
 
 use askama::Template;
 use axum::Extension;

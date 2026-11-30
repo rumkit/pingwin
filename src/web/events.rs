@@ -19,6 +19,12 @@
 //! The store's time filter is inclusive and ignores `seq`, so each read asks for
 //! `SAME_MS_SLACK` extra rows to be able to step over events of the cursor's own
 //! millisecond that were already shown.
+//!
+//! Known limit: if more than `SAME_MS_SLACK` events share the cursor's own
+//! millisecond, the read returns only rows already shown, nothing moves forward
+//! and the page ends with an "Older" link to the same position. Events are written
+//! one at a time by one process, so a burst that large in a single millisecond is
+//! not expected; the SOW's volumes are a few events per check.
 
 use std::collections::HashMap;
 
@@ -35,6 +41,7 @@ use super::session::Session;
 use super::timefmt::TimeFmt;
 use crate::store::codes::{EventKind, FailureReason};
 use crate::store::events::EventEntry;
+use crate::store::targets::Target;
 use crate::store::{Store, StoreError};
 
 pub const PAGE_SIZE: usize = 50;
@@ -69,6 +76,11 @@ pub struct EventPage {
 
 /// One bounded read: events strictly older than `cursor`, newest first, at most
 /// `n`, and whether the log has nothing older than what was returned.
+///
+/// The read asks for `n + SAME_MS_SLACK` rows, so it can return more than `n` after
+/// filtering. The surplus is cut off by `take(n)`; then the log is NOT exhausted
+/// even if the store returned fewer rows than it was asked for, and the caller's
+/// cursor (the last row returned) points right before the first cut-off row.
 async fn read_batch(
     store: &Store,
     target: Option<u32>,
@@ -81,13 +93,14 @@ async fn read_batch(
         Some(id) => store.events_for_target(id, 0, to, want).await?,
         None => store.events_between(0, to, want).await?,
     };
-    let exhausted = raw.len() < want;
-    let events = raw
+    let store_done = raw.len() < want;
+    let mut fresh = raw
         .into_iter()
-        .filter(|e| cursor.is_none_or(|c| (e.time_ms, e.seq) < c))
-        .take(n)
-        .collect();
-    Ok((events, exhausted))
+        .filter(|e| cursor.is_none_or(|c| (e.time_ms, e.seq) < c));
+    let events: Vec<EventEntry> = fresh.by_ref().take(n).collect();
+    // Rows left over after `take` are still unread.
+    let cut_off = fresh.next().is_some();
+    Ok((events, store_done && !cut_off))
 }
 
 /// Read one page of the event log (see the module docs for the algorithm).
@@ -190,6 +203,29 @@ fn event_row(e: &EventEntry, names: &HashMap<u32, String>, fmt: &TimeFmt) -> Eve
     }
 }
 
+/// The target `<select>` options: every existing target, plus one "deleted target
+/// #N" entry when the filter names a target id that no longer exists.
+fn target_options(targets: &[Target], selected: Option<u32>) -> Vec<FilterOption> {
+    let mut options: Vec<FilterOption> = targets
+        .iter()
+        .map(|t| FilterOption {
+            value: t.id.to_string(),
+            label: t.row.name.clone(),
+            selected: Some(t.id) == selected,
+        })
+        .collect();
+    if let Some(id) = selected
+        && !targets.iter().any(|t| t.id == id)
+    {
+        options.push(FilterOption {
+            value: id.to_string(),
+            label: format!("deleted target #{id}"),
+            selected: true,
+        });
+    }
+    options
+}
+
 #[derive(Template)]
 #[template(path = "events.html")]
 struct EventsTemplate {
@@ -241,12 +277,10 @@ pub async fn page(
         Ok(t) => t,
         Err(e) => return store_error(&e),
     };
-    // Unknown filter values are ignored (shown as "all"), never an error.
-    let target = query
-        .target
-        .as_deref()
-        .and_then(|t| t.parse::<u32>().ok())
-        .filter(|id| targets.iter().any(|t| t.id == *id));
+    // Unknown kinds and unparsable ids are ignored (shown as "all"), never an
+    // error. Any numeric target id is accepted, also one that was deleted: its
+    // events stay in the log, so the filter still has to work for it.
+    let target = query.target.as_deref().and_then(|t| t.parse::<u32>().ok());
     let kind = query
         .kind
         .as_deref()
@@ -272,14 +306,7 @@ pub async fn page(
     render(&EventsTemplate {
         layout: Layout::logged_in(&session, "events"),
         zone: fmt.zone_name(),
-        target_options: targets
-            .iter()
-            .map(|t| FilterOption {
-                value: t.id.to_string(),
-                label: t.row.name.clone(),
-                selected: Some(t.id) == target,
-            })
-            .collect(),
+        target_options: target_options(&targets, target),
         kind_options: EVENT_KINDS
             .iter()
             .map(|(slug, label, _)| FilterOption {

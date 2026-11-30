@@ -54,8 +54,9 @@
 
 <section class="card" id="history" aria-labelledby="hist-h">
   <h2 id="hist-h">Check history</h2>
+  <p class="muted small">All checks, newest first; not limited to the range above.</p>
   {% if rows.is_empty() %}
-  <p class="muted">No checks in this range.</p>
+  <p class="muted">No checks yet.</p>
   {% else %}
   <table class="history">
     <thead><tr><th scope="col">Time</th><th scope="col">Trigger</th><th scope="col">Results</th></tr></thead>

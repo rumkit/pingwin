@@ -101,6 +101,8 @@ svg .bar.st-unchecked { fill: var(--unk); opacity: 0.45; }
 .rtt-band { fill: none; stroke: var(--band); stroke-width: 2; }
 .rtt-dot { fill: var(--accent); }
 .lost-mark { fill: none; stroke: var(--bad); stroke-width: 2; }
+/* Triangles at the top edge: values above the y-axis were clipped. */
+.clip-mark { fill: var(--bad); stroke: none; }
 ul.summary { margin-top: 0.5rem; }
 
 /* ---- tables, filters, pager ---- */

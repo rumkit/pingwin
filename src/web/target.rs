@@ -1,6 +1,10 @@
 //! The target detail page (`/targets/{id}`): current states, a status timeline and
 //! an RTT chart for a chosen range, and a paginated history of runs.
 //!
+//! The range selects what the timeline and the chart cover. The history is NOT
+//! limited to the range: it always starts at the newest run, and its "Older" link
+//! keeps going back past the start of the range, to the first run ever stored.
+//!
 //! # Cursor pagination of the history
 //!
 //! Runs are keyed by `(target, started_ms)`. The table shows the newest runs first,
@@ -34,13 +38,21 @@ use crate::store::{Store, StoreError};
 
 /// Rows per history page.
 pub const PAGE_SIZE: usize = 50;
-/// Most runs read for the RTT chart. A year of 5-minute checks is ~105 000 runs;
-/// reading all of them on every page view is too much for a small box, so the chart
-/// covers the newest `CHART_RUN_LIMIT` runs and says so when that cuts the range.
-pub const CHART_RUN_LIMIT: usize = 20_000;
+/// Most points read for the RTT chart. A year of 5-minute checks is ~105 000 runs.
+/// The chart read ([`Store::ping_series`]) keeps only three small fields per run
+/// (about 2 MB for this many points), so a year at 5 minutes fits. Beyond it the
+/// chart covers the newest `CHART_RUN_LIMIT` points and says so.
+pub const CHART_RUN_LIMIT: usize = 120_000;
 /// Most events read for the timeline of one range.
 pub const TIMELINE_EVENT_LIMIT: usize = 2_000;
 /// How many events before the range are looked at to find the state at its start.
+///
+/// This is a lookback scan: `events_for_target` walks the (global) event log
+/// backwards from the range start and keeps the first `PRIOR_EVENT_LIMIT` events of
+/// this target. The newest state change of each subject among them is its state at
+/// the start. If a subject has no change in those events (it has been quiet for a
+/// very long time), the timeline falls back to the first change in the range or to
+/// the subject's current state, see `timeline::build_intervals`.
 const PRIOR_EVENT_LIMIT: usize = 100;
 /// The RTT chart never draws more points than this.
 pub const MAX_CHART_POINTS: usize = 500;
@@ -107,20 +119,28 @@ fn is_state_change(e: &EventEntry) -> bool {
 /// The state changes of each subject from a list of events (any order in, oldest
 /// first out). Events that lack the structured fields are skipped.
 pub fn changes_by_subject(events: &[EventEntry]) -> HashMap<SubjectKind, Vec<StateChange>> {
-    let mut map: HashMap<SubjectKind, Vec<StateChange>> = HashMap::new();
+    // `seq` orders events of the same millisecond; it is only needed for sorting.
+    let mut sorted: HashMap<SubjectKind, Vec<(i64, u32, StateChange)>> = HashMap::new();
     for e in events.iter().filter(|e| is_state_change(e)) {
         if let (Some(subject), Some(from), Some(to)) = (e.subject, e.from_state, e.to_state) {
-            map.entry(subject).or_default().push(StateChange {
-                at_ms: e.time_ms,
-                from,
-                to,
-            });
+            sorted.entry(subject).or_default().push((
+                e.time_ms,
+                e.seq,
+                StateChange {
+                    at_ms: e.time_ms,
+                    from,
+                    to,
+                },
+            ));
         }
     }
-    for list in map.values_mut() {
-        list.sort_by_key(|c| c.at_ms);
-    }
-    map
+    sorted
+        .into_iter()
+        .map(|(subject, mut list)| {
+            list.sort_by_key(|(time, seq, _)| (*time, *seq));
+            (subject, list.into_iter().map(|(_, _, c)| c).collect())
+        })
+        .collect()
 }
 
 /// `to_state` of the newest state change of `kind` in `events_newest_first`.
@@ -134,21 +154,47 @@ pub fn latest_state_of(
         .find_map(|e| e.to_state)
 }
 
-/// The ping RTT series of a list of runs (newest first in, oldest first out).
-/// A failed ping is `None` (lost); runs without a ping probe are skipped.
-pub fn ping_points(runs_newest_first: &[RunEntry]) -> Vec<(i64, Option<u16>)> {
-    runs_newest_first
-        .iter()
-        .rev()
-        .filter_map(|(check, probes)| {
-            let ping = probes.iter().find(|p| p.kind == SubjectKind::Ping)?;
-            match ProbeOutcome::from_code(ping.row.outcome) {
-                ProbeOutcome::Success => ping.row.rtt_ms.map(|ms| (check.started_ms, Some(ms))),
-                ProbeOutcome::Failure => Some((check.started_ms, None)),
-                _ => None,
-            }
-        })
-        .collect()
+/// The timeline bars of one target: one row per service it has (or had) data for.
+///
+/// `capped` says the range's event read hit its limit, so `tl_start` was moved
+/// forward to the oldest event read. Then "the state before the range" is not
+/// looked up: the prior events belong to the original start, and a stale
+/// `to_state` from there would be wrong for `tl_start`. Instead the first in-range
+/// change gives the starting state (its `from_state`), and a subject without any
+/// change in the window falls back to its current state, which is then also its
+/// state at `tl_start`.
+///
+/// Limitation: a service that was disabled (its subject row is gone) keeps its last
+/// known state until the end of the bar. The store keeps no "removed at" time and
+/// finding the last probe of that service would take another scan.
+fn timeline_rows(
+    subjects: &[(SubjectKind, SubjectV1)],
+    range_events: &[EventEntry],
+    prior_events: &[EventEntry],
+    capped: bool,
+    tl_start: i64,
+    now: i64,
+) -> Vec<TimelineRow> {
+    let changes = changes_by_subject(range_events);
+    let mut rows = Vec::new();
+    for kind in SUBJECT_ORDER {
+        let stored = subjects.iter().find(|(k, _)| *k == kind);
+        let before_range = if capped {
+            None
+        } else {
+            latest_state_of(prior_events, kind)
+        };
+        let list = changes.get(&kind).map_or(&[][..], Vec::as_slice);
+        if stored.is_none() && list.is_empty() && before_range.is_none() {
+            continue; // a service this target never had
+        }
+        let current = stored.map(|(_, s)| (SubjectState::from_code(s.state), s.state_since_ms));
+        rows.push(TimelineRow {
+            label: kind.label(),
+            intervals: timeline::build_intervals(tl_start, now, before_range, list, current),
+        });
+    }
+    rows
 }
 
 fn rtt_summary(points: &[(i64, Option<u16>)]) -> String {
@@ -280,7 +326,8 @@ struct Loaded {
     subjects: Vec<(SubjectKind, SubjectV1)>,
     range_events: Vec<EventEntry>,
     prior_events: Vec<EventEntry>,
-    chart_runs: Vec<RunEntry>,
+    /// `(started_ms, rtt, lost_any)`, oldest first, see `Store::ping_series`.
+    chart_points: Vec<(i64, Option<u16>, bool)>,
     page_runs: Vec<RunEntry>,
 }
 
@@ -291,18 +338,19 @@ async fn load(
     now: i64,
     page_to: i64,
 ) -> Result<Loaded, StoreError> {
-    let (subjects, range_events, prior_events, chart_runs, page_runs) = tokio::try_join!(
+    let (subjects, range_events, prior_events, chart_points, page_runs) = tokio::try_join!(
         store.subjects(id),
         store.events_for_target(id, start, now, TIMELINE_EVENT_LIMIT),
         store.events_for_target(id, 0, start - 1, PRIOR_EVENT_LIMIT),
-        store.runs_between(id, start, now, CHART_RUN_LIMIT),
-        store.runs_between(id, start, page_to, PAGE_SIZE + 1),
+        store.ping_series(id, start, now, CHART_RUN_LIMIT),
+        // The history is not limited to the range: it goes back to the first run.
+        store.runs_between(id, i64::MIN, page_to, PAGE_SIZE + 1),
     )?;
     Ok(Loaded {
         subjects,
         range_events,
         prior_events,
-        chart_runs,
+        chart_points,
         page_runs,
     })
 }
@@ -354,9 +402,8 @@ pub async fn page(
     // ---- timeline
     let mut timeline_note = None;
     let mut tl_start = start;
-    if loaded.range_events.len() >= TIMELINE_EVENT_LIMIT
-        && let Some(oldest) = loaded.range_events.last()
-    {
+    let capped = loaded.range_events.len() >= TIMELINE_EVENT_LIMIT;
+    if capped && let Some(oldest) = loaded.range_events.last() {
         // The newest-first read hit its limit: older changes are missing, so the
         // timeline only starts at the oldest event we did get.
         tl_start = oldest.time_ms - 1;
@@ -365,21 +412,19 @@ pub async fn page(
             fmt.minute(tl_start)
         ));
     }
-    let changes = changes_by_subject(&loaded.range_events);
-    let mut rows = Vec::new();
-    let mut summaries = Vec::new();
-    for kind in SUBJECT_ORDER {
-        let stored = loaded.subjects.iter().find(|(k, _)| *k == kind);
-        let before_range = latest_state_of(&loaded.prior_events, kind);
-        let list = changes.get(&kind).map_or(&[][..], Vec::as_slice);
-        if stored.is_none() && list.is_empty() && before_range.is_none() {
-            continue; // a service this target never had
-        }
-        let current = stored.map(|(_, s)| (SubjectState::from_code(s.state), s.state_since_ms));
-        let intervals = timeline::build_intervals(tl_start, now, before_range, list, current);
-        summaries.push(TimelineSummary {
-            label: kind.label(),
-            parts: timeline::summarize(&intervals)
+    let rows = timeline_rows(
+        &loaded.subjects,
+        &loaded.range_events,
+        &loaded.prior_events,
+        capped,
+        tl_start,
+        now,
+    );
+    let summaries: Vec<TimelineSummary> = rows
+        .iter()
+        .map(|row| TimelineSummary {
+            label: row.label,
+            parts: timeline::summarize(&row.intervals)
                 .into_iter()
                 .map(|(s, pct)| SummaryPart {
                     text: state_label(s),
@@ -387,22 +432,22 @@ pub async fn page(
                     pct: format!("{pct:.1}%"),
                 })
                 .collect(),
-        });
-        rows.push(TimelineRow {
-            label: kind.label().to_owned(),
-            intervals,
-        });
-    }
+        })
+        .collect();
     let timeline_svg = timeline::render_svg(&rows, tl_start, now, &fmt);
 
     // ---- RTT chart
-    let points = ping_points(&loaded.chart_runs);
+    let points: Vec<(i64, Option<u16>)> = loaded
+        .chart_points
+        .iter()
+        .map(|&(t, rtt, _lost_any)| (t, rtt))
+        .collect();
     let mut rtt_note = None;
     let mut chart_start = start;
-    if loaded.chart_runs.len() >= CHART_RUN_LIMIT
-        && let Some((oldest, _)) = loaded.chart_runs.last()
+    if points.len() >= CHART_RUN_LIMIT
+        && let Some(&(oldest, _)) = points.first()
     {
-        chart_start = oldest.started_ms;
+        chart_start = oldest;
         rtt_note = Some(format!(
             "Only the newest {CHART_RUN_LIMIT} checks are charted; the chart starts at {}.",
             fmt.minute(chart_start)
@@ -469,9 +514,6 @@ pub async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::checks::{CheckEntry, ProbeEntry};
-    use crate::store::codes::Trigger;
-    use crate::store::schema::ProbeResultV1;
 
     fn event(
         time_ms: i64,
@@ -490,30 +532,6 @@ mod tests {
             to_state: Some(to),
             reason: None,
         }
-    }
-
-    fn run(started_ms: i64, outcome: ProbeOutcome, rtt: Option<u16>) -> RunEntry {
-        (
-            CheckEntry {
-                started_ms,
-                trigger: Trigger::Scheduled,
-                finished_ms: started_ms + 10,
-            },
-            vec![ProbeEntry {
-                started_ms,
-                kind: SubjectKind::Ping,
-                row: ProbeResultV1 {
-                    outcome: outcome.code(),
-                    failure: None,
-                    detail: None,
-                    rtt_ms: rtt,
-                    tls_handshake_ms: None,
-                    ping_rtts_ms: vec![],
-                    cert_valid: None,
-                    http_status: None,
-                },
-            }],
-        )
     }
 
     #[test]
@@ -548,16 +566,71 @@ mod tests {
     }
 
     #[test]
-    fn ping_points_are_oldest_first_with_losses() {
-        let runs = vec![
-            run(3000, ProbeOutcome::Success, Some(9)),
-            run(2000, ProbeOutcome::Failure, None),
-            run(1000, ProbeOutcome::Success, Some(4)),
-        ];
+    fn rtt_summary_counts_losses() {
+        let points = [(1000, Some(4)), (2000, None), (3000, Some(9))];
         assert_eq!(
-            ping_points(&runs),
-            vec![(1000, Some(4)), (2000, None), (3000, Some(9))]
+            rtt_summary(&points),
+            "3 pings, 1 lost; RTT min 4 ms, avg 6 ms, max 9 ms"
         );
-        assert!(rtt_summary(&ping_points(&runs)).contains("1 lost"));
+        assert_eq!(rtt_summary(&[(1, None)]), "1 pings, all lost");
+    }
+
+    #[test]
+    fn changes_of_one_millisecond_are_ordered_by_seq() {
+        use SubjectState::*;
+        // Newest first, as the store returns them: same time, seq 1 is later.
+        let mut later = event(10, SubjectKind::Ping, Degraded, Offline);
+        later.seq = 1;
+        let mut earlier = event(10, SubjectKind::Ping, Online, Degraded);
+        earlier.seq = 0;
+        for events in [
+            vec![later.clone(), earlier.clone()],
+            vec![earlier.clone(), later.clone()],
+        ] {
+            let list = &changes_by_subject(&events)[&SubjectKind::Ping];
+            assert_eq!((list[0].from, list[1].to), (Online, Offline));
+        }
+    }
+
+    fn stored(state: SubjectState, since_ms: i64) -> SubjectV1 {
+        SubjectV1 {
+            state: state.code(),
+            state_since_ms: since_ms,
+            retries_left: 0,
+            last_reason: None,
+            failing_since_ms: None,
+        }
+    }
+
+    #[test]
+    fn capped_timeline_uses_current_state_for_quiet_subjects() {
+        use SubjectState::*;
+        // Ssh went Offline long ago (before the window), ping flaps endlessly.
+        // The window [1000, 5000] is what the capped read still covers.
+        let mut range_events = Vec::new();
+        for i in 0..TIMELINE_EVENT_LIMIT as i64 {
+            let (from, to) = if i % 2 == 0 {
+                (Online, Offline)
+            } else {
+                (Offline, Online)
+            };
+            range_events.push(event(5000 - i, SubjectKind::Ping, from, to));
+        }
+        let tl_start = range_events.last().unwrap().time_ms - 1;
+        // The lookback (events before the ORIGINAL range start) says ssh was
+        // Online then; that is stale for `tl_start`, ssh went Offline in between.
+        let prior = vec![event(-50, SubjectKind::Ssh, Offline, Online)];
+        let subjects = vec![
+            (SubjectKind::Ping, stored(Online, 4999)),
+            (SubjectKind::Ssh, stored(Offline, -10)),
+        ];
+        let rows = timeline_rows(&subjects, &range_events, &prior, true, tl_start, 6000);
+        let ssh = rows.iter().find(|r| r.label == "ssh").unwrap();
+        assert_eq!(ssh.intervals.len(), 1);
+        assert_eq!(ssh.intervals[0].state, Offline, "{:?}", ssh.intervals);
+        // Without the cap the stale lookback state would be used.
+        let stale = timeline_rows(&subjects, &range_events, &prior, false, tl_start, 6000);
+        let ssh = stale.iter().find(|r| r.label == "ssh").unwrap();
+        assert_eq!(ssh.intervals[0].state, Online);
     }
 }
