@@ -4,3 +4,5 @@
 .env
 *.db
 *.db-*
+*.redb
+*.redb.bak-v*

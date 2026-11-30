@@ -1,11 +1,12 @@
 //! pingwin: a small self-hosted reachability monitor.
 //!
-//! This is the bootstrap skeleton: the CLI shape is in place, the
-//! subcommands are implemented milestone by milestone.
+//! `main` parses the command line and dispatches to a subcommand. Only `serve`
+//! loads the full configuration (with secrets); the helper subcommands do not need it.
 
-// Module stubs are empty until their milestone lands.
-#[allow(dead_code)]
+mod commands;
 mod config;
+mod logging;
+// Module stubs are empty until their milestone lands.
 #[allow(dead_code)]
 mod notify;
 #[allow(dead_code)]
@@ -14,12 +15,16 @@ mod probe;
 mod scheduler;
 #[allow(dead_code)]
 mod state;
+// Most row types and settings accessors are only used from milestone 3 on.
 #[allow(dead_code)]
 mod store;
-#[allow(dead_code)]
 mod web;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
+
+use config::{Config, LogFormat};
+use store::Store;
 
 #[derive(Debug, Parser)]
 #[command(name = "pingwin", version, about)]
@@ -40,13 +45,92 @@ enum Command {
     Healthcheck,
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().init();
-
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let command = cli.command.unwrap_or(Command::Serve);
-    tracing::info!(?command, "pingwin {}", env!("CARGO_PKG_VERSION"));
-    anyhow::bail!("{command:?} is not implemented yet")
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => serve().await,
+        Command::HashPassword => commands::hash_password(),
+        Command::GenKey => commands::gen_key(),
+        Command::Healthcheck => {
+            let listen = config::listen_from_lookup(|name| std::env::var(name).ok())?;
+            let result = commands::healthcheck(config::local_connect_addr(listen)).await;
+            if let Err(e) = result {
+                // One short line for `docker inspect`; `{:#}` joins the error chain.
+                eprintln!("healthcheck failed: {e:#}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn serve() -> anyhow::Result<()> {
+    // Logging first, so everything after it (including config errors) is logged in
+    // the chosen format.
+    logging::init(LogFormat::from_lookup(|name| std::env::var(name).ok())?);
+
+    let config = Config::from_env()?;
+    // Only non-secret fields are logged here; secrets are `Secret<_>` anyway.
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        listen = %config.listen,
+        data_dir = %config.data_dir.display(),
+        cookie_secure = config.cookie_secure,
+        "starting pingwin"
+    );
+
+    let db_path = config.db_path();
+    // Opening runs the migrations, which is blocking file I/O: keep it off the
+    // async worker threads.
+    let store = tokio::task::spawn_blocking(move || Store::open(&db_path))
+        .await?
+        .with_context(|| format!("cannot open database in {}", config.data_dir.display()))?;
+    tracing::info!(
+        schema_version = store.schema_version().await?,
+        "database ready"
+    );
+
+    web::serve(config.listen, shutdown_signal()).await?;
+    tracing::info!("shut down");
+    Ok(())
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM.
+///
+/// `docker stop` sends SIGTERM. In a `FROM scratch` image pingwin is PID 1, and the
+/// kernel does not apply the default "terminate" action to PID 1, so without this
+/// handler `docker stop` would hang until its timeout and then SIGKILL us.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    // Windows (development only) has no SIGTERM.
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
 }
 
 #[cfg(test)]

@@ -7,7 +7,16 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+argon2 = "0.6.0"
+axum = "0.8.9"
+base64 = "0.23.1"
 clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.4"
+redb = "5.0.0"
+redb-derive = "0.2.1"
+rpassword = "7.5.5"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
@@ -18,3 +27,6 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[dev-dependencies]
+tempfile = "3.27.0"
