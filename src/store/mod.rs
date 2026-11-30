@@ -8,10 +8,23 @@
 //! - [`schema`]: table definitions and row/key structs.
 //! - [`codes`]: enums stored as `u8` codes.
 //! - [`migrations`]: the append-only migration list and its runner.
+//! - [`targets`], [`checks`], [`events`], [`settings`]: the operations on those
+//!   tables, as methods of [`Store`]. Each method is one read or one write
+//!   transaction.
+//!
+//! Notification rows (`notifications_v1`) are handled elsewhere (milestone 4).
 
+pub mod checks;
 pub mod codes;
+pub mod events;
 pub mod migrations;
 pub mod schema;
+pub mod settings;
+pub mod targets;
+
+pub use checks::ProbeEntry;
+pub use settings::Settings;
+pub use targets::Target;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +51,16 @@ pub enum StoreError {
     },
     #[error("database task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// The database file is locked by another process (normally a running `serve`).
+    #[error(
+        "the database is in use by another pingwin process (is `pingwin serve` running?); \
+         stop it first, because the database file can only be opened by one process"
+    )]
+    AlreadyOpen,
+    #[error("a target named \"{0}\" already exists")]
+    NameTaken(String),
+    #[error("invalid target: {0}")]
+    InvalidTarget(String),
     /// Used by migrations that find data they cannot convert.
     #[allow(dead_code)]
     #[error("migration failed: {0}")]
@@ -56,12 +79,21 @@ macro_rules! from_redb_error {
     };
 }
 from_redb_error!(
-    redb::DatabaseError,
     redb::TransactionError,
     redb::TableError,
     redb::StorageError,
     redb::CommitError
 );
+
+impl From<redb::DatabaseError> for StoreError {
+    fn from(e: redb::DatabaseError) -> Self {
+        match e {
+            // redb takes an exclusive file lock; a second process gets this error.
+            redb::DatabaseError::DatabaseAlreadyOpen => StoreError::AlreadyOpen,
+            other => StoreError::Db(other.into()),
+        }
+    }
+}
 
 /// Cheap-to-clone handle to the database. `Arc` lets many tasks share one
 /// `Database`; redb handles the locking between transactions internally.
@@ -107,6 +139,10 @@ impl Store {
         .await
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the settings page (milestone 6) and tests"
+    )]
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
         let (key, value) = (key.to_owned(), value.to_owned());
         self.run(move |db| {
@@ -119,6 +155,9 @@ impl Store {
         .await
     }
 }
+
+#[cfg(test)]
+mod ops_tests;
 
 #[cfg(test)]
 mod tests {
@@ -265,6 +304,7 @@ mod tests {
             failure: None,
             detail: Some("ok".into()),
             rtt_ms: Some(12),
+            tls_handshake_ms: None,
             ping_rtts_ms: vec![Some(12), None, Some(15)],
             cert_valid: None,
             http_status: None,

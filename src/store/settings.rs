@@ -1,0 +1,148 @@
+//! Typed access to the settings table (`settings_v1`, text values).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::schema::TargetV1;
+use super::{Store, StoreError};
+use crate::probe::{MAX_SERVICE_TIMEOUT, ServiceTimeout};
+use crate::state::Policy;
+
+pub const RETRY_DELAY_SECS: &str = "retry_delay_secs";
+pub const RETRY_COUNT: &str = "retry_count";
+pub const SERVICE_TIMEOUT_SECS: &str = "service_timeout_secs";
+
+/// The global settings the scheduler needs, with defaults for anything unset or
+/// unparsable (SOW §4.3, §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// Wait between a failure and its re-check. Default 3 minutes.
+    pub retry_delay: Duration,
+    /// Re-checks after the first failure before going Offline. Default 1.
+    pub retry_count: u8,
+    /// Timeout of one SSH/HTTPS probe. Default 5 s, at most 60 s.
+    pub service_timeout: ServiceTimeout,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            retry_delay: Duration::from_secs(3 * 60),
+            retry_count: 1,
+            service_timeout: ServiceTimeout::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// The retry policy of a target: its own overrides, else the global values.
+    pub fn policy_for(&self, target: &TargetV1) -> Policy {
+        Policy {
+            retry_delay: target
+                .retry_delay_secs
+                .map_or(self.retry_delay, |s| Duration::from_secs(u64::from(s))),
+            retry_count: target.retry_count.unwrap_or(self.retry_count),
+        }
+    }
+
+    /// Build from the raw setting texts. A missing or unparsable value falls back
+    /// to the default; the timeout is clamped to 1..=60 s.
+    fn from_raw(raw: &HashMap<&str, String>) -> Self {
+        let defaults = Self::default();
+        let parse = |key: &str| -> Option<u64> {
+            let text = raw.get(key)?;
+            match text.trim().parse() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    tracing::warn!(key, value = %text, "ignoring unparsable setting");
+                    None
+                }
+            }
+        };
+        let service_timeout = parse(SERVICE_TIMEOUT_SECS)
+            .map(|s| Duration::from_secs(s).clamp(Duration::from_secs(1), MAX_SERVICE_TIMEOUT))
+            .and_then(|d| ServiceTimeout::new(d).ok())
+            .unwrap_or(defaults.service_timeout);
+        Self {
+            retry_delay: parse(RETRY_DELAY_SECS).map_or(defaults.retry_delay, Duration::from_secs),
+            retry_count: parse(RETRY_COUNT)
+                .map_or(defaults.retry_count, |n| u8::try_from(n).unwrap_or(u8::MAX)),
+            service_timeout,
+        }
+    }
+}
+
+impl Store {
+    /// Read the typed settings (defaults for anything not set).
+    pub async fn load_settings(&self) -> Result<Settings, StoreError> {
+        let mut raw = HashMap::new();
+        for key in [RETRY_DELAY_SECS, RETRY_COUNT, SERVICE_TIMEOUT_SECS] {
+            if let Some(value) = self.get_setting(key).await? {
+                raw.insert(key, value);
+            }
+        }
+        Ok(Settings::from_raw(&raw))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(pairs: &[(&'static str, &str)]) -> Settings {
+        let raw = pairs.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
+        Settings::from_raw(&raw)
+    }
+
+    #[test]
+    fn defaults() {
+        let s = settings(&[]);
+        assert_eq!(s.retry_delay, Duration::from_secs(180));
+        assert_eq!(s.retry_count, 1);
+        assert_eq!(s.service_timeout.get(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn values_are_parsed_and_timeout_is_capped() {
+        let s = settings(&[
+            (RETRY_DELAY_SECS, "60"),
+            (RETRY_COUNT, "3"),
+            (SERVICE_TIMEOUT_SECS, "600"),
+        ]);
+        assert_eq!(s.retry_delay, Duration::from_secs(60));
+        assert_eq!(s.retry_count, 3);
+        assert_eq!(s.service_timeout.get(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn garbage_falls_back_to_defaults() {
+        assert_eq!(settings(&[(RETRY_COUNT, "many")]), Settings::default());
+    }
+
+    #[test]
+    fn target_overrides_win() {
+        let s = Settings::default();
+        let mut t = TargetV1 {
+            name: "a".into(),
+            host: "h".into(),
+            enabled: true,
+            interval_secs: 3600,
+            ssh_port: None,
+            https_port: None,
+            https_sni: None,
+            https_get: false,
+            retry_delay_secs: Some(30),
+            retry_count: Some(0),
+            created_ms: 0,
+        };
+        let p = s.policy_for(&t);
+        assert_eq!((p.retry_delay, p.retry_count), (Duration::from_secs(30), 0));
+        t.retry_delay_secs = None;
+        t.retry_count = None;
+        let p = s.policy_for(&t);
+        assert_eq!(
+            (p.retry_delay, p.retry_count),
+            (Duration::from_secs(180), 1)
+        );
+    }
+}

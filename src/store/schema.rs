@@ -49,7 +49,9 @@ pub struct TargetV1 {
     pub created_ms: i64,
 }
 
-/// `subjects_v1`: (target, subject kind) → current state.
+/// `subjects_v1`: (target, subject kind) → current state. There is no `next_run`:
+/// the scheduler keeps next-run times in memory and derives them at startup from
+/// the last check (see `scheduler`).
 pub const SUBJECTS_V1: TableDefinition<SubjectKeyV1, SubjectV1> =
     TableDefinition::new("subjects_v1");
 
@@ -66,7 +68,12 @@ pub struct SubjectV1 {
     pub state: u8,
     pub state_since_ms: i64,
     pub retries_left: u8,
-    pub next_run_ms: Option<i64>,
+    /// [`super::codes::FailureReason`] code of the most recent failed probe;
+    /// `None` after a success.
+    pub last_reason: Option<u8>,
+    /// Time of the first failed probe of the current outage; `Some` while Degraded
+    /// or Offline. Needed for the outage duration in the recovery alert.
+    pub failing_since_ms: Option<i64>,
 }
 
 /// `checks_v1`: (target, start time) → one check run.
@@ -105,8 +112,10 @@ pub struct ProbeResultV1 {
     pub failure: Option<u8>,
     /// Free-text detail, e.g. a TLS error message.
     pub detail: Option<String>,
-    /// Ping: best reply; TCP/TLS: connect or handshake time.
+    /// Ping: best reply; SSH/HTTPS: TCP connect time.
     pub rtt_ms: Option<u16>,
+    /// HTTPS only: TLS handshake time, after the TCP connect.
+    pub tls_handshake_ms: Option<u16>,
     /// Ping only: one entry per echo request, `None` = lost.
     pub ping_rtts_ms: Vec<Option<u16>>,
     /// HTTPS only: was the certificate valid (recorded, not enforced).
