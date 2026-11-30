@@ -116,3 +116,19 @@ cargo build --release --target x86_64-unknown-linux-musl
   HTTP client crate, to keep the binary small.
 - **`gen-key` uses `getrandom`** (the OS RNG) directly; `hash-password` uses the
   `argon2` crate's defaults (argon2id, random salt from the OS RNG).
+- **The state machine (`state`) is pure and clock-injected**: `step(status,
+  observation, policy, now)` returns the new status plus a list of effects (log
+  event, schedule re-check, notify offline, notify recovery) that the scheduler
+  carries out. No I/O and no clock reads, so every rule is unit-tested with
+  made-up timestamps. Notification aggregation per target is not done here.
+- **Outage duration is measured from the first failed probe** (entering
+  Degraded), not from entering Offline: that is when the subject became
+  unreachable. Offline and recovery alerts carry both timestamps.
+- **`retry_count` is the number of re-checks** after the first failure. With
+  `retry_count = 0` there is nothing to wait for, so the first failure goes
+  straight to Offline and notifies.
+- **Any probe result while Degraded counts as the re-check**, whatever triggered
+  the check (scheduled retry, regular interval or manual "check now").
+- **Skipped service probes change nothing** (no state change, no effects, no
+  retry used). A Degraded service whose host is down is re-evaluated in the next
+  run where the ping succeeds.
