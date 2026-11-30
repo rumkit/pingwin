@@ -83,6 +83,7 @@
 use std::time::Duration;
 
 use crate::store::codes::{FailureReason, SubjectState};
+use crate::store::schema::SubjectV1;
 
 /// The state of one subject. Owned by this module, so the rules never have to deal
 /// with the database's `Unknown(u8)` fallback (see [`State::from_stored`]).
@@ -122,12 +123,10 @@ impl State {
 
 /// Everything the state machine remembers about one subject between runs.
 ///
-/// Persisted by the scheduler (milestone 3b) in the `subjects` table, in the same
-/// write transaction as the check results. `subjects_v1` already holds `state`,
-/// `since_ms` and `retries_left`; `last_reason` and `failing_since_ms` will be
-/// added to that row by editing the `seed` migration (allowed until the first
-/// deployment), so there is no `subjects_v2`. If `failing_since_ms` is missing on
-/// a Degraded or Offline status, [`step`] falls back to `since_ms`.
+/// Persisted by the scheduler in `subjects_v1` (see [`Status::to_row`] /
+/// [`Status::from_row`]), in the same write transaction as the check results.
+/// If `failing_since_ms` is missing on a Degraded or Offline status, [`step`]
+/// falls back to `since_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
@@ -151,6 +150,29 @@ impl Status {
             retries_left: 0,
             last_reason: None,
             failing_since_ms: None,
+        }
+    }
+
+    /// Convert from the stored row (see [`State::from_stored`] for unknown codes).
+    /// An unknown failure-reason code is kept as `FailureReason::Unknown`.
+    pub fn from_row(row: &SubjectV1) -> Self {
+        Status {
+            state: State::from_stored(SubjectState::from_code(row.state)),
+            since_ms: row.state_since_ms,
+            retries_left: row.retries_left,
+            last_reason: row.last_reason.map(FailureReason::from_code),
+            failing_since_ms: row.failing_since_ms,
+        }
+    }
+
+    /// Convert to the row stored in `subjects_v1`.
+    pub fn to_row(self) -> SubjectV1 {
+        SubjectV1 {
+            state: self.state.to_stored().code(),
+            state_since_ms: self.since_ms,
+            retries_left: self.retries_left,
+            last_reason: self.last_reason.map(FailureReason::code),
+            failing_since_ms: self.failing_since_ms,
         }
     }
 }
