@@ -115,7 +115,6 @@ pub(super) fn insert_event(
 }
 
 impl Store {
-    #[allow(dead_code, reason = "used by notifications (milestone 4)")]
     pub async fn append_event(&self, event: NewEvent) -> Result<(), StoreError> {
         self.run(move |db| {
             let txn = db.begin_write()?;

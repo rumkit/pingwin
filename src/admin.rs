@@ -87,8 +87,10 @@ fn parse_interval(text: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(n.saturating_mul(unit_secs)))
 }
 
-/// Open the database in `PINGWIN_DATA_DIR` (default `/data`).
-async fn open_store(create_dir: bool) -> anyhow::Result<Store> {
+/// Open the database in `PINGWIN_DATA_DIR` (default `/data`). Shared with the
+/// `notify-config` / `notify-test` commands. A locked file gives
+/// [`StoreError::AlreadyOpen`], whose message says to stop `serve`.
+pub async fn open_store(create_dir: bool) -> anyhow::Result<Store> {
     let dir: PathBuf = config::data_dir_from_lookup(|name| std::env::var(name).ok());
     if create_dir {
         std::fs::create_dir_all(&dir)

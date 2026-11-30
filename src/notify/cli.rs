@@ -33,7 +33,7 @@ use super::config::{
 };
 use super::dispatch::{Notifier, TestChannel};
 use crate::config::{Secret, decode_key};
-use crate::store::{Store, StoreError};
+use crate::store::Store;
 
 #[derive(Debug, Args)]
 pub struct ConfigArgs {
@@ -356,23 +356,8 @@ async fn open() -> anyhow::Result<(Store, Secret<[u8; 32]>)> {
     let key = std::env::var(crate::config::ENCRYPTION_KEY)
         .with_context(|| format!("{} is required but not set", crate::config::ENCRYPTION_KEY))?;
     let key = Secret::new(decode_key(&key)?);
-    let dir = std::env::var(crate::config::DATA_DIR).unwrap_or_else(|_| "/data".to_owned());
-    let path = std::path::Path::new(&dir).join("pingwin.redb");
-    let store = tokio::task::spawn_blocking(move || Store::open(&path))
-        .await?
-        .map_err(|e| explain_open_error(e, &dir))?;
+    let store = crate::admin::open_store(false).await?;
     Ok((store, key))
-}
-
-/// A locked database file gets a plain explanation instead of a redb error.
-fn explain_open_error(e: StoreError, dir: &str) -> anyhow::Error {
-    match e {
-        StoreError::Db(redb::Error::DatabaseAlreadyOpen) => anyhow::anyhow!(
-            "the database is in use by a running `pingwin serve`. redb allows one process \
-             at a time: stop the server first, then run this command again"
-        ),
-        other => anyhow::Error::new(other).context(format!("cannot open database in {dir}")),
-    }
 }
 
 #[cfg(test)]
@@ -430,9 +415,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pingwin.redb");
         let _held = Store::open(&path).unwrap();
+        // Same helper as `target` / `history`: it reports `StoreError::AlreadyOpen`.
         let err = Store::open(&path).err().unwrap();
-        let text = explain_open_error(err, "x").to_string();
-        assert!(text.contains("stop the server first"), "{text}");
+        assert!(
+            matches!(err, crate::store::StoreError::AlreadyOpen),
+            "{err}"
+        );
+        assert!(err.to_string().contains("pingwin serve"), "{err}");
     }
 
     #[test]

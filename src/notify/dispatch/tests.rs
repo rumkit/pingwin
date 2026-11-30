@@ -139,13 +139,14 @@ impl Fx {
     }
 
     async fn events(&self) -> Vec<(EventKind, String)> {
-        self.store
-            .events_since(0)
+        // `events_between` is newest first; tests read oldest first.
+        let mut events = self
+            .store
+            .events_between(0, i64::MAX, usize::MAX)
             .await
-            .unwrap()
-            .into_iter()
-            .map(|(_, e)| (EventKind::from_code(e.kind), e.message))
-            .collect()
+            .unwrap();
+        events.reverse();
+        events.into_iter().map(|e| (e.kind, e.message)).collect()
     }
 
     fn change(&self, name: &str) -> TargetChange {

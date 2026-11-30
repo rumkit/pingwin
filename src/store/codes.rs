@@ -181,7 +181,6 @@ u8_codes! {
 
 u8_codes! {
     /// Delivery status of one notification on one channel.
-    #[allow(dead_code, reason = "used by notifications (milestone 4)")]
     pub enum ChannelStatus {
         Pending = 0,
         Delivered = 1,
