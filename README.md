@@ -169,6 +169,35 @@ pingwin alerts through two channels. **Telegram** is the primary one, **email
 (SMTP)** is the backup. Both are stored in the database (secrets encrypted, see
 below) and can be enabled independently.
 
+### How notifications are wired
+
+`pingwin serve` connects the scheduler to the notifier like this:
+
+```text
+scheduler --RunReport--> NotifySink --(try_send)--> channel --> one consumer task
+                                                                     |
+                                                            Notifier::handle()
+```
+
+- The scheduler calls the sink synchronously, so the sink never blocks: it converts
+  the report into one message-sized change per target, drops runs with nothing to
+  report (no one went Offline or recovered), and pushes the rest into a bounded
+  channel (1024 changes).
+- **One consumer task** takes the changes in order and sends them (Telegram, then
+  email, queue), logging errors. A slow Telegram therefore delays later alerts, not
+  the checks.
+- If the channel is ever full (or the consumer has died), the alert is not dropped:
+  the sink writes it straight into the persistent queue and the background task
+  delivers it later, marked `delayed`. It can then arrive after newer alerts.
+- The notifier's **background task** (every 15 s) retries queued messages and sends
+  the daily heartbeat. Its data comes from the database.
+- **Shutdown order:** Ctrl-C / SIGTERM stops the web server, then the scheduler (no
+  new alerts), then waits up to 15 s for the consumer to finish the alerts already
+  handed over, then stops the background task. An alert that is mid-send is already
+  in the queue (write-ahead), so a timeout does not lose it; changes still waiting in
+  the channel at that moment would be lost, which needs a send stuck for 15 s plus a
+  second alert behind it.
+
 ### What is sent
 
 - Only a subject going **Offline**, or coming back from Offline, triggers a
@@ -248,7 +277,19 @@ failover and the queue, and are logged as events.
 ### Heartbeat (optional, off by default)
 
 A daily summary over Telegram at `notify.heartbeat.time` (`HH:MM`, in `display_tz`):
-every target's state and the number of state changes in the last 24 h. No email
+every enabled target with the state of each of its subjects (`ping OK, ssh OK,
+https OFFLINE`), and the number of state changes (state-change events: Online ->
+Degraded counts, a repeated Degraded re-check does not) in the last 24 h, for
+example:
+
+```text
+pingwin daily summary, 2026-11-30 08:00 UTC
+ie-node: ping OK, ssh OK, https OFFLINE
+Other: ping OK
+State changes in the last 24 h: 3
+```
+
+No email
 failover and no queue on purpose: if the summary stops arriving, the monitor or
 its route to Telegram is in trouble.
 
@@ -547,13 +588,19 @@ that PR's older run; runs on master are never cancelled.
 - **`NextRunInfo.at_ms` is optional:** `None` means a check is running and the next
   run is not known until it finishes. `running` carries the trigger of the
   in-flight check (for "re-check running" in the UI).
+- **Scheduler to notifier goes through a bounded channel with a queue fallback.**
+  A full channel never drops an alert and never blocks the scheduler: the alert is
+  written to the persistent queue directly (`Notifier::enqueue`) and delivered by the
+  background task, possibly after newer alerts. Chosen over an unbounded channel so
+  a stuck notifier cannot grow memory without limit.
 - **State-change events carry structured fields** (subject, from, to, reason) next
   to the readable message; per-target event reads are a filtered scan.
 - **`RunReport` is the seam to notifications.** The state machine's
   `NotifyOffline` / `NotifyRecovery` effects are not acted on by the scheduler.
   After each saved run it calls `NotificationSink::run_finished(RunReport)`
-  (target id and name, start time, and every subject's `Transition`). Milestone 4
-  implements the trait; the default sink only logs.
+  (target id and name, start time, and every subject's `Transition`). `serve` plugs
+  in `NotifySink` (see "How notifications are wired"); the default `LogSink` only
+  logs.
 - **Subject state is stored in `subjects_v1`**, written in the same transaction as
   the check row, probe results and events (`last_reason` and `failing_since_ms`
   were added to `seed`, `next_run_ms` was removed: next-run times are in memory).
