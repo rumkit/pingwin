@@ -23,6 +23,11 @@ use super::{Store, StoreError};
 /// compacts the file at its next start and clears it (see [`Store::compact_if_requested`]).
 const COMPACT_REQUESTED_KEY: &str = "compact_requested";
 
+/// Key in [`META`]: failed or interrupted compaction attempts since the request.
+const COMPACT_ATTEMPTS_KEY: &str = "compact_attempts";
+/// After this many failed attempts the compaction request is dropped.
+const MAX_COMPACT_ATTEMPTS: u64 = 3;
+
 /// Rows removed by one [`Store::prune_runs_batch`] call.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RunsPruned {
@@ -248,13 +253,34 @@ impl Store {
     /// anything cloned the store. Returns `Ok(Some((bytes_before, bytes_after)))`
     /// if it compacted, `Ok(None)` if there was nothing to do or the store is
     /// shared (then the request stays for the next start).
+    ///
+    /// A failing compaction must not keep the service from starting, and must not
+    /// be retried at every start forever: each attempt is counted in [`META`]
+    /// before it begins, and after [`MAX_COMPACT_ATTEMPTS`] failed attempts the
+    /// request is dropped with a warning. The caller logs an `Err` and carries on
+    /// with the opened store.
+    ///
+    /// redb compaction is crash-consistent: if the process is killed in the middle,
+    /// the file is merely repaired at the next open (the attempt counter then
+    /// limits how often it is retried).
     pub fn compact_if_requested(&mut self) -> Result<Option<(u64, u64)>, StoreError> {
-        let requested = {
+        self.compact_with(|db| db.compact(redb::CompactionMode::default()).map(|_| ()))
+    }
+
+    /// [`Store::compact_if_requested`] with the compaction itself injectable, so a
+    /// test can make it fail.
+    fn compact_with(
+        &mut self,
+        compact: impl FnOnce(&mut redb::Database) -> Result<(), redb::CompactionError>,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        let (requested, attempts) = {
             let txn = self.db.begin_read()?;
             let table = txn.open_table(META)?;
-            table
+            let flag = table
                 .get(COMPACT_REQUESTED_KEY)?
-                .is_some_and(|v| v.value() != 0)
+                .is_some_and(|v| v.value() != 0);
+            let attempts = table.get(COMPACT_ATTEMPTS_KEY)?.map_or(0, |v| v.value());
+            (flag, attempts)
         };
         if !requested {
             return Ok(None);
@@ -262,14 +288,37 @@ impl Store {
         let Some(db) = std::sync::Arc::get_mut(&mut self.db) else {
             return Ok(None);
         };
+        if attempts >= MAX_COMPACT_ATTEMPTS {
+            tracing::warn!(
+                attempts,
+                "giving up on database compaction after repeated failures"
+            );
+            let txn = db.begin_write()?;
+            {
+                let mut meta = txn.open_table(META)?;
+                meta.remove(COMPACT_REQUESTED_KEY)?;
+                meta.remove(COMPACT_ATTEMPTS_KEY)?;
+            }
+            txn.commit()?;
+            return Ok(None);
+        }
+        // Count the attempt first, so a crash or kill during compaction also counts.
+        let txn = db.begin_write()?;
+        txn.open_table(META)?
+            .insert(COMPACT_ATTEMPTS_KEY, attempts + 1)?;
+        txn.commit()?;
+
         let size = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |m| m.len());
         let before = size(&self.path);
         // Compaction needs no open transactions; `get_mut` proved there are no
         // other handles, and we hold none.
-        db.compact(redb::CompactionMode::default())
-            .map_err(redb::Error::from)?;
+        compact(db).map_err(redb::Error::from)?;
         let txn = db.begin_write()?;
-        txn.open_table(META)?.remove(COMPACT_REQUESTED_KEY)?;
+        {
+            let mut meta = txn.open_table(META)?;
+            meta.remove(COMPACT_REQUESTED_KEY)?;
+            meta.remove(COMPACT_ATTEMPTS_KEY)?;
+        }
         txn.commit()?;
         Ok(Some((before, size(&self.path))))
     }
@@ -283,5 +332,47 @@ fn events_before(cutoff_ms: i64) -> Range<EventKeyV1> {
     }..EventKeyV1 {
         time_ms: cutoff_ms,
         seq: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failing(_: &mut redb::Database) -> Result<(), redb::CompactionError> {
+        Err(redb::CompactionError::PersistentSavepointExists)
+    }
+
+    #[tokio::test]
+    async fn failed_compactions_are_counted_then_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
+        store.request_compaction().await.unwrap();
+
+        // Three failures: each is an error, the request stays.
+        for _ in 0..3 {
+            assert!(store.compact_with(failing).is_err());
+            assert!(store.compaction_requested().await.unwrap());
+        }
+        // The fourth start gives up: no error, flag cleared, closure not even called.
+        let result = store.compact_with(|_| panic!("must not be attempted"));
+        assert_eq!(result.unwrap(), None);
+        assert!(!store.compaction_requested().await.unwrap());
+        // And the store still works.
+        store.set_setting("k", "v").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn successful_compaction_resets_the_attempt_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
+        store.request_compaction().await.unwrap();
+        assert!(store.compact_with(failing).is_err());
+        assert!(store.compact_if_requested().unwrap().is_some());
+        // A later request starts counting from zero again.
+        store.request_compaction().await.unwrap();
+        for _ in 0..3 {
+            assert!(store.compact_with(failing).is_err());
+        }
     }
 }

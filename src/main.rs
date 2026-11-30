@@ -149,16 +149,20 @@ async fn run_server() -> anyhow::Result<()> {
     // At this point the store is the only handle to the database, which is what
     // redb's compaction needs (see `retention`): compact now if the last retention
     // run asked for it.
-    let store = tokio::task::spawn_blocking(move || {
+    let (store, compacted) = tokio::task::spawn_blocking(move || {
         let mut store = Store::open(&db_path)?;
-        let compacted = store.compact_if_requested()?;
+        // A failing compaction must not stop the service (with `restart:
+        // unless-stopped` that would be a crash loop): the store is still fine,
+        // so keep it, and let the store count the failed attempts and give up.
+        let compacted = store.compact_if_requested();
         Ok::<_, store::StoreError>((store, compacted))
     })
     .await?
     .with_context(|| format!("cannot open database in {}", config.data_dir.display()))?;
-    let (store, compacted) = store;
-    if let Some((before, after)) = compacted {
-        tracing::info!(before, after, "database file compacted");
+    match compacted {
+        Ok(Some((before, after))) => tracing::info!(before, after, "database file compacted"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "database compaction failed, starting anyway"),
     }
     tracing::info!(
         schema_version = store.schema_version().await?,
