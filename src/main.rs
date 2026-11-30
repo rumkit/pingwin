@@ -5,6 +5,7 @@
 
 mod commands;
 mod config;
+mod crypto;
 #[allow(dead_code)]
 mod crypto;
 mod logging;

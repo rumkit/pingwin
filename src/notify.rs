@@ -1,3 +1,8 @@
 //! Notification channels (Telegram, SMTP), failover and the persistent delivery queue.
-//!
-//! Not implemented yet.
+
+pub mod config;
+pub mod message;
+pub mod smtp;
+pub mod telegram;
+#[cfg(test)]
+pub(crate) mod test_support;
