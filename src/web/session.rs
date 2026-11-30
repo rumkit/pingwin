@@ -131,16 +131,29 @@ pub fn read_login_token(secret: &[u8], value: &str) -> Option<String> {
     (tag == LOGIN_TAG).then(|| token.to_string())
 }
 
-/// Find cookie `name` in the request's `Cookie` headers.
-pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+/// Every value of cookie `name` in the request's `Cookie` headers.
+///
+/// There can be several: a page on a sibling subdomain (or a more specific
+/// `Path`) can set a cookie with the same name ("cookie tossing"), and the
+/// browser then sends both. Callers must therefore try each value and accept
+/// the first one that verifies, rather than trusting whichever comes first.
+pub fn cookie_values<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> {
     headers
         .get_all(axum::http::header::COOKIE)
         .iter()
         .filter_map(|h| h.to_str().ok())
         .flat_map(|h| h.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(k, _)| *k == name)
+        .filter(move |(k, _)| *k == name)
         .map(|(_, v)| v)
+}
+
+/// The first valid session among the request's session cookies.
+pub fn find_session(headers: &axum::http::HeaderMap, secret: &[u8], now: u64) -> Option<Session> {
+    cookie_values(headers, SESSION_COOKIE).find_map(|v| read_session(secret, v, now))
 }
 
 /// A `Set-Cookie` header value with the flags every pingwin cookie has:
@@ -201,7 +214,30 @@ mod tests {
     fn cookie_parsing() {
         let mut h = axum::http::HeaderMap::new();
         h.insert("cookie", "a=1; pingwin_session=xyz; b=2".parse().unwrap());
-        assert_eq!(cookie_value(&h, "pingwin_session"), Some("xyz"));
-        assert_eq!(cookie_value(&h, "missing"), None);
+        let found: Vec<_> = cookie_values(&h, "pingwin_session").collect();
+        assert_eq!(found, ["xyz"]);
+        assert_eq!(cookie_values(&h, "missing").count(), 0);
+    }
+
+    #[test]
+    fn duplicate_cookies_are_all_tried() {
+        let (s, good) = issue_session(SECRET, 0, 60).unwrap();
+        let mut h = axum::http::HeaderMap::new();
+        // Junk first (as a tossed cookie would be), the real one last, spread
+        // over two headers.
+        h.append("cookie", "pingwin_session=junk; a=1".parse().unwrap());
+        h.append(
+            "cookie",
+            format!("pingwin_session=also.bad; pingwin_session={good}")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cookie_values(&h, SESSION_COOKIE).count(), 3);
+        let found = find_session(&h, SECRET, 1).unwrap();
+        assert_eq!(found.csrf_token, s.csrf_token);
+        // Only junk: nothing verifies.
+        let mut bad = axum::http::HeaderMap::new();
+        bad.append("cookie", "pingwin_session=junk".parse().unwrap());
+        assert!(find_session(&bad, SECRET, 1).is_none());
     }
 }

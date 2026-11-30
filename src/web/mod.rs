@@ -22,7 +22,7 @@ mod tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::Request;
@@ -30,6 +30,7 @@ use axum::http::{HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
+use tokio::sync::Semaphore;
 
 use crate::config::{Config, Secret};
 use rate_limit::LoginLimiter;
@@ -60,8 +61,47 @@ pub struct AppState {
     pub cookie_secure: bool,
     /// How long a new session stays valid.
     pub session_lifetime: Duration,
-    /// Failed-login limiter, per client IP.
+    /// Login attempt limiter (per client IP, plus a global budget).
     pub login_limiter: LoginLimiter,
+    /// Free password-verification slots (see [`ARGON2_SLOTS`]). A `Semaphore`
+    /// hands out a fixed number of permits; the `Arc` lets a permit move into
+    /// the blocking task that does the work.
+    pub argon2_slots: Arc<Semaphore>,
+    /// Source of "now" for the limiter; replaced in tests (see [`Clock`]).
+    pub clock: Clock,
+}
+
+/// Maximum concurrent argon2 verifications. Each one uses about 19 MiB of memory
+/// and a full CPU core while it runs, so an unbounded number (one per incoming
+/// request) would let a flood of login attempts exhaust memory. Requests that
+/// find no free slot get `429` and `Retry-After: 1`. Two is plenty for a
+/// single-user dashboard.
+pub const ARGON2_SLOTS: usize = 2;
+
+/// A replaceable clock. Production uses [`Instant::now`]; tests install one they
+/// can advance by hand, so rate-limit windows can be tested without sleeping.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    pub fn system() -> Self {
+        Self(Arc::new(Instant::now))
+    }
+
+    #[cfg(test)]
+    pub fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self(Arc::new(now))
+    }
+
+    pub fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
 }
 
 pub type SharedState = Arc<AppState>;
@@ -74,6 +114,8 @@ impl AppState {
             cookie_secure: config.cookie_secure,
             session_lifetime: Duration::from_secs(u64::from(config.session_days) * 24 * 60 * 60),
             login_limiter: LoginLimiter::new(),
+            argon2_slots: Arc::new(Semaphore::new(ARGON2_SLOTS)),
+            clock: Clock::system(),
         }
     }
 }
@@ -100,6 +142,12 @@ pub fn router(state: SharedState) -> Router {
             auth::require_session,
         ));
 
+    // SAFETY RULE for the routes below: they get NO session check and NO CSRF
+    // check, because only `protected` above has those layers. Never add a
+    // state-changing route (POST/PUT/PATCH/DELETE) here; it belongs in
+    // `protected`. The one exception is `POST /login`, which does its own
+    // double-submit CSRF check. A test (`post_to_every_route_is_never_a_success`)
+    // fails if a route here accepts an anonymous POST.
     Router::new()
         .route("/login", get(auth::login_page).post(auth::login_submit))
         .route("/assets/{name}", get(assets::serve))

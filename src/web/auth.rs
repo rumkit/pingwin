@@ -1,12 +1,12 @@
 //! Login, logout and the "must be logged in" middleware.
 //!
 //! Flow: `GET /login` shows the form and sets a signed pre-login CSRF cookie.
-//! `POST /login` checks, in this order: the rate limiter, the CSRF token, then
-//! the password. On success it sets the signed session cookie
+//! `POST /login` checks, in this order: the rate limiter (which counts the
+//! attempt), the CSRF token, a free argon2 slot, then the password. On success it sets the signed session cookie
 //! (see `session.rs`) and redirects to `/`.
 
 use std::net::SocketAddr;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Argon2, PasswordVerifier};
@@ -52,9 +52,11 @@ pub async fn require_session(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let session = session::cookie_value(req.headers(), SESSION_COOKIE).and_then(|v| {
-        session::read_session(state.session_secret.expose().as_bytes(), v, now_unix())
-    });
+    let session = session::find_session(
+        req.headers(),
+        state.session_secret.expose().as_bytes(),
+        now_unix(),
+    );
     let Some(session) = session else {
         return if is_htmx(req.headers()) {
             (
@@ -88,9 +90,12 @@ pub async fn require_session(
 /// `GET /login`
 pub async fn login_page(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     // Already logged in: go to the dashboard.
-    let logged_in = session::cookie_value(&headers, SESSION_COOKIE).is_some_and(|v| {
-        session::read_session(state.session_secret.expose().as_bytes(), v, now_unix()).is_some()
-    });
+    let logged_in = session::find_session(
+        &headers,
+        state.session_secret.expose().as_bytes(),
+        now_unix(),
+    )
+    .is_some();
     if logged_in {
         return Redirect::to("/").into_response();
     }
@@ -159,8 +164,10 @@ pub async fn login_submit(
     // clients therefore share the proxy's address and one limiter bucket).
     let ip = peer.ip();
 
-    // 1. Rate limit first, before spending CPU on argon2.
-    if let Err(wait) = state.login_limiter.check(ip, Instant::now()) {
+    // 1. Rate limit first, before spending CPU on argon2. `try_begin` checks and
+    //    counts the attempt in one step; counting only after the password check
+    //    would let many parallel requests all pass the check first.
+    if let Err(wait) = state.login_limiter.try_begin(ip, state.clock.now()) {
         let secs = wait.as_secs().max(1);
         tracing::warn!(%ip, "login rate limited");
         return login_form(
@@ -174,9 +181,12 @@ pub async fn login_submit(
     }
 
     // 2. Double-submit CSRF check: the signed cookie and the form field must agree.
-    let cookie_token = session::cookie_value(&headers, LOGIN_COOKIE)
-        .and_then(|v| session::read_login_token(state.session_secret.expose().as_bytes(), v));
-    let csrf_ok = cookie_token.is_some_and(|t| csrf::tokens_match(&t, &form.csrf_token));
+    //    With several cookies of that name (see `session::cookie_values`) any
+    //    validly signed one that matches the form field is enough.
+    let secret = state.session_secret.expose().as_bytes();
+    let csrf_ok = session::cookie_values(&headers, LOGIN_COOKIE)
+        .filter_map(|v| session::read_login_token(secret, v))
+        .any(|t| csrf::tokens_match(&t, &form.csrf_token));
     if !csrf_ok {
         tracing::warn!(%ip, "login rejected: missing or wrong CSRF token");
         return login_form(
@@ -187,18 +197,37 @@ pub async fn login_submit(
         );
     }
 
-    // 3. Verify the password. argon2 is deliberately slow and memory-hungry
+    // 3. Take one of the few argon2 slots, or answer "busy" right away. Each
+    //    verification uses ~19 MiB and a full CPU core for a while, so letting
+    //    an unbounded number run at once would let a flood exhaust memory.
+    //    The permit moves into the blocking task below, so the slot stays taken
+    //    until the work is really finished (even if the client hangs up).
+    let Ok(permit) = state.argon2_slots.clone().try_acquire_owned() else {
+        tracing::warn!(%ip, "login busy: all argon2 slots in use");
+        return login_form(
+            &state,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("The server is busy checking other logins. Try again in a moment.".into()),
+            Some(1),
+        );
+    };
+
+    // 4. Verify the password. argon2 is deliberately slow and memory-hungry
     //    (tens of milliseconds of pure CPU). Run on an async worker thread it would
     //    stall every other request handled by that thread, so it goes to tokio's
     //    blocking pool via `spawn_blocking`.
     let hash = state.password_hash.clone();
     let password = form.password;
-    let ok = tokio::task::spawn_blocking(move || verify_password(hash.expose(), &password))
-        .await
-        .unwrap_or(false);
+    let ok = tokio::task::spawn_blocking(move || {
+        let ok = verify_password(hash.expose(), &password);
+        drop(permit); // free the slot
+        ok
+    })
+    .await
+    .unwrap_or(false);
 
     if !ok {
-        state.login_limiter.record_failure(ip, Instant::now());
+        // The attempt was already counted by `try_begin`.
         tracing::warn!(%ip, "login failed");
         return login_form(
             &state,
@@ -208,7 +237,7 @@ pub async fn login_submit(
         );
     }
 
-    state.login_limiter.clear(ip);
+    state.login_limiter.finish_success(ip);
     let lifetime = state.session_lifetime.as_secs();
     let Some((_, cookie_value)) = session::issue_session(
         state.session_secret.expose().as_bytes(),

@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use argon2::password_hash::PasswordHasher;
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -17,7 +18,7 @@ use tower::ServiceExt;
 
 use super::rate_limit::LoginLimiter;
 use super::session::{self, LOGIN_COOKIE, SESSION_COOKIE};
-use super::{AppState, SharedState, router};
+use super::{AppState, Clock, SharedState, router};
 use crate::config::{self, Config};
 
 const PASSWORD: &str = "correct horse battery";
@@ -44,10 +45,37 @@ fn config(cookie_secure: bool, hash: &str) -> Config {
     Config::from_lookup(|n| env.get(n).cloned()).unwrap()
 }
 
+/// A clock tests move forward by hand: a fixed start plus an offset.
+#[derive(Clone)]
+struct TestClock {
+    start: Instant,
+    offset_ms: Arc<AtomicU64>,
+}
+
+impl TestClock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            offset_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn advance(&self, by: Duration) {
+        let ms = u64::try_from(by.as_millis()).unwrap();
+        self.offset_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    fn as_clock(&self) -> Clock {
+        let me = self.clone();
+        Clock::new(move || me.start + Duration::from_millis(me.offset_ms.load(Ordering::SeqCst)))
+    }
+}
+
 struct Harness {
     app: Router,
     state: SharedState,
     hash: String,
+    clock: TestClock,
 }
 
 fn harness_with(cookie_secure: bool, limiter: Option<LoginLimiter>) -> Harness {
@@ -56,11 +84,14 @@ fn harness_with(cookie_secure: bool, limiter: Option<LoginLimiter>) -> Harness {
     if let Some(l) = limiter {
         state.login_limiter = l;
     }
+    let clock = TestClock::new();
+    state.clock = clock.as_clock();
     let state = Arc::new(state);
     Harness {
         app: router(state.clone()),
         state,
         hash,
+        clock,
     }
 }
 
@@ -410,8 +441,8 @@ async fn unauthenticated_post_is_redirected_not_processed() {
 
 #[tokio::test]
 async fn sixth_failed_login_in_a_minute_is_429_and_clears_after_the_window() {
-    // A short window so the test can wait it out in real time.
-    let limiter = LoginLimiter::with_limits(Duration::from_millis(400), 5, 100);
+    // The limiter reads the injected test clock, so no real waiting is needed.
+    let limiter = LoginLimiter::with_limits(Duration::from_secs(60), 5, 1000, 100);
     let h = harness_with(false, Some(limiter));
 
     for i in 1..=5 {
@@ -426,16 +457,265 @@ async fn sixth_failed_login_in_a_minute_is_429_and_clears_after_the_window() {
     let resp = attempt_login(&h.app, PASSWORD).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Just before the window ends: still locked. After it: allowed again.
+    h.clock.advance(Duration::from_secs(59));
+    let resp = attempt_login(&h.app, PASSWORD).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    h.clock.advance(Duration::from_secs(2));
     let resp = attempt_login(&h.app, PASSWORD).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn successful_login_resets_the_per_ip_counter() {
+    let limiter = LoginLimiter::with_limits(Duration::from_secs(60), 2, 1000, 100);
+    let h = harness_with(false, Some(limiter));
+    assert_eq!(
+        attempt_login(&h.app, "wrong").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        attempt_login(&h.app, PASSWORD).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    // Without the reset, the third attempt in the window would already be 429.
+    for i in 1..=2 {
+        let resp = attempt_login(&h.app, "wrong").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+    }
+    assert_eq!(
+        attempt_login(&h.app, "wrong").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn parallel_attempts_sharing_one_form_cannot_exceed_the_limit() {
+    let limiter = LoginLimiter::with_limits(Duration::from_secs(60), 5, 1000, 100);
+    let h = harness_with(false, Some(limiter));
+    // One login form, reused by every request.
+    let (cookie, token) = fetch_login_form(&h.app).await;
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        let app = h.app.clone();
+        let req = form_post(
+            "/login",
+            &cookie,
+            &[("password", "wrong"), ("csrf_token", &token)],
+        );
+        tasks.spawn(async move { send(&app, req).await.status() });
+    }
+    let (mut wrong, mut limited) = (0, 0);
+    while let Some(status) = tasks.join_next().await {
+        match status.unwrap() {
+            StatusCode::UNAUTHORIZED => wrong += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    // At most 5 reached the password check; every other request got 429.
+    assert!(wrong <= 5, "{wrong} requests reached the password check");
+    assert_eq!(wrong + limited, 10);
+}
+
+#[tokio::test]
+async fn busy_argon2_slots_give_429_with_retry_after() {
+    let h = harness();
+    // Take every slot, as if that many verifications were running.
+    let held = h
+        .state
+        .argon2_slots
+        .clone()
+        .try_acquire_many_owned(super::ARGON2_SLOTS as u32)
+        .unwrap();
+    let resp = attempt_login(&h.app, PASSWORD).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(header_str(&resp, "retry-after"), "1");
+    assert!(set_cookie_line(&resp, SESSION_COOKIE).is_none());
+    assert!(body_text(resp).await.contains("busy"));
+    // The slots come back once the work is done.
+    drop(held);
+    assert_eq!(
+        attempt_login(&h.app, PASSWORD).await.status(),
+        StatusCode::SEE_OTHER
+    );
+}
+
+#[tokio::test]
+async fn global_failure_budget_limits_across_clients() {
+    // Generous per-IP limit, tiny global one: the global budget must trip.
+    let limiter = LoginLimiter::with_limits(Duration::from_secs(60), 100, 3, 100);
+    let h = harness_with(false, Some(limiter));
+    for i in 1..=3 {
+        let resp = attempt_login(&h.app, "wrong").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+    }
+    let resp = attempt_login(&h.app, "wrong").await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key(header::RETRY_AFTER));
+    // A different client address is refused too.
+    let (cookie, token) = fetch_login_form(&h.app).await;
+    let mut req = form_post(
+        "/login",
+        &cookie,
+        &[("password", PASSWORD), ("csrf_token", &token)],
+    );
+    req.extensions_mut().insert(ConnectInfo(
+        "198.51.100.77:4000".parse::<SocketAddr>().unwrap(),
+    ));
+    assert_eq!(
+        send(&h.app, req).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Window over: allowed again.
+    h.clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        attempt_login(&h.app, PASSWORD).await.status(),
+        StatusCode::SEE_OTHER
+    );
+}
+
+#[tokio::test]
+async fn login_works_with_a_duplicate_login_cookie() {
+    let h = harness();
+    let (cookie, token) = fetch_login_form(&h.app).await;
+    // A junk cookie of the same name first, the real one second.
+    let both = format!("{LOGIN_COOKIE}=junk; {cookie}");
+    let resp = send(
+        &h.app,
+        form_post(
+            "/login",
+            &both,
+            &[("password", PASSWORD), ("csrf_token", &token)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn dashboard_works_with_a_duplicate_session_cookie() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let both = format!("{SESSION_COOKIE}=junk; {cookie}");
+    let resp = send(&h.app, get_with_cookie("/", &both)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Junk alone is still refused.
+    let resp = send(
+        &h.app,
+        get_with_cookie("/", &format!("{SESSION_COOKIE}=junk")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn post_to_every_route_is_never_a_success() {
+    // Every path the router serves (the fallback included). POST /login is the
+    // one route that legitimately accepts POSTs without a session.
+    let paths = [
+        "/",
+        "/fragments/overview",
+        "/events",
+        "/settings",
+        "/notifications",
+        "/logout",
+        "/health",
+        "/assets/pingwin.js",
+        "/assets/nope.js",
+        "/nope",
+    ];
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    for path in paths {
+        // No session, no token.
+        let resp = send(&h.app, form_post(path, "a=b", &[])).await;
+        assert!(!resp.status().is_success(), "{path}: {}", resp.status());
+        // A valid session but no CSRF token.
+        let resp = send(&h.app, form_post(path, &cookie, &[])).await;
+        assert!(
+            !resp.status().is_success(),
+            "{path} with session only: {}",
+            resp.status()
+        );
+    }
+}
+
+#[tokio::test]
+async fn csrf_header_wins_over_a_correct_form_field() {
+    let h = harness();
+    let (cookie, token) = session_for(&h);
+    // Right token in the form, wrong one in the header: rejected.
+    let mut req = form_post("/logout", &cookie, &[("csrf_token", &token)]);
+    req.headers_mut()
+        .insert("x-csrf-token", "wrong".parse().unwrap());
+    assert_eq!(send(&h.app, req).await.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn oversized_form_body_is_rejected() {
+    let h = harness();
+    let (cookie, token) = session_for(&h);
+    // A correct token, but the body is over the 64 KiB cap, so it is not read.
+    let padding = "x".repeat(70 * 1024);
+    let resp = send(
+        &h.app,
+        form_post(
+            "/logout",
+            &cookie,
+            &[("padding", &padding), ("csrf_token", &token)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(set_cookie_line(&resp, SESSION_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn head_and_options_skip_csrf_but_change_nothing() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    for method in ["HEAD", "OPTIONS"] {
+        // On a page: not blocked by CSRF (no 403) and the body is empty.
+        let req = finish(
+            request(method, "/").header(header::COOKIE, &cookie),
+            Body::empty(),
+        );
+        let resp = send(&h.app, req).await;
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN, "{method} /");
+        assert!(body_text(resp).await.is_empty(), "{method} / body");
+        // On the state-changing route: not run (no redirect, no cleared cookie).
+        let req = finish(
+            request(method, "/logout").header(header::COOKIE, &cookie),
+            Body::empty(),
+        );
+        let resp = send(&h.app, req).await;
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN, "{method} /logout");
+        assert_ne!(resp.status(), StatusCode::SEE_OTHER, "{method} /logout");
+        assert!(
+            set_cookie_line(&resp, SESSION_COOKIE).is_none(),
+            "{method} /logout cleared the session"
+        );
+    }
+    // HEAD on a page works like GET without the body.
+    let req = finish(
+        request("HEAD", "/").header(header::COOKIE, &cookie),
+        Body::empty(),
+    );
+    assert_eq!(send(&h.app, req).await.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn forwarded_for_header_is_not_trusted() {
     let h = harness_with(
         false,
-        Some(LoginLimiter::with_limits(Duration::from_secs(60), 2, 100)),
+        Some(LoginLimiter::with_limits(
+            Duration::from_secs(60),
+            2,
+            1000,
+            100,
+        )),
     );
     for spoof in ["198.51.100.1", "198.51.100.2"] {
         let (cookie, token) = fetch_login_form(&h.app).await;
@@ -522,13 +802,29 @@ async fn secrets_and_passwords_never_appear_in_logs() {
 
     let h = harness_with(
         false,
-        Some(LoginLimiter::with_limits(Duration::from_secs(60), 2, 100)),
+        Some(LoginLimiter::with_limits(
+            Duration::from_secs(60),
+            2,
+            1000,
+            100,
+        )),
     );
     let wrong = "hunter2-attempted-password";
-    attempt_login(&h.app, wrong).await; // failed
+    // Keep this form's cookie and token to look for them in the logs.
+    let (login_cookie, login_token) = fetch_login_form(&h.app).await;
+    let first = send(
+        &h.app,
+        form_post(
+            "/login",
+            &login_cookie,
+            &[("password", wrong), ("csrf_token", &login_token)],
+        ),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::UNAUTHORIZED); // failed
     attempt_login(&h.app, wrong).await; // failed
     attempt_login(&h.app, wrong).await; // rate limited
-    let (cookie, _) = session_for(&h);
+    let (cookie, session_token) = session_for(&h);
     send(&h.app, form_post("/logout", &cookie, &[])).await; // csrf rejection
 
     let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
@@ -540,8 +836,16 @@ async fn secrets_and_passwords_never_appear_in_logs() {
     for secret in [wrong, PASSWORD, h.hash.as_str(), SESSION_SECRET, KEY] {
         assert!(!out.contains(secret), "secret leaked into logs");
     }
-    // Nor any cookie value.
-    assert!(!out.contains(cookie.split('=').nth(1).unwrap()));
+    // Nor any cookie value or CSRF token.
+    let login_cookie_value = login_cookie.split('=').nth(1).unwrap();
+    for value in [
+        cookie.split('=').nth(1).unwrap(),
+        login_cookie_value,
+        login_token.as_str(),
+        session_token.as_str(),
+    ] {
+        assert!(!out.contains(value), "cookie or token leaked into logs");
+    }
 }
 
 #[tokio::test]

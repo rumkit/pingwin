@@ -1,117 +1,171 @@
-//! In-memory limiter for failed login attempts.
+//! In-memory limiter for login attempts.
 //!
-//! Allows [`MAX_FAILURES`] failures per client IP in a sliding window; further
-//! attempts are refused until the oldest failure leaves the window. The
-//! current time is passed in (like the state machine) so tests need no sleeping.
+//! Two limits, both over a sliding window:
+//! - per client IP: [`MAX_ATTEMPTS`] attempts, then further ones are refused
+//!   until the oldest attempt leaves the window;
+//! - global: [`GLOBAL_MAX_ATTEMPTS`] attempts across all clients, so rotating
+//!   addresses (a botnet, or many IPv6 /64s) cannot make guessing unlimited.
+//!   This is a single-user app, so one global budget is no real hardship.
 //!
-//! Memory is bounded: only IPs with a recent failure are stored, expired ones are
+//! # Why attempts are counted up front, not failures afterwards
+//!
+//! Checking the limit and recording the outcome in two separate steps has a
+//! race: verifying a password takes a while (and `await`s), so N parallel
+//! requests could all pass the check before any of them recorded a failure.
+//! [`LoginLimiter::try_begin`] therefore checks *and* records the attempt in one
+//! critical section (one lock), and a successful login then calls
+//! [`LoginLimiter::finish_success`] to give the attempt back.
+//!
+//! The current time is passed in (like the state machine) so tests need no
+//! sleeping.
+//!
+//! Memory is bounded: only IPs with a recent attempt are stored, expired ones are
 //! dropped on every call, and at most `max_entries` IPs are kept (the one whose
-//! latest failure is oldest is evicted first), so a flood of spoofed or rotating
+//! latest attempt is oldest is evicted first), so a flood of spoofed or rotating
 //! addresses cannot grow the map without limit.
 //!
 //! IPv6 clients are keyed by their /64 prefix, since a single host usually owns a
-//! whole /64 and could otherwise rotate addresses freely.
+//! whole /64 and could otherwise rotate addresses freely. IPv4-mapped IPv6
+//! addresses (`::ffff:a.b.c.d`, which dual-stack sockets report for IPv4
+//! clients) are first turned back into plain IPv4, otherwise all IPv4 clients
+//! would share the one /64 `::ffff:0:0`.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const MAX_FAILURES: usize = 5;
+/// Attempts per client IP per window.
+pub const MAX_ATTEMPTS: usize = 5;
+/// Attempts across all clients per window.
+pub const GLOBAL_MAX_ATTEMPTS: usize = 50;
 pub const WINDOW: Duration = Duration::from_secs(60);
 pub const MAX_ENTRIES: usize = 4096;
 
-type Failures = HashMap<IpAddr, Vec<Instant>>;
+/// Everything the lock protects, so both limits change together.
+#[derive(Debug, Default)]
+struct Attempts {
+    /// Attempt times per client, oldest first.
+    per_client: HashMap<IpAddr, Vec<Instant>>,
+    /// Attempt times of all clients, oldest first.
+    global: Vec<Instant>,
+}
 
 #[derive(Debug)]
 pub struct LoginLimiter {
     window: Duration,
-    max_failures: usize,
+    max_attempts: usize,
+    global_max_attempts: usize,
     max_entries: usize,
-    /// Failure times per client, oldest first.
-    failures: Mutex<Failures>,
+    attempts: Mutex<Attempts>,
 }
 
 impl LoginLimiter {
     pub fn new() -> Self {
-        Self::with_limits(WINDOW, MAX_FAILURES, MAX_ENTRIES)
+        Self::with_limits(WINDOW, MAX_ATTEMPTS, GLOBAL_MAX_ATTEMPTS, MAX_ENTRIES)
     }
 
-    pub fn with_limits(window: Duration, max_failures: usize, max_entries: usize) -> Self {
+    pub fn with_limits(
+        window: Duration,
+        max_attempts: usize,
+        global_max_attempts: usize,
+        max_entries: usize,
+    ) -> Self {
         Self {
             window,
-            max_failures,
+            max_attempts,
+            global_max_attempts,
             max_entries,
-            failures: Mutex::new(HashMap::new()),
+            attempts: Mutex::new(Attempts::default()),
         }
     }
 
-    /// `Ok(())` if the client may try; otherwise how long until it may.
-    pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
-        let mut map = self.lock();
-        self.prune(&mut map, now);
-        match map.get(&client_key(ip)) {
-            Some(times) if times.len() >= self.max_failures => {
-                // The oldest failure is the first to leave the window.
-                let oldest = times.first().copied().unwrap_or(now);
-                Err((oldest + self.window).saturating_duration_since(now))
-            }
-            _ => Ok(()),
-        }
-    }
+    /// Ask to start a login attempt. `Ok(())` means the attempt is allowed *and
+    /// has been counted*; `Err(wait)` says how long until one would be allowed
+    /// (a refused attempt is not counted).
+    ///
+    /// Check and count happen under one lock, so concurrent requests cannot
+    /// slip past the limit together (see the module docs).
+    pub fn try_begin(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let mut a = self.lock();
+        self.prune(&mut a, now);
+        let key = client_key(ip);
 
-    /// Record a failed attempt.
-    pub fn record_failure(&self, ip: IpAddr, now: Instant) {
-        let mut map = self.lock();
-        self.prune(&mut map, now);
-        map.entry(client_key(ip)).or_default().push(now);
-        // Still too many clients: evict those whose latest failure is oldest.
-        while map.len() > self.max_entries {
-            let oldest = map
+        // The oldest attempt is the first to leave the window.
+        let wait_for = |times: &[Instant]| {
+            let oldest = times.first().copied().unwrap_or(now);
+            (oldest + self.window).saturating_duration_since(now)
+        };
+        if let Some(times) = a.per_client.get(&key)
+            && times.len() >= self.max_attempts
+        {
+            return Err(wait_for(times));
+        }
+        if a.global.len() >= self.global_max_attempts {
+            return Err(wait_for(&a.global));
+        }
+
+        a.per_client.entry(key).or_default().push(now);
+        a.global.push(now);
+        // Still too many clients: evict those whose latest attempt is oldest.
+        while a.per_client.len() > self.max_entries {
+            let oldest = a
+                .per_client
                 .iter()
                 .min_by_key(|(_, t)| t.last().copied())
                 .map(|(ip, _)| *ip);
             match oldest {
-                Some(ip) => map.remove(&ip),
+                Some(ip) => a.per_client.remove(&ip),
                 None => break,
             };
         }
+        Ok(())
     }
 
-    /// Forget a client (after a successful login).
-    pub fn clear(&self, ip: IpAddr) {
-        self.lock().remove(&client_key(ip));
+    /// The attempt succeeded: forget the client's attempts and give back the
+    /// global slots they used, so a correct password never eats the failure
+    /// budget.
+    pub fn finish_success(&self, ip: IpAddr) {
+        let mut a = self.lock();
+        let removed = a.per_client.remove(&client_key(ip)).map_or(0, |t| t.len());
+        // Drop the same number of (most recent) global entries.
+        let keep = a.global.len().saturating_sub(removed);
+        a.global.truncate(keep);
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().per_client.len()
     }
 
-    /// Drop failures older than the window, and clients left with none.
-    fn prune(&self, map: &mut Failures, now: Instant) {
-        map.retain(|_, times| {
-            times.retain(|t| now.saturating_duration_since(*t) < self.window);
+    /// Drop attempts older than the window, and clients left with none.
+    fn prune(&self, a: &mut Attempts, now: Instant) {
+        let window = self.window;
+        a.per_client.retain(|_, times| {
+            times.retain(|t| now.saturating_duration_since(*t) < window);
             !times.is_empty()
         });
+        a.global
+            .retain(|t| now.saturating_duration_since(*t) < window);
     }
 
-    fn lock(&self) -> MutexGuard<'_, Failures> {
+    fn lock(&self) -> MutexGuard<'_, Attempts> {
         // A poisoned lock only means another thread panicked mid-update; the
-        // data is still a valid map, so keep going.
-        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+        // data is still valid, so keep going.
+        self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// IPv4 as is; IPv6 reduced to its /64 prefix.
+/// IPv4 as is; IPv6 reduced to its /64 prefix. IPv4-mapped IPv6 counts as IPv4.
 fn client_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
+    // `to_canonical` turns `::ffff:192.0.2.1` into `192.0.2.1`.
+    match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let mut o = v6.octets();
             o[8..].fill(0);
             IpAddr::V6(o.into())
         }
+        v4 => v4,
     }
 }
 
@@ -123,55 +177,112 @@ mod tests {
         s.parse().unwrap()
     }
 
+    fn limiter(max: usize, global: usize, entries: usize) -> LoginLimiter {
+        LoginLimiter::with_limits(Duration::from_secs(60), max, global, entries)
+    }
+
     #[test]
-    fn blocks_after_max_failures_until_window_passes() {
-        let l = LoginLimiter::with_limits(Duration::from_secs(60), 5, 100);
+    fn blocks_after_max_attempts_until_window_passes() {
+        let l = limiter(5, 1000, 100);
         let t0 = Instant::now();
         let a = ip("192.0.2.1");
         for _ in 0..5 {
-            assert!(l.check(a, t0).is_ok());
-            l.record_failure(a, t0);
+            assert!(l.try_begin(a, t0).is_ok());
         }
-        let wait = l.check(a, t0 + Duration::from_secs(10)).unwrap_err();
+        let wait = l.try_begin(a, t0 + Duration::from_secs(10)).unwrap_err();
         assert_eq!(wait, Duration::from_secs(50));
         // Another client is unaffected.
-        assert!(l.check(ip("192.0.2.2"), t0).is_ok());
+        assert!(l.try_begin(ip("192.0.2.2"), t0).is_ok());
         // After the window it is allowed again.
-        assert!(l.check(a, t0 + Duration::from_secs(60)).is_ok());
+        assert!(l.try_begin(a, t0 + Duration::from_secs(60)).is_ok());
+    }
+
+    #[test]
+    fn a_refused_attempt_is_not_counted() {
+        let l = limiter(1, 1000, 100);
+        let t0 = Instant::now();
+        let a = ip("192.0.2.1");
+        assert!(l.try_begin(a, t0).is_ok());
+        // Hammering while blocked must not extend the block.
+        for s in 1..30 {
+            assert!(l.try_begin(a, t0 + Duration::from_secs(s)).is_err());
+        }
+        assert!(l.try_begin(a, t0 + Duration::from_secs(60)).is_ok());
     }
 
     #[test]
     fn success_clears() {
-        let l = LoginLimiter::with_limits(Duration::from_secs(60), 2, 100);
+        let l = limiter(2, 1000, 100);
         let t0 = Instant::now();
         let a = ip("192.0.2.1");
-        l.record_failure(a, t0);
-        l.record_failure(a, t0);
-        assert!(l.check(a, t0).is_err());
-        l.clear(a);
-        assert!(l.check(a, t0).is_ok());
+        assert!(l.try_begin(a, t0).is_ok());
+        assert!(l.try_begin(a, t0).is_ok());
+        assert!(l.try_begin(a, t0).is_err());
+        l.finish_success(a);
+        assert!(l.try_begin(a, t0).is_ok());
+    }
+
+    #[test]
+    fn global_budget_spans_clients_and_success_returns_a_slot() {
+        let l = limiter(5, 3, 100);
+        let t0 = Instant::now();
+        for i in 1..=3 {
+            assert!(l.try_begin(ip(&format!("192.0.2.{i}")), t0).is_ok());
+        }
+        // A fourth, brand-new client is refused: the global budget is spent.
+        let wait = l.try_begin(ip("192.0.2.9"), t0).unwrap_err();
+        assert_eq!(wait, Duration::from_secs(60));
+        // One client logs in successfully: its slot comes back.
+        l.finish_success(ip("192.0.2.1"));
+        assert!(l.try_begin(ip("192.0.2.9"), t0).is_ok());
+        // The window passing frees everything.
+        assert!(l.try_begin(ip("192.0.2.10"), t0 + WINDOW).is_ok());
     }
 
     #[test]
     fn memory_is_bounded() {
-        let l = LoginLimiter::with_limits(Duration::from_secs(60), 5, 10);
+        let l = limiter(5, 10_000, 10);
         let t0 = Instant::now();
         for i in 0..100u8 {
             let at = t0 + Duration::from_millis(i.into());
-            l.record_failure(ip(&format!("198.51.100.{i}")), at);
+            assert!(l.try_begin(ip(&format!("198.51.100.{i}")), at).is_ok());
         }
         assert_eq!(l.len(), 10);
         // Expired entries are dropped.
-        l.record_failure(ip("203.0.113.1"), t0 + Duration::from_secs(120));
+        assert!(
+            l.try_begin(ip("203.0.113.1"), t0 + Duration::from_secs(120))
+                .is_ok()
+        );
         assert_eq!(l.len(), 1);
     }
 
     #[test]
     fn ipv6_uses_the_64_prefix() {
-        let l = LoginLimiter::with_limits(Duration::from_secs(60), 1, 100);
+        let l = limiter(1, 1000, 100);
         let t0 = Instant::now();
-        l.record_failure(ip("2001:db8::1"), t0);
-        assert!(l.check(ip("2001:db8::ffff"), t0).is_err());
-        assert!(l.check(ip("2001:db8:0:1::1"), t0).is_ok());
+        assert!(l.try_begin(ip("2001:db8::1"), t0).is_ok());
+        assert!(l.try_begin(ip("2001:db8::ffff"), t0).is_err());
+        assert!(l.try_begin(ip("2001:db8:0:1::1"), t0).is_ok());
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_is_keyed_per_ipv4_address() {
+        let a = client_key(ip("::ffff:192.0.2.1"));
+        let b = client_key(ip("::ffff:192.0.2.2"));
+        assert_ne!(a, b);
+        // Same client whichever way the socket reports it.
+        assert_eq!(a, client_key(ip("192.0.2.1")));
+        // A real IPv6 address is still keyed by its /64.
+        assert_eq!(client_key(ip("2001:db8::1")), client_key(ip("2001:db8::2")));
+        assert_ne!(
+            client_key(ip("2001:db8::1")),
+            client_key(ip("2001:db8:0:1::1"))
+        );
+
+        let l = limiter(1, 1000, 100);
+        let t0 = Instant::now();
+        assert!(l.try_begin(ip("::ffff:192.0.2.1"), t0).is_ok());
+        assert!(l.try_begin(ip("::ffff:192.0.2.2"), t0).is_ok());
+        assert!(l.try_begin(ip("::ffff:192.0.2.1"), t0).is_err());
     }
 }
