@@ -50,8 +50,9 @@ Storage is **redb 5** with **redb-derive**. The original SOW said SQLite; it was
 - redb is blocking: call it via `tokio::task::spawn_blocking` from async code.
 
 ### Migrations
+- **Pre-deployment exception:** until the first real deployment the `seed` migration may be edited freely, because no database exists yet that could break. From the first deployment on, the rule below applies strictly, `seed` included.
 - `static MIGRATIONS: &[fn(&WriteTransaction) -> Result<(), StoreError>]`. Entries are named by what they do (`seed`, `add_https_strict`), not numbered.
 - `meta.schema_version` = **number of applied migrations**. A fresh DB is 0; the latest is `MIGRATIONS.len()`. Startup runs `MIGRATIONS[current..]` and the version update in **one write transaction**.
-- Up-only and **append-only**: a shipped entry is never edited, reordered or removed, including `seed`. A schema change appends a new entry. A changed table gets a new name (`targets_v2`): copy and convert rows, then delete the old table. Old row structs stay in `store::schema`.
+- Up-only and **append-only** (from the first deployment on): a deployed entry is never edited, replaced, reordered or removed, including `seed`. A schema change appends a new entry. A changed table gets a new name (`targets_v2`): copy and convert rows, then delete the old table. Old row structs stay in `store::schema`.
 - Before running pending migrations, copy the file to `pingwin.redb.bak-v<current>`. Refuse to start if the stored version is greater than `MIGRATIONS.len()`.
 - Every migration gets a test that builds the previous state and checks the converted rows.
