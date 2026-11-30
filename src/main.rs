@@ -9,7 +9,6 @@ mod logging;
 // Module stubs are empty until their milestone lands.
 #[allow(dead_code)]
 mod notify;
-#[allow(dead_code)]
 mod probe;
 #[allow(dead_code)]
 mod scheduler;
@@ -43,6 +42,10 @@ enum Command {
     GenKey,
     /// Exit 0 if the local web server responds (used by Docker HEALTHCHECK).
     Healthcheck,
+    /// Probe a host once (ping, optionally SSH/HTTPS) and print a report.
+    ///
+    /// Exits 0 if every probe succeeded, 1 otherwise. Needs no configuration.
+    Probe(commands::ProbeArgs),
 }
 
 #[tokio::main]
@@ -58,6 +61,12 @@ async fn main() -> anyhow::Result<()> {
             if let Err(e) = result {
                 // One short line for `docker inspect`; `{:#}` joins the error chain.
                 eprintln!("healthcheck failed: {e:#}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Probe(args) => {
+            if !commands::probe(args).await? {
                 std::process::exit(1);
             }
             Ok(())
