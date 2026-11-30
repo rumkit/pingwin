@@ -115,6 +115,9 @@ cargo test
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
+CI runs the checks and the Docker build in parallel. A newer push to a PR cancels
+that PR's older run; runs on master are never cancelled.
+
 ## Design decisions
 
 - **Migrations are append-only from the first deployment.** Until then the `seed`
@@ -127,6 +130,14 @@ cargo build --release --target x86_64-unknown-linux-musl
   a static binary needs no cross-compilation tooling. The tag is pinned exactly,
   and `rust-toolchain.toml` is not copied into the build stage, so the image's
   toolchain is used instead of rustup downloading the latest `stable`.
+- **PR Docker builds use a faster profile.** The Dockerfile takes
+  `CARGO_PROFILE_RELEASE_LTO` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` build args,
+  defaulting to the full release settings (`true` / `1`), so a plain `docker build .`
+  is the real release binary. On pull requests CI passes `off` / `16`: that build only
+  proves the image builds and starts, and it is much quicker. Pushes to master build
+  and smoke-test the real release artifact. The two modes use separate GitHub Actions
+  cache scopes. CI also cancels a PR's superseded runs (never runs on master) and runs
+  the check and docker jobs in parallel.
 - **Storage is redb, not SQLite** (deviation from the original spec). Access
   patterns are simple (a target's history over a time range, small config
   tables, no joins), so an embedded key-value store is enough, and redb is pure
