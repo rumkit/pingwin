@@ -113,7 +113,7 @@ async fn run_server() -> anyhow::Result<()> {
         "database ready"
     );
 
-    web::serve(config.listen, shutdown_signal()).await?;
+    web::serve(&config, shutdown_signal()).await?;
     tracing::info!("shut down");
     Ok(())
 }
