@@ -1,0 +1,6 @@
+/target
+# Local planning notes, not part of the repo
+/SOW.md
+.env
+*.db
+*.db-*

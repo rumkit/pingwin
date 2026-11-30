@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # Allow unprivileged ICMP (DGRAM) sockets for the ping integration tests.
+      - name: Allow unprivileged ping
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  docker:
+    name: docker build
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: pingwin:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test and image size
+        run: |
+          docker run --rm pingwin:ci --version
+          docker image ls pingwin:ci

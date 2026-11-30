@@ -1,0 +1,20 @@
+[package]
+name = "pingwin"
+version = "0.1.0"
+edition = "2024"
+description = "Self-hosted reachability monitor: ICMP/SSH/HTTPS probes, Telegram/email alerts, single static binary"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[profile.release]
+# Small, fast binary for a `FROM scratch` image.
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
