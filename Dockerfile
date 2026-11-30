@@ -15,6 +15,9 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs \
     && cargo build --release --target x86_64-unknown-linux-musl \
     && rm -rf src
 COPY src ./src
+# Askama templates and the embedded assets are read at compile time.
+COPY templates ./templates
+COPY assets ./assets
 # touch: make sure cargo rebuilds our crate instead of reusing the dummy binary.
 RUN touch src/main.rs \
     && cargo build --release --target x86_64-unknown-linux-musl \
