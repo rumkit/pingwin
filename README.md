@@ -103,6 +103,98 @@ must include pingwin's group (it also applies to IPv6), e.g.
 `--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
 not, the ping fails with `socket_error` and a message saying so.
 
+## Notifications
+
+pingwin alerts through two channels. **Telegram** is the primary one, **email
+(SMTP)** is the backup. Both are stored in the database (secrets encrypted, see
+below) and can be enabled independently.
+
+### What is sent
+
+- Only a subject going **Offline**, or coming back from Offline, triggers a
+  message. Degraded is logged only.
+- One check run produces **one message per target** that lists all its subjects:
+
+  ```text
+  ie-node: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC
+  ie-node: ping OK, https RECOVERED after 12m (down since 14:02 UTC)
+  ie-node: HOST OFFLINE (timeout) since 14:02 UTC
+  ```
+
+- If the host (ping) goes Offline, only the "HOST OFFLINE" message is sent, not
+  separate service alerts.
+- "since" is the time of the first failed probe of the outage. Times are shown in
+  the `display_tz` setting (default `UTC`); the date is added only when it differs
+  from the message's own date.
+
+### Failover
+
+1. The message goes to Telegram first (10 s timeout, one retry for transient errors).
+2. If Telegram fails, the same message is sent by email **immediately**, with the
+   note `Telegram unreachable since <time>: <error>` (the outage itself is a data
+   point: a node and the tunnel may have failed together). Telegram is marked
+   `unreachable since <time>` and an event is written.
+3. The message is also stored in the **persistent queue** (`notifications_v1`)
+   with a status per channel (Telegram `pending`, email `delivered`).
+4. A background task retries Telegram with backoff 1, 2, 4, 8, 16, then every 30
+   minutes. When it works again it sends `Telegram restored after <duration>`,
+   then every queued message prefixed `[delayed (originally <time>)]`, oldest
+   first, and writes an event.
+5. If **both** channels fail, the message stays queued for both (email is retried
+   on the same backoff) and the status reports `both_failing`, which the dashboard
+   shows as a warning.
+
+While Telegram is marked unreachable, new alerts skip the Telegram attempt and go
+straight to email plus the queue; otherwise every alert would stall for up to 20 s
+for nothing. The background probe notices when Telegram is back.
+
+Test messages ("Send test", "Test failover") go straight to one channel, bypass
+failover and the queue, and are logged as events.
+
+### Heartbeat (optional, off by default)
+
+A daily summary over Telegram at `notify.heartbeat.time` (`HH:MM`, in `display_tz`):
+every target's state and the number of state changes in the last 24 h. No email
+failover and no queue on purpose: if the summary stops arriving, the monitor or
+its route to Telegram is in trouble.
+
+### SMTP setup: 465 or 587?
+
+| TLS mode | Port | What it is |
+|---|---|---|
+| `implicit` | 465 | TLS from the first byte (SMTPS) |
+| `starttls` | 587 | Plain connect, then upgraded with `STARTTLS`; if the server does not offer it, sending fails (no fallback to plain text) |
+| `none` | 25 / any | **No encryption.** For tests or a trusted LAN relay only |
+
+Use whatever your provider documents; 587 + `starttls` is the most common.
+Certificates are checked against the built-in Mozilla roots (no system store is
+needed). An empty username means no authentication.
+
+### Temporary CLI (until the dashboard forms, milestone 7)
+
+```sh
+# Telegram: --token - reads the token from a hidden prompt, or from stdin if piped
+echo "$BOT_TOKEN" | pingwin notify-config telegram --token - --chat-id 123456789 --enable
+pingwin notify-config telegram --proxy socks5h://127.0.0.1:1080   # or --no-proxy
+
+# Email
+pingwin notify-config smtp --host smtp.example.org --tls starttls --user me \
+    --password - --from alerts@example.org --to me@example.org --enable
+
+pingwin notify-config show        # settings and status; secrets only as "set"/"not set"
+pingwin notify-test telegram      # or: email
+```
+
+- Options you leave out keep their saved value. Everything is validated first
+  (port range, email format, proxy scheme `socks5`, `socks5h`, `http`, `https`).
+- A secret given on the command line (`--token abc`) ends up in the shell history
+  and in `ps` output. Pass `-` instead to read it from a prompt or stdin.
+- The commands read `PINGWIN_DATA_DIR` and `PINGWIN_ENCRYPTION_KEY` and open the
+  database directly. redb allows one process at a time, so they only work while
+  `pingwin serve` is **stopped**; otherwise they say so and exit.
+- `notify-test` exits 1 and prints the exact error (`401 Unauthorized`,
+  `chat not found`, `connection timed out`, `SMTP auth failed`, ...).
+
 ## Development
 
 The monitor is Linux-only (unprivileged ICMP sockets, musl static build).
@@ -249,3 +341,49 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **Skipped service probes change nothing** (no state change, no effects, no
   retry used). A Degraded service whose host is down is re-evaluated in the next
   run where the ping succeeds.
+- **Time zones: `jiff` with the bundled tz database.** A `FROM scratch` image has
+  no `/usr/share/zoneinfo`, so jiff is built with `tzdb-bundle-always` and
+  *without* its default system-zoneinfo features. Zone lookups behave the same
+  on the dev machine, in CI and in the image. Times are stored as UTC
+  milliseconds and converted only for display. Version: `jiff` 1.0.
+- **Secrets are encrypted with XChaCha20-Poly1305** (`chacha20poly1305` 0.11, pure
+  Rust) using `PINGWIN_ENCRYPTION_KEY`. Each value gets a random 24-byte nonce and
+  is stored as `base64(nonce || ciphertext)` in the settings table. The settings
+  key it is stored under is authenticated as associated data, so a ciphertext
+  copied to another row does not decrypt. A wrong key gives a clear error naming
+  `PINGWIN_ENCRYPTION_KEY`. Why encrypt: the database file ends up in backups,
+  `.bak-vN` copies and dumps, while the key lives only in the environment.
+  Decrypted values are `Secret<String>` and print as `[redacted]`.
+- **SMTP TLS mode `none` exists** (a deviation from the spec's two modes). It
+  sends credentials and mail unencrypted and is documented as being for tests (the
+  in-process test SMTP server speaks plain SMTP) and trusted LAN relays only.
+  `notify-config show` prints a warning when it is set.
+- **Telegram uses `reqwest` 0.13 with `rustls-no-provider` plus a preconfigured
+  rustls client config** (ring provider, `webpki-roots`), the same recipe as the
+  HTTPS probe, so there is no OpenSSL, no aws-lc and no dependence on a system
+  certificate store. `reqwest`'s `socks` feature provides `socks5` / `socks5h`
+  proxies. `cargo tree` shows no `openssl`, `native-tls` or `aws-lc`; the only
+  `openssl*` crate is `openssl-probe`, a tiny pure-Rust helper that looks for
+  certificate directories (pulled in by `rustls-native-certs`, unused here).
+- **SMTP uses `lettre` 0.11** (tokio1, rustls with ring, `webpki-roots`).
+- **The bot token never appears in errors or logs.** The Bot API puts it in the URL
+  path and `reqwest` errors print URLs, so every error string is built from the
+  error chain without the URL and passed through a redactor that removes the
+  token and anything shaped like `/bot<...>`. A test captures `tracing` and `log`
+  output and checks events, queue rows and error strings.
+- **Channel health is stored as one JSON value per channel** in the settings table
+  (`notify.telegram.health`, `notify.email.health`): unreachable since, last
+  success, last error, retry attempt, next retry. One write per update; no schema
+  change needed.
+- **While Telegram is marked unreachable, new alerts do not try it again**
+  (deviation from "try Telegram first, always"): it would delay every alert by up
+  to 20 s. The background task probes Telegram with backoff (1, 2, 4, ... capped at
+  30 min) and sends the "restored" message as that probe.
+- **Queued messages are delivered even if the email copy already arrived.** The
+  queue exists to give the Telegram history; a queued message whose email was
+  `pending` (both channels failed) is marked `not used` once Telegram delivers it.
+  Email retries stop after 12 failures (status `failed`).
+- **The heartbeat has no failover or queue** and is only sent over Telegram; a
+  failed heartbeat is retried every 10 minutes the same day.
+- **`since` in an alert is the first failed probe**, not the moment the retries ran
+  out, consistent with how outage durations are measured.
