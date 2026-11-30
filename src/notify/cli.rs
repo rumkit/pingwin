@@ -299,7 +299,7 @@ fn print_telegram(cfg: &TelegramConfig) {
     println!("  chat id:   {}", or_dash(&cfg.chat_id));
     println!(
         "  proxy:     {}",
-        cfg.proxy_url.as_deref().map_or("-", |p| redact_proxy(p))
+        config::proxy_state(cfg.proxy_url.as_deref())
     );
 }
 
@@ -322,14 +322,6 @@ fn print_smtp(cfg: &SmtpConfig) {
 
 fn or_dash(s: &str) -> &str {
     if s.is_empty() { "-" } else { s }
-}
-
-/// Proxy URLs may carry `user:password@`; show only scheme and host.
-fn redact_proxy(url: &str) -> &str {
-    match url.rsplit_once('@') {
-        Some((_, host)) => host,
-        None => url,
-    }
 }
 
 async fn print_status(notifier: &Notifier) -> anyhow::Result<()> {
@@ -459,11 +451,5 @@ mod tests {
         assert!(!text.contains("proxy-pw"), "{text}");
         let w = Wrapper::try_parse_from(["x", "smtp", "--password", "smtp-literal-pw"]).unwrap();
         assert!(!format!("{w:?}").contains("smtp-literal-pw"));
-    }
-
-    #[test]
-    fn proxy_credentials_are_not_printed() {
-        assert_eq!(redact_proxy("socks5h://u:p@host:1080"), "host:1080");
-        assert_eq!(redact_proxy("socks5h://host:1080"), "socks5h://host:1080");
     }
 }

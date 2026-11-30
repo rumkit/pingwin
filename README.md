@@ -142,11 +142,15 @@ below) and can be enabled independently.
 3. The message is also stored in the **persistent queue** (`notifications_v1`)
    with a status per channel (Telegram `pending`, email `delivered`).
 4. A background task retries Telegram with backoff 1, 2, 4, 8, 16, then every 30
-   minutes. When it works again it sends `Telegram restored after <duration>`,
-   then every queued message prefixed `[delayed (originally <time>)]`, oldest
-   first, and writes an event. The delayed messages are **merged** into as few
-   Telegram messages as fit in 4000 characters (each keeps its own marker) and sent
-   about one per second.
+   minutes. The first message that gets through after an outage starts with
+   `Telegram restored after <duration> (unreachable since <time>)`. That is the
+   backlog flush, or the new alert that served as the probe, or the daily
+   heartbeat, whichever comes first; the line is computed before the send (a
+   successful send clears the outage) and appears exactly once, before the delayed
+   rows. The queued messages follow, prefixed `[delayed (originally <time>)]`,
+   oldest first. They are **merged** into as few Telegram messages as fit in 4000
+   characters (each keeps its own marker) and sent about one per second, at most 5
+   messages per tick (15 s); a longer backlog continues on the next tick.
 5. If **both** channels fail, the message stays queued for both (email is retried
    on the same backoff) and the status reports `both_failing`, which the dashboard
    shows as a warning.
@@ -156,20 +160,25 @@ straight to email plus the queue; otherwise every alert would stall for up to 20
 for nothing. When the backoff clock says a retry is due, the next new alert is used
 as the probe; otherwise the background probe notices when Telegram is back.
 
-**Rate limits (HTTP 429)** are not outages. Telegram's `retry_after` is honoured:
-short waits inside the request, longer ones by pausing the flush until then. No
-`ChannelDown` event is written and no second "restored" message is sent.
+**Rate limits (HTTP 429)** are not outages. Telegram's `retry_after` is never slept
+through: the notifier records a pause (capped at 1 hour) and moves on. Until it ends,
+nothing is sent to Telegram: not the flush, not a probe, not the heartbeat, and
+"retry now" answers `rate limited, retry in N s`. No `ChannelDown` event is written
+and no second "restored" message is sent.
 
-**Expiry:** a message still waiting for Telegram after 7 days is marked `failed`
-(with an event) and not resent, so the queue stays bounded.
+**Expiry:** a message still waiting for Telegram after 7 days (and tried at least
+once) is marked `failed` (with an event) and not resent, so the queue stays bounded.
 
 **Wrong `PINGWIN_ENCRYPTION_KEY`:** a channel whose stored secrets cannot be
 decrypted shows `config_error` in the status, counts as failing for `both_failing`,
 and a warning is logged at startup.
 
 **Proxy:** a proxy is used only if one is configured explicitly. The Telegram client
-ignores `HTTPS_PROXY` / `ALL_PROXY` from the environment. Credentials in the proxy URL
-are never shown in logs, errors or `Debug` output.
+ignores `HTTPS_PROXY` / `ALL_PROXY` from the environment. The proxy URL is stored
+encrypted like the other secrets (it may hold `user:password@`). Status output says
+only `set (with credentials)`, `set` or `not set`. Credentials are never shown in logs,
+errors or `Debug` output (raw and percent-encoded forms are scrubbed; credentials
+shorter than 4 characters are not, since the URL itself never enters an error text).
 
 Sending is bounded: 15 s per SMTP step and 60 s for a whole email.
 
@@ -404,12 +413,38 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **While Telegram is marked unreachable, new alerts do not try it again until its
   retry is due** (deviation from "try Telegram first, always"): it would delay every
   alert by up to 20 s. The background task probes Telegram with backoff (1, 2, 4, ... capped at
-  30 min) and sends the "restored" message as that probe.
+  30 min); the first message that gets through carries the "restored" line.
 - **Queued messages are delivered even if the email copy already arrived.** The
   queue exists to give the Telegram history; a queued message whose email was
   `pending` (both channels failed) is marked `not used` once Telegram delivers it.
   Email retries stop after 12 failures (status `failed`).
+- **One merged "restored" flush.** After an outage the "Telegram restored after ..."
+  line and the queued messages go out as one message where they fit (4000
+  characters), with a `[delayed (originally <time>)]` marker per row; the line comes
+  first. Whoever sends first (flush, probe alert or heartbeat) carries it, computed
+  before the send because a success clears the outage. This keeps the chat short and
+  stays within Telegram's rate limits.
+- **At-least-once delivery.** The alert is written to the queue before it is sent, so
+  a crash can deliver one message twice (second time marked delayed), never lose it.
+- **Queued Telegram messages expire after 7 days** (if tried at least once; messages
+  dated in the future never expire, which tolerates a wall clock stepped backwards).
+  Retry times are clamped to `now + current backoff` on every read, for the same reason.
+- **A 429 is a pause, not an outage, and is never slept through.** The notifier stores
+  the pause and holds back every Telegram send (flush, probe, heartbeat, "retry now")
+  until it ends. **During a short pause a new alert is still emailed at once**, with a
+  note that Telegram is rate limiting, and is also queued for Telegram. This is
+  intended: the alert reaches the owner promptly.
+- **Bounded work per tick.** One flush sends at most 5 Telegram messages and one email
+  retry round at most 5 emails; the rest continues on the next 15 s tick. A new alert
+  never flushes the backlog itself. So the notifier lock is held only for the channel
+  timeouts (Telegram 2 x 10 s, SMTP 60 s), and the scheduler can hand alerts to the
+  notifier through a channel and a consumer task without long stalls.
+- **The proxy URL is stored encrypted** (`v1:`), always, whether or not it has
+  credentials. Before the first deployment a plaintext value from earlier builds is
+  not readable and must be entered again.
 - **The heartbeat has no failover or queue** and is only sent over Telegram; a
-  failed heartbeat is retried every 10 minutes the same day.
+  failed heartbeat is retried every 10 minutes the same day. It waits out a 429
+  pause, and if it is the first message after an outage it carries the "Telegram
+  restored" line and then triggers the backlog flush.
 - **`since` in an alert is the first failed probe**, not the moment the retries ran
   out, consistent with how outage durations are measured.

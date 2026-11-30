@@ -9,7 +9,7 @@
 //! | `notify.telegram.enabled` | `true` / `false` |
 //! | `notify.telegram.bot_token` | **encrypted** (see [`crate::crypto`]) |
 //! | `notify.telegram.chat_id` | text |
-//! | `notify.telegram.proxy_url` | text, empty = none |
+//! | `notify.telegram.proxy_url` | **encrypted** (it may hold `user:password@`), empty = none |
 //! | `notify.smtp.enabled`, `.host`, `.port`, `.tls`, `.username`, `.from`, `.to` | text |
 //! | `notify.smtp.password` | **encrypted** |
 //! | `notify.heartbeat.enabled`, `notify.heartbeat.time` | `true`/`false`, `HH:MM` |
@@ -121,18 +121,65 @@ pub fn redact_url_credentials(url: &str) -> String {
     }
 }
 
-/// User name and password of a proxy URL (as written in the URL), so error texts can
-/// be scrubbed of them.
+/// Credentials shorter than this are not scrubbed from texts: replacing a 1-2
+/// character string would mangle unrelated words. The proxy URL itself is never put
+/// into an error text, so a short credential cannot leak through it anyway.
+const MIN_SCRUB_LEN: usize = 4;
+
+/// User name and password of a proxy URL, in the forms that could show up in an error
+/// text: as written in the URL (percent-encoded) and decoded. Strings shorter than
+/// [`MIN_SCRUB_LEN`] are left out.
 pub fn proxy_credentials(url: &str) -> Vec<String> {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return Vec::new();
     };
-    [Some(parsed.username()), parsed.password()]
+    let mut out: Vec<String> = Vec::new();
+    for written in [Some(parsed.username()), parsed.password()]
         .into_iter()
         .flatten()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+    {
+        for form in [written.to_owned(), percent_decode(written)] {
+            if form.chars().count() >= MIN_SCRUB_LEN && !out.contains(&form) {
+                out.push(form);
+            }
+        }
+    }
+    out
+}
+
+/// Undo `%XX` escapes (invalid escapes stay as they are).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|&b| hex(b)),
+                bytes.get(i + 2).and_then(|&b| hex(b)),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What to show about a saved proxy: `set (with credentials)`, `set` or `not set`.
+/// Never the URL itself.
+pub fn proxy_state(proxy_url: Option<&str>) -> &'static str {
+    match proxy_url {
+        None => "not set",
+        Some(url) => match reqwest::Url::parse(url) {
+            Ok(u) if !u.username().is_empty() || u.password().is_some() => "set (with credentials)",
+            _ => "set",
+        },
+    }
 }
 
 impl TelegramConfig {
@@ -405,12 +452,12 @@ pub async fn load_telegram(
     store: &Store,
     enc_key: &Secret<[u8; 32]>,
 ) -> Result<TelegramConfig, ConfigStoreError> {
-    let proxy = text(store, keys::TELEGRAM_PROXY).await?;
+    let proxy = secret(store, enc_key, keys::TELEGRAM_PROXY).await?;
     Ok(TelegramConfig {
         enabled: parse_bool(store.get_setting(keys::TELEGRAM_ENABLED).await?),
         bot_token: secret(store, enc_key, keys::TELEGRAM_TOKEN).await?,
         chat_id: text(store, keys::TELEGRAM_CHAT_ID).await?,
-        proxy_url: (!proxy.is_empty()).then_some(proxy),
+        proxy_url: proxy.map(|p| p.expose().clone()).filter(|p| !p.is_empty()),
     })
 }
 
@@ -426,9 +473,9 @@ pub async fn save_telegram(
     store
         .set_setting(keys::TELEGRAM_CHAT_ID, &cfg.chat_id)
         .await?;
-    store
-        .set_setting(keys::TELEGRAM_PROXY, cfg.proxy_url.as_deref().unwrap_or(""))
-        .await?;
+    // Always encrypted: the URL may carry `user:password@`.
+    let proxy = cfg.proxy_url.clone().map(Secret::new);
+    put_secret(store, enc_key, keys::TELEGRAM_PROXY, &proxy).await?;
     Ok(())
 }
 
@@ -665,6 +712,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!raw.contains("SECRETTOKEN"));
+        let raw_proxy = store
+            .get_setting(keys::TELEGRAM_PROXY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(raw_proxy.starts_with("v1:") && !raw_proxy.contains("127.0.0.1"));
 
         // Wrong key: a clear error, not garbage.
         let err = load_telegram(&store, &key(2)).await.unwrap_err();
@@ -694,5 +747,26 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(load_display_tz(&store).await, TimeZone::UTC);
+    }
+
+    #[test]
+    fn proxy_credentials_cover_raw_and_encoded_forms_and_skip_short_ones() {
+        let creds = proxy_credentials("socks5h://us%40er12:p%2Fss%3Aword@host:1080");
+        for expected in ["us%40er12", "us@er12", "p%2Fss%3Aword", "p/ss:word"] {
+            assert!(creds.contains(&expected.to_owned()), "{creds:?}");
+        }
+        // Too short to scrub safely: nothing is returned.
+        assert!(proxy_credentials("socks5h://ab:xyz@host:1080").is_empty());
+        assert!(proxy_credentials("not a url").is_empty());
+    }
+
+    #[test]
+    fn proxy_state_never_shows_the_url() {
+        assert_eq!(proxy_state(None), "not set");
+        assert_eq!(proxy_state(Some("socks5h://host:1080")), "set");
+        assert_eq!(
+            proxy_state(Some("socks5h://u:secret@host:1080")),
+            "set (with credentials)"
+        );
     }
 }

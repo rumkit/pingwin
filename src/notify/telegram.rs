@@ -130,6 +130,8 @@ pub struct TelegramClient {
     /// Proxy user name and password, scrubbed from error texts.
     proxy_secrets: Vec<String>,
     retry_delay: Duration,
+    /// Longest `retry_after` that is waited out inside a request.
+    max_inline_wait: Duration,
 }
 
 impl std::fmt::Debug for TelegramClient {
@@ -170,12 +172,21 @@ impl TelegramClient {
             has_proxy: cfg.proxy_url.is_some(),
             proxy_secrets,
             retry_delay: RETRY_DELAY,
+            max_inline_wait: MAX_INLINE_WAIT,
         })
     }
 
     /// Change the pause before the retry (tests use zero).
     pub fn with_retry_delay(mut self, delay: Duration) -> Self {
         self.retry_delay = delay;
+        self
+    }
+
+    /// Change how long a 429 `retry_after` may be waited out inside a request. The
+    /// notifier passes zero: it never sleeps while holding its lock, it schedules the
+    /// retry instead.
+    pub fn with_max_inline_wait(mut self, wait: Duration) -> Self {
+        self.max_inline_wait = wait;
         self
     }
 
@@ -211,7 +222,9 @@ impl TelegramClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, TelegramError> {
         match self.call(method, body).await {
-            Err(TelegramError::RateLimited { retry_after }) if retry_after <= MAX_INLINE_WAIT => {
+            Err(TelegramError::RateLimited { retry_after })
+                if retry_after <= self.max_inline_wait =>
+            {
                 tracing::warn!(?retry_after, method, "Telegram rate limit, waiting");
                 tokio::time::sleep(retry_after).await;
                 self.call(method, body).await
@@ -625,6 +638,30 @@ mod tests {
         let text = format!("{err} {err:?} {c:?} {:?}", cfg(Some(proxy)));
         assert!(!text.contains("proxy-pw-99"), "{text}");
         assert!(!text.contains("proxyuser"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_proxy_credentials_are_scrubbed_too() {
+        // Raw and encoded forms of the password; the 2-character user name is too
+        // short to scrub (and is never part of an error text anyway).
+        let proxy = "socks5h://ab:p%40ss%2Fw0rd@127.0.0.1:1";
+        let c = TelegramClient::new(&cfg(Some(proxy)), "http://example.invalid")
+            .unwrap()
+            .with_retry_delay(Duration::ZERO);
+        let err = c.send_message("x").await.unwrap_err();
+        let text = format!("{err} {err:?} {c:?}");
+        assert!(
+            !text.contains("p%40ss%2Fw0rd") && !text.contains("p@ss/w0rd"),
+            "{text}"
+        );
+        assert_eq!(
+            scrub(
+                "boom p@ss/w0rd and p%40ss%2Fw0rd",
+                "t",
+                &super::super::config::proxy_credentials(proxy)
+            ),
+            "boom <proxy-credential> and <proxy-credential>"
+        );
     }
 
     #[test]

@@ -50,23 +50,47 @@
 //!
 //! 1. Telegram failed: `telegram = Pending`. The background [`Notifier::tick`] retries
 //!    Telegram with backoff 1, 2, 4, 8, 16, 30, 30, ... minutes ([`backoff`]).
-//! 2. The first successful Telegram send is the message
-//!    `Telegram restored after <outage>`, followed by the pending rows, oldest first,
-//!    each prefixed `[delayed (originally <time>)]`. To spare the chat (and Telegram's
-//!    rate limits) these are **merged** into as few messages as fit in
+//! 2. **"Telegram restored" travels in the first message that gets through**
+//!    ([`restored_header`]). Whoever sends first after an outage computes the header
+//!    *while the outage is still recorded* (a successful send clears it) and puts it
+//!    at the top of its own text: the probe alert in `deliver_new`, the first group
+//!    of a backlog flush, or the daily heartbeat. So the header is in the very
+//!    message that proves Telegram works again, exactly once, and always before the
+//!    delayed rows. The pending rows follow, oldest first, each prefixed
+//!    `[delayed (originally <time>)]`. To spare the chat (and Telegram's rate limits)
+//!    they are **merged** into as few messages as fit in
 //!    [`telegram::MAX_TEXT_CHARS`](super::telegram::MAX_TEXT_CHARS) characters, sent
 //!    about one per [`FLUSH_PACE`]. Each delivered row becomes `Delivered`, and a
 //!    still-pending email for it becomes `NotUsed`.
-//! 3. HTTP 429 from Telegram is not an outage. The flush pauses until `retry_after`
-//!    (short waits inside the client, long ones by scheduling the next attempt) and
-//!    continues; no `ChannelDown` event, no second "restored" message.
-//! 4. Telegram rows older than [`TELEGRAM_QUEUE_MAX_AGE`] are marked `Failed` (with an
-//!    event) and not resent: after a week an alert is history, and the queue must not
-//!    grow without bound while Telegram stays unconfigured or blocked.
-//! 5. Email `Pending` rows (both channels were down) are retried on the same kind
+//! 3. **Bounded work per call.** One flush sends at most [`MAX_FLUSH_GROUPS`]
+//!    Telegram messages and one email retry round at most [`MAX_EMAIL_RETRIES`]
+//!    emails; the rest continues on the next tick (15 s). A new alert (`handle`) never
+//!    flushes the backlog itself: after a probe success it leaves the backlog to the
+//!    tick.
+//! 4. HTTP 429 from Telegram is not an outage. The notifier never sleeps through a
+//!    429 (the client is told not to wait inline): it records the pause
+//!    (`Health::rate_limited_until_ms`) via `defer_telegram` and moves on.
+//!    No Telegram send (flush, probe, heartbeat) happens before the pause ends; no
+//!    `ChannelDown` event, no second "restored" message. A *new alert* during a pause
+//!    is still emailed at once (with a note) and queued for Telegram.
+//! 5. Telegram rows older than [`TELEGRAM_QUEUE_MAX_AGE`] **that have been attempted
+//!    at least once** are marked `Failed` (with an event) and not resent: after a
+//!    week an alert is history, and the queue must not grow without bound while
+//!    Telegram stays unconfigured or blocked. Rows created "in the future" (clock
+//!    stepped backwards) never expire; the attempt condition keeps a clock stepped far
+//!    forward from wiping rows that were never tried.
+//! 6. Email `Pending` rows (both channels were down) are retried on the same kind
 //!    of schedule, then become `Delivered`, or `Failed` after [`MAX_EMAIL_ATTEMPTS`].
-//! 6. The owner can *retry now* ([`Notifier::retry_now`], ignores the backoff clock)
-//!    or *discard* ([`Notifier::discard`]).
+//! 7. The owner can *retry now* ([`Notifier::retry_now`], ignores the backoff clock
+//!    but not a 429 pause: it then reports "rate limited, retry in N s") or *discard*
+//!    ([`Notifier::discard`]).
+//!
+//! # Wall-clock jumps
+//!
+//! Retry times are wall-clock milliseconds. Whenever health is read, `next_retry_ms`
+//! is clamped to at most `now + backoff(retry_attempt)` (or the rate-limit pause,
+//! itself capped at [`MAX_RATE_LIMIT_PAUSE`]) and the clamped value is saved, so a clock stepped backwards cannot
+//! postpone retries for longer than one backoff step.
 //!
 //! If both channels are failing, [`NotifyStatus::both_failing`] is `true`; the
 //! dashboard shows a prominent warning. A channel whose stored secrets cannot be
@@ -82,9 +106,16 @@
 //!
 //! # Concurrency
 //!
-//! `handle`, `tick`, `retry_now` and `discard` take one async mutex, so a message
-//! arriving while the queue is being flushed waits instead of racing it. Test sends
-//! do not take it and never touch health state or the queue.
+//! `handle`, `tick`, `retry_now`, `discard` and the heartbeat take one async mutex, so
+//! a message arriving while the queue is being flushed waits instead of racing it.
+//! Test sends do not take it and never touch health state or the queue.
+//!
+//! The lock is held only for **bounded work**: at most one Telegram send with its
+//! single retry (about 2 x 10 s), one email (at most 60 s), or one flush of at most
+//! [`MAX_FLUSH_GROUPS`] messages / [`MAX_EMAIL_RETRIES`] emails. Nothing sleeps
+//! through a 429 under the lock. So `handle` returns after the channel timeouts even
+//! when a huge backlog is queued. The scheduler calls `handle` through a channel and a
+//! consumer task, so a slow send never blocks a check run directly either.
 //!
 //! # Where the scheduler plugs in
 //!
@@ -121,6 +152,12 @@ pub const TELEGRAM_QUEUE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Pause between two messages of a backlog flush (Telegram allows about one message
 /// per second to the same chat).
 pub const FLUSH_PACE: Duration = Duration::from_secs(1);
+/// One flush call sends at most this many (merged) Telegram messages.
+pub const MAX_FLUSH_GROUPS: usize = 5;
+/// One email retry round sends at most this many emails.
+pub const MAX_EMAIL_RETRIES: usize = 5;
+/// A 429 pause is never trusted for longer than this (also bounds clock-jump stalls).
+pub const MAX_RATE_LIMIT_PAUSE: Duration = Duration::from_secs(3600);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// Separator between merged messages.
 const MERGE_SEPARATOR: &str = "\n\n";
@@ -192,11 +229,36 @@ pub struct Health {
     /// Earliest time of the next attempt (backoff after a failure, or the end of a
     /// rate-limit pause).
     pub next_retry_ms: Option<i64>,
+    /// End of a Telegram 429 pause. Unlike a backoff, it also holds back the
+    /// heartbeat and a forced retry, and a successful send does not clear it early.
+    pub rate_limited_until_ms: Option<i64>,
 }
 
 impl Health {
     fn due(&self, now_ms: i64) -> bool {
         self.next_retry_ms.is_none_or(|t| now_ms >= t)
+    }
+
+    /// Time left of a 429 pause, if one is active.
+    pub(super) fn rate_limit_left(&self, now_ms: i64) -> Option<Duration> {
+        self.rate_limited_until_ms
+            .filter(|&t| t > now_ms)
+            .map(|t| elapsed(now_ms, t))
+    }
+
+    /// Bound the stored times by what is plausible from `now_ms`, so a wall clock that
+    /// was stepped backwards cannot stall retries.
+    fn clamped(mut self, now_ms: i64) -> Self {
+        let pause_cap = i64::try_from(MAX_RATE_LIMIT_PAUSE.as_millis()).unwrap_or(i64::MAX);
+        self.rate_limited_until_ms = self
+            .rate_limited_until_ms
+            .map(|t| t.min(now_ms.saturating_add(pause_cap)));
+        let backoff_ms = i64::try_from(backoff(self.retry_attempt).as_millis()).unwrap_or(i64::MAX);
+        let cap = now_ms
+            .saturating_add(backoff_ms)
+            .max(self.rate_limited_until_ms.unwrap_or(i64::MIN));
+        self.next_retry_ms = self.next_retry_ms.map(|t| t.min(cap));
+        self
     }
 }
 
@@ -264,7 +326,7 @@ pub struct TestOutcome {
 }
 
 /// Why a Telegram send failed, as far as the failover logic cares.
-enum TgFailure {
+pub(super) enum TgFailure {
     /// HTTP 429: Telegram works but wants us to slow down. Not an outage.
     RateLimited { retry_after: Duration, text: String },
     /// Anything else: treat the channel as failing.
@@ -272,7 +334,7 @@ enum TgFailure {
 }
 
 impl TgFailure {
-    fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         match self {
             TgFailure::RateLimited { text, .. } | TgFailure::Down(text) => text,
         }
@@ -383,6 +445,11 @@ impl Notifier {
     /// Notify about one target's state changes: render, send with failover, queue.
     /// Does nothing if nothing notifiable changed. Delivery failures are not errors
     /// (they are recorded in the queue); `Err` means the queue itself is broken.
+    ///
+    /// Waits for the notifier lock, which is only ever held for bounded work (see the
+    /// module docs), and itself never waits through a 429 or flushes the backlog: it
+    /// returns within the channel timeouts. The scheduler is meant to call it through
+    /// a channel and a consumer task.
     pub async fn handle(&self, change: TargetChange) -> Result<(), NotifyError> {
         let tz = load_display_tz(self.store()).await;
         let Some(text) = message::render(&change, &tz) else {
@@ -475,8 +542,14 @@ impl Notifier {
             let was_down = health.unreachable_since_ms.is_some();
             if health.due(self.now()) {
                 row.telegram_attempts += 1;
+                // "Restored" is computed now, while the outage is still recorded, and
+                // sent as part of this very message.
+                let outgoing = match restored_header(&health, self.now(), &tz) {
+                    Some(header) => format!("{header}{MERGE_SEPARATOR}{text}"),
+                    None => text.to_owned(),
+                };
                 let result = match &tg_cfg {
-                    Ok(cfg) => self.send_telegram_typed(cfg, text).await,
+                    Ok(cfg) => self.send_telegram_typed(cfg, &outgoing).await,
                     Err(e) => Err(TgFailure::Down(e.clone())),
                 };
                 match result {
@@ -492,12 +565,8 @@ impl Notifier {
                             format!("notification #{id} delivered via Telegram"),
                         )
                         .await;
-                        if was_down && let Ok(cfg) = &tg_cfg {
-                            // The probe worked: the outage is over, send the backlog.
-                            if let Err(e) = self.flush_telegram(cfg, &tz).await {
-                                tracing::error!(error = %e, "could not flush the Telegram backlog");
-                            }
-                        }
+                        // If this ended an outage, the backlog is left to the next
+                        // tick: a new alert must not wait for it.
                         return Ok(id);
                     }
                     Err(TgFailure::RateLimited { retry_after, text }) => {
@@ -586,29 +655,39 @@ impl Notifier {
     }
 
     /// One round of background work: retry queued messages whose backoff has elapsed.
+    /// Bounded: see [`MAX_FLUSH_GROUPS`] and [`MAX_EMAIL_RETRIES`].
     pub async fn tick(&self) -> Result<(), NotifyError> {
         let _guard = self.inner.lock.lock().await;
-        self.process_queue(false).await
+        self.process_queue(false).await?;
+        Ok(())
     }
 
-    /// "Retry now": process the queue immediately, ignoring the backoff clock.
-    pub async fn retry_now(&self) -> Result<(), NotifyError> {
+    /// "Retry now": process the queue immediately, ignoring the backoff clock (but
+    /// not a Telegram 429 pause: then Telegram is skipped and the outcome says for how
+    /// long). Bounded like [`Notifier::tick`]; press again for the rest.
+    pub async fn retry_now(&self) -> Result<RetryOutcome, NotifyError> {
         let _guard = self.inner.lock.lock().await;
         self.process_queue(true).await
     }
 
-    async fn process_queue(&self, force: bool) -> Result<(), NotifyError> {
+    async fn process_queue(&self, force: bool) -> Result<RetryOutcome, NotifyError> {
         let tz = load_display_tz(self.store()).await;
         self.expire_old_telegram_rows().await?;
+        let mut outcome = RetryOutcome::Done;
         let tg_health = self.health(Channel::Telegram).await;
         let rows = self.store().open_notifications().await?;
         let tg_pending = rows
             .iter()
             .any(|(_, r)| r.telegram() == ChannelStatus::Pending);
-        if (tg_health.unreachable_since_ms.is_some() || tg_pending)
-            && (force || tg_health.due(self.now()))
-        {
-            self.retry_telegram(&tz).await?;
+        if tg_health.unreachable_since_ms.is_some() || tg_pending {
+            if let Some(left) = tg_health.rate_limit_left(self.now()) {
+                // Not even "retry now" overrides what Telegram asked for.
+                if force {
+                    outcome = RetryOutcome::RateLimited { retry_in: left };
+                }
+            } else if force || tg_health.due(self.now()) {
+                self.retry_telegram(&tz).await?;
+            }
         }
 
         // Email retries (only needed when both channels failed at some point).
@@ -622,7 +701,7 @@ impl Notifier {
                 self.retry_email(&tz).await?;
             }
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// Mark Telegram rows older than [`TELEGRAM_QUEUE_MAX_AGE`] as `Failed`.
@@ -630,7 +709,10 @@ impl Notifier {
         let now = self.now();
         let max_age_ms = i64::try_from(TELEGRAM_QUEUE_MAX_AGE.as_millis()).unwrap_or(i64::MAX);
         for (id, mut row) in self.store().open_notifications().await? {
+            // Old enough AND attempted at least once (see the module docs on clock
+            // jumps). `created_ms > now` gives a negative age, so it never expires.
             if row.telegram() != ChannelStatus::Pending
+                || row.telegram_attempts == 0
                 || now.saturating_sub(row.created_ms) <= max_age_ms
             {
                 continue;
@@ -670,9 +752,14 @@ impl Notifier {
         self.flush_telegram(&cfg, tz).await
     }
 
-    /// Send the "restored" message (if an outage is being ended) and every pending
-    /// Telegram row, merged into as few messages as possible and paced.
-    async fn flush_telegram(&self, cfg: &TelegramConfig, tz: &TimeZone) -> Result<(), NotifyError> {
+    /// Send the "restored" header (if an outage is being ended) and the pending
+    /// Telegram rows, merged into as few messages as possible and paced. At most
+    /// [`MAX_FLUSH_GROUPS`] messages per call; the rest waits for the next tick.
+    pub(super) async fn flush_telegram(
+        &self,
+        cfg: &TelegramConfig,
+        tz: &TimeZone,
+    ) -> Result<(), NotifyError> {
         let mut rows: Vec<_> = self
             .store()
             .open_notifications()
@@ -686,12 +773,8 @@ impl Notifier {
         let mut parts: Vec<String> = Vec::new();
         let mut owner: Vec<Option<usize>> = Vec::new();
         let health = self.health(Channel::Telegram).await;
-        if let Some(since) = health.unreachable_since_ms {
-            let mut text = format!(
-                "Telegram restored after {} (unreachable since {})",
-                human_duration(elapsed(since, self.now())),
-                format_time_full(since, tz)
-            );
+        // Computed before the first send: the first successful send clears the outage.
+        if let Some(mut text) = restored_header(&health, self.now(), tz) {
             if !rows.is_empty() {
                 text.push_str(&format!(
                     "\n{} queued message(s) follow, marked as delayed.",
@@ -711,7 +794,11 @@ impl Notifier {
         }
 
         let lengths: Vec<usize> = parts.iter().map(|p| p.chars().count()).collect();
-        for (n, group) in merge_groups(&lengths, MAX_TEXT_CHARS).iter().enumerate() {
+        for (n, group) in merge_groups(&lengths, MAX_TEXT_CHARS)
+            .iter()
+            .take(MAX_FLUSH_GROUPS)
+            .enumerate()
+        {
             if n > 0 {
                 tokio::time::sleep(self.inner.flush_pace).await;
             }
@@ -767,6 +854,8 @@ impl Notifier {
         Ok(())
     }
 
+    /// Retry up to [`MAX_EMAIL_RETRIES`] queued emails, oldest first; stops at the
+    /// first failure.
     async fn retry_email(&self, tz: &TimeZone) -> Result<(), NotifyError> {
         let cfg = match self.smtp_config().await {
             Ok(cfg) if cfg.enabled => cfg,
@@ -786,7 +875,7 @@ impl Notifier {
             .into_iter()
             .filter(|(_, r)| r.email() == ChannelStatus::Pending)
             .collect();
-        for (id, mut row) in rows {
+        for (id, mut row) in rows.into_iter().take(MAX_EMAIL_RETRIES) {
             let note = if self
                 .health(Channel::Telegram)
                 .await
@@ -1093,10 +1182,16 @@ impl Notifier {
 
     /// Send through Telegram, keeping the difference between "rate limited" and
     /// "failed" that the failover logic needs.
-    async fn send_telegram_typed(&self, cfg: &TelegramConfig, text: &str) -> Result<(), TgFailure> {
+    pub(super) async fn send_telegram_typed(
+        &self,
+        cfg: &TelegramConfig,
+        text: &str,
+    ) -> Result<(), TgFailure> {
         let client = TelegramClient::new(cfg, &self.inner.telegram_base_url)
             .map_err(|e| TgFailure::Down(e.to_string()))?
-            .with_retry_delay(self.inner.telegram_retry_delay);
+            .with_retry_delay(self.inner.telegram_retry_delay)
+            // Never sleep through a 429 under the notifier lock: defer instead.
+            .with_max_inline_wait(Duration::ZERO);
         client
             .send_message(text)
             .await
@@ -1146,14 +1241,22 @@ impl Notifier {
 
     // ---------------------------------------------------------- health state
 
-    async fn health(&self, channel: Channel) -> Health {
-        match self.store().get_setting(channel.health_key()).await {
+    pub(super) async fn health(&self, channel: Channel) -> Health {
+        let health = match self.store().get_setting(channel.health_key()).await {
             Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "unreadable channel health, starting fresh");
                 Health::default()
             }),
             _ => Health::default(),
+        };
+        // Stored retry times from the "future" are pulled back and the fix is saved, so
+        // the clamped time stays put while the clock catches up (a clamp relative to
+        // `now` alone would move away with every read).
+        let clamped = health.clone().clamped(self.now());
+        if clamped != health {
+            self.save_health_logged(channel, &clamped).await;
         }
+        clamped
     }
 
     async fn save_health(&self, channel: Channel, health: &Health) -> Result<(), NotifyError> {
@@ -1196,7 +1299,10 @@ impl Notifier {
         h.last_error = None;
         h.last_error_ms = None;
         h.retry_attempt = 0;
-        h.next_retry_ms = None;
+        // A 429 pause that is still running survives a success (it is Telegram's
+        // request, not our backoff).
+        h.rate_limited_until_ms = h.rate_limited_until_ms.filter(|&t| t > now);
+        h.next_retry_ms = h.rate_limited_until_ms;
         if let Err(e) = self.save_health(channel, &h).await {
             tracing::error!(error = %e, channel = channel.label(), "could not save channel health");
             return;
@@ -1250,11 +1356,13 @@ impl Notifier {
     /// Telegram answered 429: it is alive but wants a pause. Remember when to try
     /// again, **without** marking the channel unreachable (no `ChannelDown` event, no
     /// "restored" message later).
-    async fn defer_telegram(&self, retry_after: Duration, error: &str) {
+    pub(super) async fn defer_telegram(&self, retry_after: Duration, error: &str) {
         let now = self.now();
         let mut h = self.health(Channel::Telegram).await;
-        let wait = i64::try_from(retry_after.as_millis()).unwrap_or(i64::MAX);
+        let wait =
+            i64::try_from(retry_after.min(MAX_RATE_LIMIT_PAUSE).as_millis()).unwrap_or(i64::MAX);
         h.next_retry_ms = Some(now.saturating_add(wait));
+        h.rate_limited_until_ms = h.next_retry_ms;
         h.last_error = Some(error.to_owned());
         h.last_error_ms = Some(now);
         self.save_health_logged(Channel::Telegram, &h).await;
@@ -1281,6 +1389,39 @@ impl Notifier {
             tracing::error!(error = %e, "could not write event");
         }
     }
+}
+
+/// Result of [`Notifier::retry_now`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryOutcome {
+    Done,
+    /// Telegram asked us to pause (HTTP 429); it was not tried.
+    RateLimited {
+        retry_in: Duration,
+    },
+}
+
+impl std::fmt::Display for RetryOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RetryOutcome::Done => write!(f, "done"),
+            RetryOutcome::RateLimited { retry_in } => {
+                write!(f, "rate limited, retry in {} s", retry_in.as_secs().max(1))
+            }
+        }
+    }
+}
+
+/// `Telegram restored after 2h 13m (unreachable since 14:02 UTC)`, if `health` still
+/// records an outage. Must be computed **before** the send that ends the outage, and
+/// sent inside that send's text (a successful send clears the outage).
+pub(super) fn restored_header(health: &Health, now_ms: i64, tz: &TimeZone) -> Option<String> {
+    let since = health.unreachable_since_ms?;
+    Some(format!(
+        "Telegram restored after {} (unreachable since {})",
+        human_duration(elapsed(since, now_ms)),
+        format_time_full(since, tz)
+    ))
 }
 
 /// Email body: the message, plus the Telegram note when failing over.
