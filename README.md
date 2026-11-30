@@ -157,14 +157,25 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **Ping uses `surge-ping` on unprivileged ICMP datagram sockets** (no
   `CAP_NET_RAW`). If the datagram socket cannot be opened, `surge-ping` tries a
   raw socket, which only works with that capability. Version: `surge-ping` 0.9.
-- **ICMP errors are only partly visible.** A local routing error when sending
-  (`ENETUNREACH`, `EHOSTUNREACH`) is classified `unreachable`. ICMP "destination
+- **ICMP errors are only partly visible.** Only a missing route, reported by
+  the kernel when sending (`ENETUNREACH`, `EHOSTUNREACH`), is classified
+  `unreachable`. A host that does not exist on the local subnet (failed ARP
+  lookup) shows as `timeout`: the locally generated host-unreachable error is
+  dropped too. ICMP "destination
   unreachable" sent back by a *router* is not delivered to an unconnected ping
   socket (Linux would need `IP_RECVERR` and the socket error queue, which
   `surge-ping` does not use), so such a host shows as `timeout`. With a raw
   socket (fallback with `CAP_NET_RAW`), those ICMP errors are seen and
   classified `unreachable`. TCP connects, unlike ping, do report ICMP
   unreachable errors (`EHOSTUNREACH`), so SSH/HTTPS probes get `unreachable`.
+  A firewall that rejects TCP with icmp-port-unreachable shows as `refused`,
+  because the kernel reports `ECONNREFUSED`.
+- **Legacy TLS servers are `handshake_error`.** rustls refuses weak or old
+  crypto (RSA keys under 2048 bit, TLS 1.0/1.1, SHA-1 signatures). Such a server
+  does answer, but the probe cannot finish the handshake, so it is recorded as
+  `handshake_error`; the detail says the server uses a key, signature algorithm
+  or protocol version rustls does not support, followed by rustls' own message.
+  "Server down" and "server too old for rustls" are told apart by that detail.
 - **A failed name lookup is recorded on the ping subject** as `resolve_failed`;
   the services are then `skipped` like after any failed ping. A name resolves to
   the first address the system resolver returns, and that address is used for
@@ -190,10 +201,14 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **TLS handshake classification:** connection closed (EOF) or reset (RST) by
   the peer during the handshake are both `handshake_reset`; the detail says
   which. TLS protocol errors are `handshake_error` with rustls' message.
-- **SSH checks the first line** the server sends: it must start with `SSH-`.
-  Nothing (or EOF) within the timeout is `no_banner`; anything else is
-  `bad_banner` with the first bytes (escaped) in the detail. A reset before the
-  banner is `reset_after_connect`.
+- **SSH reads lines until one starts with `SSH-`** (RFC 4253 §4.2 lets a server
+  send other lines first), within the probe timeout, giving up after 32 lines or
+  8 KiB; a single line is cut at 255 bytes. The success detail notes how many
+  pre-banner lines were skipped. Nothing (or EOF, or only a partial `SSH-`
+  prefix such as `SS`) is `no_banner`; other text without an `SSH-` line is
+  `bad_banner` with the first offending line (escaped) in the detail. A reset
+  before the banner is `reset_after_connect`; `EHOSTUNREACH`/`ENETUNREACH` is
+  `unreachable`.
 - **The TCP `timeout` test uses a full accept queue** (`listen(0)`, never
   `accept`): Linux then silently drops new SYNs, like a firewall. That is local
   and deterministic, unlike connecting to an unroutable address, which depending

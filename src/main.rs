@@ -84,7 +84,7 @@ async fn serve() -> anyhow::Result<()> {
     // which would print them as plain text (not JSON) to stderr.
     if let Err(e) = run_server().await {
         // `{:#}` joins the error chain into one line.
-        tracing::error!(error = format!("{e:#}"), "fatal error, exiting");
+        tracing::error!(error = %format_args!("{e:#}"), "fatal error, exiting");
         std::process::exit(1);
     }
     Ok(())

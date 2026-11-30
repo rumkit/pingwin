@@ -19,9 +19,10 @@
 //! # What can be detected
 //! - A reply → success, with its round-trip time.
 //! - No reply within 1 s → lost; all three lost → `timeout`.
-//! - A local "no route" error when sending (`ENETUNREACH`, `EHOSTUNREACH`, e.g.
-//!   no default route, or ARP failed for an address on the local network) →
-//!   `unreachable`.
+//! - A "no route" error returned when sending (`ENETUNREACH`, `EHOSTUNREACH`,
+//!   e.g. no default route) → `unreachable`. A failed ARP lookup (no such host on
+//!   the local subnet) does **not** count: that host-unreachable error is
+//!   generated locally and dropped like a router's, so it shows as `timeout`.
 //! - ICMP errors sent by a *router* (destination unreachable, TTL exceeded) are
 //!   **not** visible on an unconnected ping socket: Linux drops them unless the
 //!   socket enables `IP_RECVERR` and reads its error queue, which `surge-ping`
