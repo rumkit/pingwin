@@ -77,10 +77,12 @@ fn classify_failure(
     }
     match bad_line {
         Some(bad) => {
-            let limit = if matches!(end, End::Cap) {
-                " (gave up at the line/size limit)"
-            } else {
-                ""
+            // Say why reading stopped, so the cases can be told apart later.
+            let limit = match end {
+                End::Cap => " (gave up at the line/size limit)",
+                End::Eof => " (then the connection was closed)",
+                End::Timeout => " (then timed out)",
+                End::Error(_) => "",
             };
             (
                 FailureReason::BadBanner,
@@ -127,14 +129,18 @@ enum Banner {
 }
 
 /// Read lines until one starts with `SSH-`, within the deadline and the
-/// [`MAX_TOTAL`] / [`MAX_LINES`] / [`MAX_LINE`] limits. A line ends at `\n` or
-/// after [`MAX_LINE`] bytes. Bytes after the banner line are ignored.
+/// [`MAX_TOTAL`] / [`MAX_LINES`] limits. A line ends at `\n`. Only its first
+/// [`MAX_LINE`] bytes are kept; the rest up to the `\n` is read and discarded, so
+/// a long line counts as one line and its tail is never mistaken for a banner.
+/// Bytes after the banner line are ignored.
 async fn read_banner(stream: &mut TcpStream, deadline: Instant) -> Banner {
     let mut chunk = [0u8; 512];
     let mut line: Vec<u8> = Vec::new();
     let mut first_bad: Option<Vec<u8>> = None;
     let mut lines = 0usize;
     let mut total = 0usize;
+    // The current line is longer than `MAX_LINE`; only its start is in `line`.
+    let mut overflow = false;
 
     let end = 'read: loop {
         let n = match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
@@ -144,9 +150,11 @@ async fn read_banner(stream: &mut TcpStream, deadline: Instant) -> Banner {
             Ok(Ok(n)) => n,
         };
         for &b in &chunk[..n] {
-            line.push(b);
             total += 1;
-            if b == b'\n' || line.len() == MAX_LINE {
+            if b == b'\n' {
+                if line.len() < MAX_LINE {
+                    line.push(b);
+                }
                 if line.starts_with(PREFIX) {
                     return Banner::Found {
                         line,
@@ -158,6 +166,12 @@ async fn read_banner(stream: &mut TcpStream, deadline: Instant) -> Banner {
                     first_bad = Some(std::mem::take(&mut line));
                 }
                 line.clear();
+                overflow = false;
+            } else if line.len() < MAX_LINE {
+                line.push(b);
+            } else {
+                // Past the kept 255 bytes: read on, keep nothing.
+                overflow = true;
             }
             if total >= MAX_TOTAL || lines >= MAX_LINES {
                 break 'read End::Cap;
@@ -166,7 +180,7 @@ async fn read_banner(stream: &mut TcpStream, deadline: Instant) -> Banner {
     };
 
     // A last line that stopped without a newline.
-    if line.starts_with(PREFIX) {
+    if line.starts_with(PREFIX) && !overflow && !matches!(end, End::Cap) {
         return Banner::Found {
             line,
             skipped: lines,
@@ -317,6 +331,110 @@ mod tests {
         .await;
         let r = probe(addr, T).await;
         assert_eq!(r.failure, Some(FailureReason::NoBanner), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn bad_banner_then_close_says_so() {
+        let addr = server(async |mut s| {
+            s.write_all(b"hello\r\n").await.unwrap();
+        })
+        .await;
+        let r = probe(addr, T).await;
+        assert_eq!(r.failure, Some(FailureReason::BadBanner), "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.ends_with("(then the connection was closed)"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn bad_banner_then_silence_says_timed_out() {
+        let addr = server(async |mut s| {
+            s.write_all(b"hello\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        })
+        .await;
+        let r = probe(addr, T).await;
+        assert_eq!(r.failure, Some(FailureReason::BadBanner), "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.ends_with("(then timed out)"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn long_pre_banner_line_counts_once() {
+        let addr = server(async |mut s| {
+            let mut data = vec![b'x'; 1000];
+            // The tail of the long line looks like a banner; it must not match.
+            data.extend_from_slice(b"SSH-2.0-fake\r\n");
+            data.extend_from_slice(b"SSH-2.0-real\r\n");
+            s.write_all(&data).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+        let r = probe(addr, T).await;
+        assert_eq!(r.outcome, ProbeOutcome::Success, "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(
+            d.ends_with("banner: SSH-2.0-real (after 1 pre-banner lines)"),
+            "{d}"
+        );
+    }
+
+    #[tokio::test]
+    async fn line_cut_after_cr_does_not_add_an_empty_line() {
+        let addr = server(async |mut s| {
+            // 254 bytes, then CR as byte 255, then LF.
+            let mut data = vec![b'y'; MAX_LINE - 1];
+            data.extend_from_slice(b"\r\nSSH-2.0-real\r\n");
+            s.write_all(&data).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+        let r = probe(addr, T).await;
+        assert_eq!(r.outcome, ProbeOutcome::Success, "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.ends_with("(after 1 pre-banner lines)"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn lf_only_line_endings() {
+        let addr = server(async |mut s| {
+            s.write_all(b"hi\nSSH-2.0-lf\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+        let r = probe(addr, T).await;
+        assert_eq!(r.outcome, ProbeOutcome::Success, "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(
+            d.ends_with("banner: SSH-2.0-lf (after 1 pre-banner lines)"),
+            "{d}"
+        );
+    }
+
+    #[tokio::test]
+    async fn endless_line_hits_the_size_cap() {
+        let addr = server(async |mut s| {
+            let data = vec![b'z'; MAX_TOTAL + 1000];
+            let _ = s.write_all(&data).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+        let r = probe(addr, T).await;
+        assert_eq!(r.failure, Some(FailureReason::BadBanner), "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.ends_with("(gave up at the line/size limit)"), "{d}");
+    }
+
+    #[tokio::test]
+    async fn pre_banner_lines_then_partial_prefix_then_eof_is_bad_banner() {
+        let addr = server(async |mut s| {
+            s.write_all(b"Welcome\r\nSS").await.unwrap();
+        })
+        .await;
+        let r = probe(addr, T).await;
+        assert_eq!(r.failure, Some(FailureReason::BadBanner), "{r:?}");
+        let d = r.detail.unwrap();
+        assert!(d.contains("first line was \"Welcome\""), "{d}");
+        assert!(d.ends_with("(then the connection was closed)"), "{d}");
     }
 
     #[test]
