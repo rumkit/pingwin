@@ -31,13 +31,68 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  docker:
-    name: docker build
+  # Builds the static musl binary with the fast profile and a warm cargo cache
+  # (Swatinem/rust-cache keeps the whole target dir, musl target included). On pull
+  # requests the docker job packages this binary instead of recompiling every
+  # dependency inside Docker whenever Cargo.lock changes. It also runs on master so
+  # that the cache is warm for new PRs (a PR can read master's cache, not other PRs').
+  musl:
+    name: musl binary (fast profile)
     runs-on: ubuntu-latest
     env:
-      # PRs only need to prove the image builds, so use a faster profile.
-      # master (and anything else) builds the real release settings.
-      PROFILE: ${{ github.event_name == 'pull_request' && 'pr-fast' || 'release' }}
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Upload binary
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pingwin-musl
+          path: target/x86_64-unknown-linux-musl/release/pingwin
+          if-no-files-found: error
+          retention-days: 3
+
+  # Pull requests: package the prebuilt binary (seconds), then smoke test it.
+  docker-pr:
+    name: docker (prebuilt binary)
+    if: github.event_name == 'pull_request'
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: pingwin-musl
+          path: prebuilt
+      # Artifacts lose the executable bit.
+      - run: chmod +x prebuilt/pingwin
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: package-prebuilt
+          push: false
+          load: true
+          tags: pingwin:ci
+      - name: Smoke test and image size
+        run: |
+          docker run --rm pingwin:ci --version
+          docker run --rm pingwin:ci gen-key
+          docker image ls pingwin:ci
+
+  # master: the real release build from source, with the release profile.
+  docker:
+    name: docker build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -47,14 +102,10 @@ jobs:
           push: false
           load: true
           tags: pingwin:ci
-          build-args: |
-            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'off' || 'true' }}
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${{ github.event_name == 'pull_request' && '16' || '1' }}
-          cache-from: type=gha,scope=docker-${{ env.PROFILE == 'pr-fast' && 'pr' || 'release' }}
-          cache-to: type=gha,mode=max,scope=docker-${{ env.PROFILE == 'pr-fast' && 'pr' || 'release' }}
+          cache-from: type=gha,scope=docker-release
+          cache-to: type=gha,mode=max,scope=docker-release
       - name: Smoke test and image size
         run: |
-          echo "Docker build profile: $PROFILE"
           docker run --rm pingwin:ci --version
           docker run --rm pingwin:ci gen-key
           docker image ls pingwin:ci
