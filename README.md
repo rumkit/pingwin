@@ -173,9 +173,15 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **Legacy TLS servers are `handshake_error`.** rustls refuses weak or old
   crypto (RSA keys under 2048 bit, TLS 1.0/1.1, SHA-1 signatures). Such a server
   does answer, but the probe cannot finish the handshake, so it is recorded as
-  `handshake_error`; the detail says the server uses a key, signature algorithm
-  or protocol version rustls does not support, followed by rustls' own message.
-  "Server down" and "server too old for rustls" are told apart by that detail.
+  `handshake_error`. When rustls reports that it lacks something it needs, the
+  detail says "TLS peer answered, but the handshake needs something rustls does
+  not support (cipher suite, key exchange, key, signature algorithm or protocol
+  version)", followed by rustls' own message. It says "peer", not "server": an
+  alert injected by a middlebox looks identical. This is only a hint, not proof
+  of an old server. A `HandshakeFailure` alert is ambiguous: it can mean no
+  shared cipher suite (e.g. a server that only offers `TLS_RSA_*` or plain DHE)
+  or other reasons, so it keeps the generic "TLS handshake failed: received
+  fatal alert: HandshakeFailure" detail.
 - **A failed name lookup is recorded on the ping subject** as `resolve_failed`;
   the services are then `skipped` like after any failed ping. A name resolves to
   the first address the system resolver returns, and that address is used for
@@ -203,12 +209,12 @@ cargo build --release --target x86_64-unknown-linux-musl
   which. TLS protocol errors are `handshake_error` with rustls' message.
 - **SSH reads lines until one starts with `SSH-`** (RFC 4253 §4.2 lets a server
   send other lines first), within the probe timeout, giving up after 32 lines or
-  8 KiB; a single line is cut at 255 bytes. The success detail notes how many
+  8 KiB; a line longer than 255 bytes counts as one line: its first 255 bytes are kept and the rest up to the newline is discarded (never matched as a banner). The success detail notes how many
   pre-banner lines were skipped. Nothing (or EOF, or only a partial `SSH-`
   prefix such as `SS`) is `no_banner`; other text without an `SSH-` line is
-  `bad_banner` with the first offending line (escaped) in the detail. A reset
-  before the banner is `reset_after_connect`; `EHOSTUNREACH`/`ENETUNREACH` is
-  `unreachable`.
+  `bad_banner` with the first offending line (escaped) in the detail, ending with why reading stopped: "(then the connection was closed)", "(then timed out)" or "(gave up at the line/size limit)". A reset
+  before the banner is `reset_after_connect`; `EHOSTUNREACH`, `ENETUNREACH`,
+  `ENETDOWN` and `EHOSTDOWN` are `unreachable`.
 - **The TCP `timeout` test uses a full accept queue** (`listen(0)`, never
   `accept`): Linux then silently drops new SYNs, like a firewall. That is local
   and deterministic, unlike connecting to an unroutable address, which depending
