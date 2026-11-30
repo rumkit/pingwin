@@ -103,6 +103,66 @@ must include pingwin's group (it also applies to IPv6), e.g.
 `--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
 not, the ping fails with `socket_error` and a message saying so.
 
+### Scheduler
+
+`pingwin serve` checks every enabled target on its own interval (5 minutes to 7
+days, default 1 hour), plus a random jitter of up to 10% of the interval (at most
+5 minutes) so targets do not fire together.
+
+- A new target is first checked within a few seconds.
+- A failed probe starts the state machine: the subject becomes Degraded and the
+  whole target is re-checked after `retry_delay` (default 3 minutes). A re-check
+  **replaces** the pending regular run; after it, the regular schedule continues
+  one interval later. With `retry_count` 1 (default) a second failure makes the
+  subject Offline.
+- "Check now" runs a check immediately and does not shift the regular schedule.
+- Only one check per target runs at a time; triggers for a busy target are ignored.
+- Every run is saved in one database transaction: the check, its probe results,
+  the new subject states and the state-change events.
+- Global settings live in the settings table (`retry_delay_secs`, `retry_count`,
+  `service_timeout_secs`, capped at 60); a target can override the retry values.
+- After a restart nothing is replayed. Each target's next run is derived from its
+  stored subject states and its last check: a Degraded subject gives last check
+  + `retry_delay`, otherwise last check + interval + jitter; a target that was
+  never checked, or whose time has passed, runs within seconds, staggered by a few
+  seconds per target.
+- The scheduler does not send alerts. After every run it hands a `RunReport` to a
+  `NotificationSink` (for now one that only logs).
+
+### Managing targets from the command line (temporary)
+
+Until the dashboard (milestone 6) can do it, targets are managed with
+subcommands that read `PINGWIN_DATA_DIR` (default `/data`):
+
+```sh
+pingwin target add --name N --host H [--interval 1h] [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get]
+pingwin target list
+pingwin target rm <name>
+pingwin history <name> [--limit 20]
+```
+
+`--interval` takes `5m`, `1h`, `2d` ... (5 minutes to 7 days). `history` prints
+the recent checks, newest first, with every probe's outcome, failure reason and
+RTT:
+
+```text
+$ pingwin history local --limit 2
+local (127.0.0.1)
+2026-11-30 17:08:27 UTC  scheduled
+  ping   success                      1 ms
+  ssh    failure  refused
+  https  failure  refused
+2026-11-30 17:03:27 UTC  scheduled
+  ping   success                      1 ms
+  ssh    failure  refused
+  https  failure  refused
+```
+
+These commands open the database file directly, and redb allows only one process
+to have it open. **They only work while `pingwin serve` is stopped**; otherwise
+they fail with "the database is in use by another pingwin process". A target
+added this way is picked up the next time `serve` starts.
+
 ## Development
 
 The monitor is Linux-only (unprivileged ICMP sockets, musl static build).
@@ -249,3 +309,35 @@ cargo build --release --target x86_64-unknown-linux-musl
 - **Skipped service probes change nothing** (no state change, no effects, no
   retry used). A Degraded service whose host is down is re-evaluated in the next
   run where the ping succeeds.
+- **Scheduler: one task, one next-run time per target.** A single tokio task owns
+  the queue and runs a `select!` over "earliest run is due", a command channel
+  and a results channel from the spawned check tasks. One time per target means a
+  re-check replaces the regular run (re-checks have priority) and no stale timer
+  can fire an extra probe. No polling.
+- **`RunReport` is the seam to notifications.** The state machine's
+  `NotifyOffline` / `NotifyRecovery` effects are not acted on by the scheduler.
+  After each saved run it calls `NotificationSink::run_finished(RunReport)`
+  (target id and name, start time, and every subject's `Transition`). Milestone 4
+  implements the trait; the default sink only logs.
+- **Subject state is stored in `subjects_v1`**, written in the same transaction as
+  the check row, probe results and events (`last_reason` and `failing_since_ms`
+  were added to `seed`, `next_run_ms` was removed: next-run times are in memory).
+  `probe_results_v1` has `tls_handshake_ms` (HTTPS keeps the TCP connect time in
+  `rtt_ms`).
+- **Restart rule.** Next run = last check + `retry_delay` if any subject is
+  Degraded, else last check + interval + jitter; never checked: within seconds;
+  already past: now, staggered by 3 s per target. Accepted quirk: a Degraded
+  *service* whose host is now Offline (service probes are skipped then) also gets
+  one early re-check after a restart.
+- **A manual check that finds nothing wrong cancels a pending re-check** (it would
+  be pointless, and mislabelled `retry`) and the next run is one interval after
+  the manual check. A manual check that fails replaces the pending time with its
+  re-check. Otherwise a manual check leaves the schedule unchanged.
+- **A target's deletion is atomic with the save**: `save_run` writes nothing if the
+  target is gone, so a check that was in flight when the target was deleted leaves
+  no rows. Order for callers: change the database first, then tell the scheduler.
+- **The target CLI needs `serve` stopped** (redb's exclusive file lock); it
+  detects the lock and says so. Temporary, replaced by the dashboard in
+  milestone 6.
+- **Time**: wall-clock Unix ms (`Clock`) for everything stored, `tokio::time::Instant`
+  for sleeping. Both are injected so tests run on paused virtual time.
