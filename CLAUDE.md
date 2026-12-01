@@ -15,7 +15,7 @@ The full spec is in `SOW.md` at the repo root. It is **local only** (gitignored)
 - No dependencies that pull in OpenSSL or need a C library at runtime. TLS is rustls only, root CAs from `webpki-roots`.
 - Secrets (dashboard password, session signing key, encryption key, bot token, SMTP password, proxy URL) are never logged and never rendered in HTML. Wrap them in the `Secret` newtype.
 - The owner is learning Rust and reads the code: prefer small, readable modules over clever abstractions, and add short doc comments for non-obvious decisions (async, sockets, state machine, storage).
-- Record any deviation from `SOW.md` in README "Design decisions" (and update `SOW.md` locally).
+- Record any deviation from `SOW.md` in `docs/design-decisions.md` (and update `SOW.md` locally).
 
 ## Workflow
 - Default branch is `master`. Work milestone by milestone (SOW §7): branch `mN-<short-name>`, open a PR, CI must be green, then **stop for review**. Don't start the next milestone without the owner's go-ahead.
