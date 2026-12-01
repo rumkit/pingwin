@@ -106,26 +106,22 @@ pub async fn probe(host: &str, addr: IpAddr, spec: &HttpsSpec, timeout: Duration
 
     let mut tls = match outcome {
         Ok(Ok(tls)) => tls,
-        Ok(Err(e)) => {
-            let (reason, mut what) = classify_handshake_error(&e);
+        failed => {
+            let (reason, mut what) = match failed {
+                Ok(Err(e)) => classify_handshake_error(&e),
+                _ => (
+                    FailureReason::HandshakeTimeout,
+                    format!("TLS handshake not finished within {timeout:?}"),
+                ),
+            };
+            // The certificate may have been checked before the handshake failed or
+            // timed out.
             if let Some(v) = &verdict {
                 what.push_str(&format!("; {v}"));
             }
             let mut r = fail(reason, format!("{sock}: {what}"));
             r.rtt_ms = Some(rtt_ms(connect_time));
-            // The certificate may have been checked before the handshake failed.
-            r.cert_valid = verdict.as_ref().map(|v| *v == CertVerdict::Valid);
-            return r;
-        }
-        Err(_) => {
-            let mut detail = format!("{sock}: TLS handshake not finished within {timeout:?}");
-            // The certificate may have been checked before the timeout.
-            if let Some(v) = &verdict {
-                detail.push_str(&format!("; {v}"));
-            }
-            let mut r = fail(FailureReason::HandshakeTimeout, detail);
-            r.rtt_ms = Some(rtt_ms(connect_time));
-            r.cert_valid = verdict.as_ref().map(|v| *v == CertVerdict::Valid);
+            r.cert_valid = verdict.map(|v| v == CertVerdict::Valid);
             return r;
         }
     };
