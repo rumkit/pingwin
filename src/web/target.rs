@@ -27,13 +27,14 @@ use super::chart::{self, Bucket};
 use super::labels::{rtt_text, state_class, state_label, trigger_label};
 use super::pages::{Layout, render, store_error, target_not_found};
 use super::session::Session;
-use super::timefmt::{TimeFmt, now_ms};
+use super::timefmt::TimeFmt;
 use super::timeline::{self, StateChange, TimelineRow};
 use crate::store::checks::RunEntry;
 use crate::store::codes::{EventKind, FailureReason, ProbeOutcome, SubjectKind, SubjectState};
 use crate::store::events::EventEntry;
 use crate::store::schema::SubjectV1;
 use crate::store::{Store, StoreError};
+use crate::time::now_ms;
 
 /// Rows per history page.
 pub const PAGE_SIZE: usize = 50;

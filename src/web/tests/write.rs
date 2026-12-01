@@ -9,10 +9,11 @@ use std::time::Duration;
 use super::*;
 use crate::probe::{CheckSpec, ProbeResult};
 use crate::scheduler::queue::os_rng;
-use crate::scheduler::{BoxFuture, Deps, LogSink, ProbeRunner, Scheduler, SystemClock, start};
+use crate::scheduler::{BoxFuture, Deps, LogSink, ProbeRunner, Scheduler, start};
 use crate::store::codes::{EventKind, SubjectKind, Trigger};
 use crate::test_seed::seed_run;
-use crate::web::timefmt::now_ms;
+use crate::time::SystemClock;
+use crate::time::now_ms;
 
 /// Fake probes: the ping always succeeds.
 struct OkProbes;

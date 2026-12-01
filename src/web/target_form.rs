@@ -28,12 +28,12 @@ use serde::Deserialize;
 use super::SharedState;
 use super::pages::{Layout, render, store_error, target_not_found};
 use super::session::Session;
-use super::timefmt::now_ms;
 use crate::store::codes::EventKind;
 use crate::store::events::NewEvent;
 use crate::store::schema::TargetV1;
 use crate::store::targets::{MAX_INTERVAL, MIN_INTERVAL};
 use crate::store::{StoreError, Target};
+use crate::time::now_ms;
 
 /// Interval limits in whole minutes, for the form (the form asks in minutes).
 const MIN_MINUTES: u32 = (MIN_INTERVAL.as_secs() / 60) as u32;

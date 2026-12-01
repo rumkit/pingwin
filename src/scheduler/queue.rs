@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::time::duration_ms;
+
 /// Jitter is at most this fraction of the interval (1/10), but never more than
 /// [`MAX_JITTER`] (SOW §4.4).
 const JITTER_DIVISOR: u32 = 10;
@@ -129,18 +131,19 @@ pub fn plan_next(
     jitter: Duration,
     now_ms: i64,
 ) -> Plan {
-    let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
     match last_check_started_ms {
         None => Plan {
             at_ms: now_ms,
             retry: false,
         },
         Some(last) if any_degraded => Plan {
-            at_ms: last.saturating_add(ms(retry_delay)),
+            at_ms: last.saturating_add(duration_ms(retry_delay)),
             retry: true,
         },
         Some(last) => Plan {
-            at_ms: last.saturating_add(ms(interval)).saturating_add(ms(jitter)),
+            at_ms: last
+                .saturating_add(duration_ms(interval))
+                .saturating_add(duration_ms(jitter)),
             retry: false,
         },
     }

@@ -85,13 +85,10 @@ pub fn format_utc(ms: i64) -> String {
 
 /// `2023-11-14T17:13:20.000-05:00` in the given zone.
 pub fn format_local(ms: i64, tz: &TimeZone) -> String {
-    match Timestamp::from_millisecond(ms) {
-        Ok(ts) => ts
-            .to_zoned_datetime(tz.clone())
-            .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
-            .to_string(),
-        Err(_) => ms.to_string(),
-    }
+    crate::time::zoned(ms, tz).map_or_else(
+        || ms.to_string(),
+        |z| z.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
+    )
 }
 
 /// A CSV writer with the settings every file of this program uses (no automatic

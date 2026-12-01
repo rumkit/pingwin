@@ -151,7 +151,7 @@ impl Notifier {
                 .heartbeat_attempt
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let retry_ms = i64::try_from(RETRY_AFTER_FAILURE.as_millis()).unwrap_or(i64::MAX);
+            let retry_ms = crate::time::duration_ms(RETRY_AFTER_FAILURE);
             if last_attempt.is_some_and(|t| now < t.saturating_add(retry_ms)) {
                 return Ok(());
             }

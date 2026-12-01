@@ -14,7 +14,7 @@ use crate::store::codes::{
 };
 use crate::store::events::NewEvent;
 use crate::store::schema::{ProbeResultV1, SubjectV1, TargetV1};
-use crate::web::timefmt::now_ms;
+use crate::time::now_ms;
 
 const MIN: i64 = 60_000;
 /// 2026-11-30 14:00:00 UTC

@@ -19,6 +19,7 @@ mod state;
 mod store;
 #[cfg(test)]
 mod test_seed;
+mod time;
 mod web;
 
 use std::sync::Arc;
@@ -178,7 +179,7 @@ async fn run_server() -> anyhow::Result<()> {
     // Daily deletion of history older than `retention_days`.
     let retention = retention::spawn(
         store.clone(),
-        Arc::new(scheduler::SystemClock),
+        Arc::new(time::SystemClock),
         retention::FIRST_RUN_DELAY,
         retention::RUN_PERIOD,
         retention::Options::default(),

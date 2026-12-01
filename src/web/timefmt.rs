@@ -5,16 +5,11 @@
 //! setting the notifier uses). `jiff` carries its own copy of the IANA tz database,
 //! so this works in a `FROM scratch` image without `/usr/share/zoneinfo`.
 
+use jiff::ZonedDateTime;
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ZonedDateTime};
 
 use crate::notify::config::load_display_tz;
 use crate::store::Store;
-
-/// Current wall-clock time as Unix milliseconds.
-pub fn now_ms() -> i64 {
-    Timestamp::now().as_millisecond()
-}
 
 #[derive(Debug, Clone)]
 pub struct TimeFmt {
@@ -37,9 +32,7 @@ impl TimeFmt {
     }
 
     fn zoned(&self, ms: i64) -> Option<ZonedDateTime> {
-        Timestamp::from_millisecond(ms)
-            .ok()
-            .map(|ts| ts.to_zoned_datetime(self.tz.clone()))
+        crate::time::zoned(ms, &self.tz)
     }
 
     fn format(&self, ms: i64, pattern: &str) -> String {
@@ -94,6 +87,7 @@ impl TimeFmt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::Timestamp;
 
     /// 2026-11-30 14:00:00 UTC
     const T0: i64 = 1_796_047_200_000;

@@ -84,6 +84,7 @@ use std::time::Duration;
 
 use crate::store::codes::{FailureReason, SubjectState};
 use crate::store::schema::SubjectV1;
+use crate::time::{duration_ms, elapsed};
 
 /// The state of one subject. Owned by this module, so the rules never have to deal
 /// with the database's `Unknown(u8)` fallback (see [`State::from_stored`]).
@@ -377,18 +378,9 @@ fn log(from: State, to: State, reason: Option<FailureReason>) -> Effect {
 }
 
 fn recheck(policy: Policy, now_ms: i64) -> Effect {
-    // `Duration` is unsigned and can be huge; clamp instead of overflowing.
-    let delay_ms = i64::try_from(policy.retry_delay.as_millis()).unwrap_or(i64::MAX);
     Effect::ScheduleRecheck {
-        at_ms: now_ms.saturating_add(delay_ms),
+        at_ms: now_ms.saturating_add(duration_ms(policy.retry_delay)),
     }
-}
-
-/// Time from `start_ms` to `end_ms`. If the clock went backwards (e.g. the host
-/// clock was corrected), report zero rather than a negative duration.
-fn elapsed(start_ms: i64, end_ms: i64) -> Duration {
-    let ms = end_ms.saturating_sub(start_ms);
-    Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
 
 #[cfg(test)]

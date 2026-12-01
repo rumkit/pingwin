@@ -96,7 +96,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinHandle, JoinSet};
@@ -106,6 +106,7 @@ use crate::probe::{self, CheckSpec, ProbeResult};
 use crate::state::{self, State, Status, Transition};
 use crate::store::codes::{SubjectKind, Trigger};
 use crate::store::{Settings, Store, StoreError, Target};
+use crate::time::{Clock, SystemClock, duration_ms};
 use check::{Finished, Outcome};
 use queue::{MAX_JITTER, NextRuns, Rng};
 
@@ -117,23 +118,6 @@ pub const STARTUP_DELAY: Duration = Duration::from_secs(2);
 pub const STARTUP_STAGGER: Duration = Duration::from_secs(3);
 
 // ------------------------------------------------------------------ injected parts
-
-/// Wall-clock time as Unix milliseconds. This is what gets stored in the database.
-/// (Sleeping uses `tokio::time::Instant`, which tests can pause.)
-pub trait Clock: Send + Sync + 'static {
-    fn now_ms(&self) -> i64;
-}
-
-/// The real clock.
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-    }
-}
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -462,10 +446,6 @@ fn interval_secs(secs: u32) -> Duration {
     Duration::from_secs(u64::from(secs))
 }
 
-fn millis(d: Duration) -> i64 {
-    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
-}
-
 /// Sleep until `at`, or forever if there is nothing to wait for (the other
 /// `select!` branches can still wake the loop).
 async fn sleep_until_opt(at: Option<Instant>) {
@@ -601,8 +581,9 @@ impl Loop {
         let map: HashMap<u32, NextRunInfo> = state
             .iter()
             .map(|(&id, &(at, retry, running))| {
-                let at_ms =
-                    at.map(|at| now_ms.saturating_add(millis(at.saturating_duration_since(now))));
+                let at_ms = at.map(|at| {
+                    now_ms.saturating_add(duration_ms(at.saturating_duration_since(now)))
+                });
                 (
                     id,
                     NextRunInfo {
@@ -642,7 +623,7 @@ impl Loop {
     /// plus jitter later, never more than `interval + MAX_JITTER` from now.
     fn regular_run_after(&mut self, started_ms: i64, interval: Duration) -> Instant {
         let jitter = queue::jitter(interval, &mut self.rng);
-        let at_ms = started_ms.saturating_add(millis(interval + jitter));
+        let at_ms = started_ms.saturating_add(duration_ms(interval + jitter));
         self.instant_at(at_ms, interval + MAX_JITTER, "regular run")
     }
 

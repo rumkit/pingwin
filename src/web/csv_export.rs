@@ -19,9 +19,9 @@ use super::SharedState;
 use super::pages::{Layout, server_error, target_not_found};
 use super::session::Session;
 use super::target::Range;
-use super::timefmt::now_ms;
 use crate::export::RunsCsv;
 use crate::notify::config::load_display_tz;
+use crate::time::now_ms;
 
 #[derive(Debug, Deserialize)]
 pub struct ExportQuery {
