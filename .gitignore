@@ -8,3 +8,6 @@
 *.redb.bak-v*
 # Git worktrees created by Claude Code agents
 /.claude/worktrees/
+
+# Prebuilt binary handed to the package-prebuilt Docker target (CI)
+/prebuilt/

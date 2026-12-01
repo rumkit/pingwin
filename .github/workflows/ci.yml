@@ -31,13 +31,98 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  docker:
-    name: docker build
+  # Builds the static musl binary with the fast profile and a warm cargo cache
+  # (Swatinem/rust-cache keeps the whole target dir, musl target included). On pull
+  # requests the docker job packages this binary instead of recompiling every
+  # dependency inside Docker whenever Cargo.lock changes. It also runs on master so
+  # that the cache is warm for new PRs (a PR can read master's cache, not other PRs').
+  musl:
+    name: musl binary (fast profile)
     runs-on: ubuntu-latest
     env:
-      # PRs only need to prove the image builds, so use a faster profile.
-      # master (and anything else) builds the real release settings.
-      PROFILE: ${{ github.event_name == 'pull_request' && 'pr-fast' || 'release' }}
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Upload binary
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pingwin-musl
+          path: target/x86_64-unknown-linux-musl/release/pingwin
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  # Pull requests: package the prebuilt binary (seconds), then smoke test it.
+  docker-pr:
+    name: docker (prebuilt binary)
+    if: github.event_name == 'pull_request'
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: pingwin-musl
+          path: prebuilt
+      # Artifacts lose the executable bit.
+      - run: chmod +x prebuilt/pingwin
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: package-prebuilt
+          push: false
+          load: true
+          tags: pingwin:ci
+      - name: Smoke test and image size
+        run: |
+          docker run --rm pingwin:ci --version
+          docker run --rm pingwin:ci gen-key
+          docker image ls pingwin:ci
+
+  # Decides whether a pull request touches anything that affects the Dockerfile's
+  # from-source build stage. Plain git, no third-party action.
+  docker-changes:
+    name: docker-related changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          echo "$files"
+          if echo "$files" | grep -qE '^(Dockerfile|\.dockerignore|Cargo\.toml|Cargo\.lock|build\.rs|rust-toolchain\.toml)$'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The real from-source build with the release profile. Always on master; on pull
+  # requests only when a file that affects the build stage changed (see above), so
+  # the Dockerfile's build stage is still exercised before merge.
+  # Cache: master reads and writes the docker-release scope. PRs read it (warm
+  # layers from master) but never write it, so a PR cannot poison master's cache.
+  docker:
+    name: docker build (from source)
+    needs: docker-changes
+    if: >-
+      always() && (github.event_name != 'pull_request'
+      || needs.docker-changes.outputs.changed == 'true')
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -47,14 +132,10 @@ jobs:
           push: false
           load: true
           tags: pingwin:ci
-          build-args: |
-            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'off' || 'true' }}
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${{ github.event_name == 'pull_request' && '16' || '1' }}
-          cache-from: type=gha,scope=docker-${{ env.PROFILE == 'pr-fast' && 'pr' || 'release' }}
-          cache-to: type=gha,mode=max,scope=docker-${{ env.PROFILE == 'pr-fast' && 'pr' || 'release' }}
+          cache-from: type=gha,scope=docker-release
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=docker-release' || '' }}
       - name: Smoke test and image size
         run: |
-          echo "Docker build profile: $PROFILE"
           docker run --rm pingwin:ci --version
           docker run --rm pingwin:ci gen-key
           docker image ls pingwin:ci

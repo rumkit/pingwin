@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Acceptance checks for the pingwin image (SOW section 8). Needs docker and bash
+# with GNU date (Linux, WSL, git bash). Usage:
+#   scripts/acceptance.sh                 # builds the image, then runs all checks
+#   SKIP_BUILD=1 IMAGE=pingwin:ci scripts/acceptance.sh
+# Variables: IMAGE (default pingwin:acceptance), PROBE_IP (default 1.1.1.1; use
+# your gateway IP when offline), IDLE_SECS (default 120).
+set -u -o pipefail
+IMAGE=${IMAGE:-pingwin:acceptance}
+PROBE_IP=${PROBE_IP:-1.1.1.1}
+IDLE_SECS=${IDLE_SECS:-120}
+SYSCTL='net.ipv4.ping_group_range=0 2147483647'
+NAME=pingwin-acceptance
+VOL=pingwin-acceptance-data
+# MSYS_NO_PATHCONV stops git bash on Windows from rewriting /data style paths.
+export MSYS_NO_PATHCONV=1
+fails=0
+
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
+cleanup() { docker rm -f "$NAME" >/dev/null 2>&1; docker volume rm "$VOL" >/dev/null 2>&1; }
+trap cleanup EXIT INT TERM
+cleanup
+
+[ "${SKIP_BUILD:-0}" = 1 ] || docker build -t "$IMAGE" . || { echo "build failed"; exit 1; }
+
+# Same restrictions as docker-compose.example.yml: non-root (image USER), no
+# capabilities, read-only root, no-new-privileges.
+hardened=(--cap-drop ALL --read-only --security-opt no-new-privileges:true)
+
+echo "== 1. ping works with only the sysctl, non-root, no capabilities"
+out=$(docker run --rm "${hardened[@]}" --sysctl "$SYSCTL" "$IMAGE" probe "$PROBE_IP" 2>&1); rc=$?
+echo "$out"
+if [ $rc -eq 0 ] && echo "$out" | grep -q 'replies'; then pass "probe $PROBE_IP got ping replies"; else fail "probe $PROBE_IP (exit $rc)"; fi
+
+echo "== 2. without ping_group_range the error is clear"
+# "1 0" is the kernel's "no group allowed" value; newer Docker defaults to open.
+out=$(docker run --rm "${hardened[@]}" --sysctl 'net.ipv4.ping_group_range=1 0' "$IMAGE" probe "$PROBE_IP" 2>&1); rc=$?
+echo "$out"
+if [ $rc -ne 0 ] && echo "$out" | grep -q 'net.ipv4.ping_group_range'; then pass "fails with a ping_group_range message"; else fail "expected failure naming ping_group_range (exit $rc)"; fi
+
+echo "== 3. image size under 30 MB, non-root user 10001:10001"
+user=$(docker image inspect "$IMAGE" --format '{{.Config.User}}')
+if [ "$user" = 10001:10001 ]; then pass "image user $user"; else fail "image user is '$user'"; fi
+bytes=$(docker image inspect "$IMAGE" --format '{{.Size}}')
+echo "image size: $bytes bytes"
+if [ "$bytes" -lt $((30 * 1000 * 1000)) ]; then pass "size $bytes bytes"; else fail "size $bytes bytes"; fi
+
+echo "== 4. serve: healthy, idle memory under 50 MB, fast stop"
+docker volume create "$VOL" >/dev/null
+KEY1=$(docker run --rm "$IMAGE" gen-key)
+KEY2=$(docker run --rm "$IMAGE" gen-key)
+HASH=$(echo 'acceptance-password' | docker run --rm -i "$IMAGE" hash-password | tail -n 1)
+i=1
+for ip in "$PROBE_IP" 8.8.8.8 9.9.9.9; do
+  docker run --rm -v "$VOL:/data" "${hardened[@]}" "$IMAGE" target add --name "t$i" --host "$ip" >/dev/null || fail "target add $ip"
+  i=$((i + 1))
+done
+docker run --rm -v "$VOL:/data" "${hardened[@]}" "$IMAGE" target list
+docker run -d --name "$NAME" -v "$VOL:/data" -p 127.0.0.1:18080:8080 "${hardened[@]}" \
+  --sysctl "$SYSCTL" --health-interval 5s --health-start-period 5s \
+  -e PINGWIN_PASSWORD_HASH="$HASH" -e PINGWIN_SESSION_SECRET="$KEY1" \
+  -e PINGWIN_ENCRYPTION_KEY="$KEY2" -e PINGWIN_COOKIE_SECURE=false "$IMAGE" >/dev/null
+
+health=starting
+for _ in $(seq 1 30); do
+  health=$(docker inspect "$NAME" --format '{{.State.Health.Status}}')
+  [ "$health" = healthy ] && break
+  sleep 2
+done
+if [ "$health" = healthy ]; then pass "healthcheck is healthy"; else fail "healthcheck is $health"; docker logs "$NAME" 2>&1 | tail -20; fi
+
+echo "letting it run for ${IDLE_SECS}s ..."
+sleep "$IDLE_SECS"
+if [ "$(docker inspect "$NAME" --format '{{.State.Running}}')" != true ]; then fail "container died"; docker logs "$NAME" 2>&1 | tail -20; fi
+mem=$(docker stats --no-stream --format '{{.MemUsage}}' "$NAME" | awk '{print $1}')
+echo "memory usage: $mem"
+mib=$(echo "$mem" | awk '/GiB/ {sub("GiB",""); print $0*1024; next} /MiB/ {sub("MiB",""); print $0; next} /KiB/ {sub("KiB",""); print $0/1024; next} {print 0}')
+if awk "BEGIN {exit !($mib < 50)}"; then pass "idle memory $mem"; else fail "idle memory $mem"; fi
+
+start=$(date +%s.%N)
+docker stop "$NAME" >/dev/null
+end=$(date +%s.%N)
+took=$(awk "BEGIN {printf \"%.2f\", $end - $start}")
+if awk "BEGIN {exit !($took < 2)}"; then pass "docker stop took ${took}s"; else fail "docker stop took ${took}s"; fi
+
+echo
+if [ $fails -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "$fails CHECK(S) FAILED"; fi
+exit $fails
