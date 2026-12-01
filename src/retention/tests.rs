@@ -194,37 +194,6 @@ async fn second_run_deletes_nothing() {
     assert_eq!(event_times(&store).await, vec![NOW_MS - 99 * DAY_MS]);
 }
 
-#[tokio::test]
-async fn compaction_is_requested_after_a_big_prune_and_done_at_next_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pingwin.redb");
-    let store = Store::open(&path).unwrap();
-    let a = target(&store, "a").await;
-    for i in 0..4_000 {
-        seed_run(&store, a.id, NOW_MS - 100 * DAY_MS + i).await;
-    }
-    assert!(!store.compaction_requested().await.unwrap());
-    let report = run_once(&store, NOW_MS, 30, opts(10_000)).await.unwrap();
-    assert!(report.total() >= COMPACT_THRESHOLD);
-    assert!(store.compaction_requested().await.unwrap());
-
-    // A shared store cannot be compacted: the request stays.
-    let mut shared = store.clone();
-    assert_eq!(shared.compact_if_requested().unwrap(), None);
-    drop(shared);
-    drop(store);
-
-    // As at `serve` startup: sole handle, so it works.
-    let mut store = Store::open(&path).unwrap();
-    let (before, after) = store.compact_if_requested().unwrap().unwrap();
-    assert!(after < before, "{before} -> {after}");
-    assert_eq!(store.compact_if_requested().unwrap(), None);
-    assert!(!store.compaction_requested().await.unwrap());
-    // Still usable (the newest old run was kept, plus the new one).
-    seed_run(&store, a.id, NOW_MS).await;
-    assert_eq!(run_count(&store, a.id).await, 2);
-}
-
 /// A probe runner that always succeeds.
 struct AlwaysUp;
 

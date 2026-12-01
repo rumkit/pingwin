@@ -13,10 +13,18 @@
 - **Migrations are append-only from the first deployment.** Until then the `seed`
   migration may be edited freely, since no database exists that could break. After
   that, migrations are never edited, replaced, reordered or removed, `seed` included.
-- **Retention also prunes events (extends SOW §4.7), and compacts at startup.** See
-  [Retention](data.md#retention): events older than `retention_days` go except the latest state
-  change per subject, and compaction happens at the next `serve` start because redb
-  cannot compact while the database is shared.
+- **Retention also prunes events (extends SOW §4.7).** See
+  [Retention](data.md#retention): events older than `retention_days` go except the
+  latest state change per subject.
+- **The database file is not compacted (deviates from SOW §4.7, "then compacts the
+  database file").** redb reuses the pages a prune frees, so the file levels off at
+  about `retention_days` + 1 day of data plus overhead. It never shrinks, which
+  matters only after lowering `retention_days` or deleting a large target. redb can
+  compact only with exclusive access to the database, so an earlier version set a
+  flag after a big prune and compacted at the next `serve` start, with an attempt
+  counter so a failing compaction could not cause a crash loop. For a single user
+  with a handful of targets that restart dance was not worth its code, and it was
+  removed.
 - **Retention also prunes notifications that failed (deviates from SOW §4.7).**
   Notifications in `Failed`, `Discarded` or `NotUsed` states are deleted after
   `retention_days` like delivered ones; only notifications still waiting for

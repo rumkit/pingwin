@@ -37,15 +37,12 @@
 //! (see `store::prune`). A huge first prune is therefore many short transactions
 //! with a short pause between them, and the scheduler's writes interleave.
 //!
-//! # Compaction
-//! redb reuses freed pages but never shrinks the file, and `Database::compact`
-//! needs `&mut Database`, while every `Store` clone shares the database through an
-//! `Arc`. Compacting while the scheduler, notifier and web server hold clones is
-//! not possible. So the job only **requests** compaction (a flag in the `meta`
-//! table) when a run deleted at least [`COMPACT_THRESHOLD`] rows, and `serve`
-//! compacts at its next start, when it is the only handle (see
-//! `Store::compact_if_requested`). The file stops growing right after the first
-//! prune because the freed pages are reused; it shrinks at the next restart.
+//! # File size
+//! redb reuses the pages freed by a prune, so the file levels off at about
+//! `retention_days` + 1 day of data plus overhead. It never shrinks, which only
+//! matters after lowering `retention_days` or deleting a large target. pingwin does
+//! not compact the file: redb's `Database::compact` needs exclusive access, while
+//! the scheduler, notifier and web server all share the database.
 //!
 //! # Time
 //! The clock is injected ([`Clock`]) and delays use `tokio::time`, so tests run on
@@ -68,8 +65,6 @@ pub const BATCH_PAUSE: Duration = Duration::from_millis(50);
 pub const FIRST_RUN_DELAY: Duration = Duration::from_secs(60);
 /// Time between runs.
 pub const RUN_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
-/// A run that deleted at least this many rows asks for compaction at next start.
-pub const COMPACT_THRESHOLD: u64 = 10_000;
 
 /// A run is skipped if `now` is more than this past the previous run.
 pub const MAX_CLOCK_JUMP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -106,6 +101,7 @@ pub struct Report {
 }
 
 impl Report {
+    /// All deleted rows.
     pub fn total(&self) -> u64 {
         self.checks + self.probe_results + self.events + self.notifications
     }
@@ -155,10 +151,6 @@ pub async fn run_once(
         report.notifications += n;
         report.batches += 1;
         tokio::time::sleep(options.batch_pause).await;
-    }
-
-    if report.total() >= COMPACT_THRESHOLD {
-        store.request_compaction().await?;
     }
     Ok(report)
 }
@@ -285,7 +277,7 @@ async fn run_logged(store: &Store, now_ms: i64, options: Options) {
             events = report.events,
             notifications = report.notifications,
             batches = report.batches,
-            compaction_requested = report.total() >= COMPACT_THRESHOLD,
+            total = report.total(),
             "retention run finished"
         ),
         Err(e) => tracing::warn!(error = %e, "retention run failed"),

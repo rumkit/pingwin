@@ -30,23 +30,16 @@ goes ahead. The "newest run per target stays" rule limits the damage in any case
 An unusable `retention_days` (not a number, `0`, `-5`, above 3650) is ignored with a
 warning from the retention job.
 
-**Compaction failures** never keep `serve` from starting: the error is logged and
-pingwin starts with the uncompacted file. Attempts are counted in the database, and
-after 3 failed attempts the request is dropped with a warning. (redb compaction is
-crash-consistent: a kill in the middle only means a repair at the next open.)
-
 Rows go in batches of 10,000, each in its own write transaction with a short pause
 in between, so a huge first prune never holds one giant transaction and the
 scheduler's writes interleave. What was deleted is logged with counts
 (`retention run finished`).
 
-**Compaction.** redb reuses freed pages, so the file stops growing after a prune,
-but it does not shrink on its own. Compacting needs exclusive access to the
-database (`&mut Database`), and while `serve` runs, the scheduler, notifier and
-web server all share it. So the job does not compact online: when a run deleted
-10,000 rows or more it sets a flag in the database, and the **next start of
-`serve`** compacts the file before anything else opens it (logged as
-`database file compacted`). To shrink the file sooner, restart pingwin.
+**File size.** redb reuses the pages a prune frees, so the database file levels
+off at about `retention_days` + 1 day of data plus some overhead. It never shrinks,
+though: pingwin does not compact the file. That only matters after lowering
+`retention_days` or deleting a large target; the freed space is then reused as new
+history comes in.
 
 ## CSV format
 
