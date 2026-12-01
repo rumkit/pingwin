@@ -15,21 +15,21 @@ below) and can be enabled independently.
 `pingwin serve` connects the scheduler to the notifier like this:
 
 ```text
-scheduler --RunReport--> NotifySink --(try_send)--> channel --> one consumer task
+scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
                                                                      |
                                                             Notifier::handle()
 ```
 
 - The scheduler calls the sink synchronously, so the sink never blocks: it converts
   the report into one message-sized change per target, drops runs with nothing to
-  report (no one went Offline or recovered), and pushes the rest into a bounded
-  channel (1024 changes).
+  report (no one went Offline or recovered), and pushes the rest into an
+  unbounded channel (a change is a few hundred bytes, so even hours of a stuck
+  notifier add up to little).
 - **One consumer task** takes the changes in order and sends them (Telegram, then
   email, queue), logging errors. A slow Telegram therefore delays later alerts, not
   the checks.
-- If the channel is ever full (or the consumer has died), the alert is not dropped:
-  the sink writes it straight into the persistent queue and the background task
-  delivers it later, marked `delayed`. It can then arrive after newer alerts.
+- If the consumer is gone (it only ends after the sink is dropped at shutdown),
+  the alert is logged as an error and dropped.
 - The notifier's **background task** (every 15 s) retries queued messages and sends
   the daily heartbeat. Its data comes from the database.
 - **Shutdown order:** Ctrl-C / SIGTERM stops the web server, then the scheduler (no

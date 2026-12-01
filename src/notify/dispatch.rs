@@ -478,31 +478,6 @@ impl Notifier {
         Ok(())
     }
 
-    /// Put the alert into the persistent queue **without sending it now**; the
-    /// background task delivers it on its next tick (marked `delayed`).
-    ///
-    /// Used when the in-memory hand-over to the notifier is full (see
-    /// `NotifySink` in `main.rs`): the alert is not lost, only late. Takes no
-    /// notifier lock, because it does no sending: inserting one row is atomic.
-    pub async fn enqueue(&self, change: TargetChange) -> Result<(), NotifyError> {
-        let tz = load_display_tz(self.store()).await;
-        let Some(text) = message::render(&change, &tz) else {
-            return Ok(());
-        };
-        let tg_enabled = {
-            let cfg = self.telegram_config().await;
-            self.enabled(&cfg, keys::TELEGRAM_ENABLED, |c| c.enabled)
-                .await
-        };
-        let email_enabled = {
-            let cfg = self.smtp_config().await;
-            self.enabled(&cfg, keys::SMTP_ENABLED, |c| c.enabled).await
-        };
-        let row = new_row(&text, change.at_ms, tg_enabled, email_enabled);
-        self.store().insert_notification(row).await?;
-        Ok(())
-    }
-
     /// Whether a channel is enabled. When its settings cannot be decrypted we read
     /// the plain `enabled` flag directly, so a broken key still counts as "enabled".
     async fn enabled<T>(

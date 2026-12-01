@@ -5,17 +5,18 @@
 //! The scheduler calls [`NotificationSink::run_finished`] synchronously from its
 //! loop, so it must return at once. Sending an alert can take 20 s or more (Telegram
 //! timeout, retry, then SMTP). So [`NotifySink`] only converts the report and pushes
-//! it into a bounded [`mpsc`] channel; **one** consumer task takes the changes out in
-//! order and calls [`Notifier::handle`], which writes the alert to the persistent
-//! queue first and then sends it.
+//! it into an [`mpsc`] channel; **one** consumer task takes the changes out in order
+//! and calls [`Notifier::handle`], which writes the alert to the persistent queue
+//! first and then sends it.
 //!
-//! # When the channel is full
+//! # Why unbounded
 //!
-//! The channel holds [`CHANNEL_CAPACITY`] changes. It can only fill up if the notifier
-//! is stuck for a long time while many runs report changes. Then the sink does **not**
-//! drop the alert and does not block: it spawns a small task that writes the alert into
-//! the persistent queue ([`Notifier::enqueue`]). The background task delivers it
-//! later, marked `delayed`. The trade-off: that alert may arrive after newer ones.
+//! The channel is unbounded, so a send never fails because it is full and never
+//! blocks. Its size is not a concern here: a change is a few hundred bytes, one run
+//! of one target produces at most one, and with a handful of targets checked every
+//! few minutes even a notifier stuck for hours holds only a few hundred. If the
+//! consumer is gone (it only ends when the sink is dropped), the alert is logged as
+//! an error and dropped.
 //!
 //! # Shutdown
 //!
@@ -36,38 +37,27 @@ use crate::state::State;
 use crate::store::Store;
 use crate::store::codes::{EventKind, SubjectState};
 
-/// How many changes may wait for the consumer. Generous on purpose: a change is a
-/// few hundred bytes and one run of one target produces at most one.
-pub const CHANNEL_CAPACITY: usize = 1024;
-
 /// The scheduler's notification sink: converts a run report and queues it for the
 /// consumer task. Never blocks.
 pub struct NotifySink {
-    tx: mpsc::Sender<TargetChange>,
-    /// Only used for [`Notifier::enqueue`] when the channel is full.
-    notifier: Notifier,
+    tx: mpsc::UnboundedSender<TargetChange>,
 }
 
 impl NotifySink {
     /// The sink plus the consumer task that feeds `notifier`.
     pub fn start(notifier: Notifier) -> (Self, Consumer) {
-        Self::start_with_capacity(notifier, CHANNEL_CAPACITY)
-    }
-
-    fn start_with_capacity(notifier: Notifier, capacity: usize) -> (Self, Consumer) {
-        let (tx, mut rx) = mpsc::channel::<TargetChange>(capacity);
-        let consumer_notifier = notifier.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<TargetChange>();
         let task = tokio::spawn(async move {
             // One change at a time, in the order the scheduler produced them.
             while let Some(change) = rx.recv().await {
                 let name = change.target_name.clone();
-                if let Err(e) = consumer_notifier.handle(change).await {
+                if let Err(e) = notifier.handle(change).await {
                     tracing::error!(target = %name, error = %e, "notification failed");
                 }
             }
             tracing::debug!("notification consumer finished");
         });
-        (Self { tx, notifier }, Consumer { task })
+        (Self { tx }, Consumer { task })
     }
 }
 
@@ -85,29 +75,14 @@ impl NotificationSink for NotifySink {
             return;
         }
         tracing::info!(target = %change.target_name, "run report handed to the notifier");
-        let rejected = match self.tx.try_send(change) {
-            Ok(()) => return,
-            Err(mpsc::error::TrySendError::Full(change)) => {
-                tracing::warn!(
-                    target = %change.target_name,
-                    "notification channel is full; writing the alert straight to the queue"
-                );
-                change
-            }
-            Err(mpsc::error::TrySendError::Closed(change)) => {
-                tracing::error!(
-                    target = %change.target_name,
-                    "notification consumer is gone; writing the alert straight to the queue"
-                );
-                change
-            }
-        };
-        let notifier = self.notifier.clone();
-        tokio::spawn(async move {
-            if let Err(e) = notifier.enqueue(rejected).await {
-                tracing::error!(error = %e, "could not queue the alert");
-            }
-        });
+        // Fails only if the consumer task has ended, which happens only after the
+        // sink is dropped; nothing is left that could deliver the alert then.
+        if let Err(mpsc::error::SendError(change)) = self.tx.send(change) {
+            tracing::error!(
+                target = %change.target_name,
+                "notification consumer is gone; alert dropped"
+            );
+        }
     }
 }
 
@@ -360,47 +335,36 @@ mod tests {
         }
     }
 
-    /// A stuck notifier fills the channel; the overflowing alert is written straight
-    /// to the queue and still delivered by the background tick.
+    /// A slow notifier does not hold back the scheduler: the sink returns at once,
+    /// the alerts wait in the channel, and all are delivered in order.
     #[tokio::test]
-    async fn full_channel_still_persists_the_alert() {
+    async fn alerts_wait_in_order_while_the_notifier_is_busy() {
         let (_dir, store) = store_with_telegram().await;
-        // Every send takes 1 s, so the consumer is busy with the first alert.
-        let tg = telegram_mock(Duration::from_secs(1)).await;
+        // Every send takes 200 ms, so the consumer is busy with the first alert.
+        let tg = telegram_mock(Duration::from_millis(200)).await;
         let notifier = Notifier::new(store.clone(), key())
             .with_telegram_base_url(&tg.uri(), Duration::ZERO)
             .with_flush_pace(Duration::ZERO);
-        let (sink, consumer) = NotifySink::start_with_capacity(notifier.clone(), 1);
+        let (sink, consumer) = NotifySink::start(notifier);
 
         let now = SystemClock.now_ms();
-        sink.run_finished(offline_report("host-a", now));
-        // Wait until the consumer has taken host-a (its write-ahead row exists).
-        for _ in 0..100 {
-            if store.notification_count().await.unwrap() == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = std::time::Instant::now();
+        for name in ["host-a", "host-b", "host-c"] {
+            sink.run_finished(offline_report(name, now));
         }
-        sink.run_finished(offline_report("host-b", now)); // fills the channel
-        sink.run_finished(offline_report("host-c", now)); // overflows
-
-        // a (being sent), c (direct to the queue), then b (after a): 3 rows.
-        for _ in 0..200 {
-            if store.notification_count().await.unwrap() == 3 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(store.notification_count().await.unwrap(), 3);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "the sink never waits"
+        );
 
         drop(sink);
         consumer.drain(Duration::from_secs(10)).await;
-        // `host-c` was queued, not sent; the tick delivers it.
-        notifier.tick().await.unwrap();
-        let all = texts(&tg).await.join("\n");
-        for name in ["host-a", "host-b", "host-c"] {
-            assert!(all.contains(name), "{name} missing in {all}");
+        let texts = texts(&tg).await;
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        for (text, name) in texts.iter().zip(["host-a", "host-b", "host-c"]) {
+            assert!(text.starts_with(name), "{texts:?}");
         }
+        assert_eq!(store.notification_count().await.unwrap(), 3);
     }
 
     #[tokio::test]

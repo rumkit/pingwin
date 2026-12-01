@@ -13,10 +13,10 @@
 //! # Wiring (in `serve`, see `main.rs`)
 //!
 //! ```text
-//! scheduler loop --RunReport--> NotifySink --TargetChange (try_send)--> consumer task
-//!                                   |                                       |
-//!                         channel full: enqueue()                   Notifier::handle()
-//!                         (write-ahead row only)                    (render, send, queue)
+//! scheduler loop --RunReport--> NotifySink --TargetChange (send)--> consumer task
+//!                                            (unbounded channel)          |
+//!                                                                 Notifier::handle()
+//!                                                                 (render, send, queue)
 //! Notifier::spawn_background(StoreSummary)  -> queue retries + daily heartbeat
 //! ```
 

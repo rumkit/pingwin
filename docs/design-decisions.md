@@ -322,11 +322,14 @@
 - **`NextRunInfo.at_ms` is optional:** `None` means a check is running and the next
   run is not known until it finishes. `running` carries the trigger of the
   in-flight check (for "re-check running" in the UI).
-- **Scheduler to notifier goes through a bounded channel with a queue fallback.**
-  A full channel never drops an alert and never blocks the scheduler: the alert is
-  written to the persistent queue directly (`Notifier::enqueue`) and delivered by the
-  background task, possibly after newer alerts. Chosen over an unbounded channel so
-  a stuck notifier cannot grow memory without limit.
+- **Scheduler to notifier goes through an unbounded channel** (simplified later).
+  The scheduler never blocks and never drops an alert because the channel is full.
+  An earlier version used a bounded channel (1024 changes) and wrote an overflowing
+  alert straight into the persistent queue (`Notifier::enqueue`) so it could not be
+  lost. With one owner, a handful of targets and a few alerts a day the channel
+  never comes near any limit (a change is a few hundred bytes, at most one per
+  target and run), so the fallback path was removed. If the consumer task has ended,
+  an alert is logged as an error and dropped; that only happens at shutdown.
 - **State-change events carry structured fields** (subject, from, to, reason) next
   to the readable message; per-target event reads are a filtered scan.
 - **`RunReport` is the seam to notifications.** The state machine's
