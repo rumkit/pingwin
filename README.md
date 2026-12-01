@@ -27,6 +27,26 @@ Ships as a single static Rust binary in a `FROM scratch` container.
 7. Notifications UI
 8. Packaging: Dockerfile, compose example, acceptance checks, docs
 
+## Quick start (compose)
+
+Build the image from source (about 8 MB) and start it with the example compose
+file:
+
+```sh
+docker build -t pingwin .
+cp docker-compose.example.yml docker-compose.yml
+cp .env.example .env
+# edit .env: set PINGWIN_PASSWORD (the only required setting)
+docker compose up -d
+```
+
+Then open <http://localhost:8080> (set `PINGWIN_ALLOW_HTTP=true` in `.env` if
+there is no HTTPS in front). The example file sets the `ping_group_range` sysctl,
+drops all capabilities, makes the root filesystem read-only (only the `/data` and
+`/keys` volumes are writable) and sets `no-new-privileges`. See [Password, session
+key and encryption key](#password-session-key-and-encryption-key) and [How ICMP permissions
+work](#how-icmp-permissions-work).
+
 ## Configuration
 
 pingwin is configured with environment variables. Everything else (targets,
@@ -94,6 +114,45 @@ A refusal names the key file path and both ways out:
    decrypts, so it works without a valid key, and it needs `serve` to be stopped.
    The next start generates a new key file if none exists, and the channels show
    "not set" until the secrets are entered.
+
+## How ICMP permissions work
+
+pingwin sends ICMP echo requests **without** raw sockets. It opens an
+unprivileged ICMP *datagram* socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): the kernel
+builds and parses the ICMP headers, and allows this only for processes whose group
+is inside the sysctl `net.ipv4.ping_group_range` (it also covers IPv6). That is why
+the container needs **no `NET_RAW` capability** and no root: the compose example
+drops every capability and sets the sysctl for the container's network namespace
+instead:
+
+```yaml
+sysctls:
+  net.ipv4.ping_group_range: "0 2147483647"
+cap_drop: [ALL]
+```
+
+With `docker run` the same is `--sysctl net.ipv4.ping_group_range="0 2147483647"
+--cap-drop ALL`. If the group is not allowed, the ping fails with `socket_error`
+and this message:
+
+```text
+cannot open an ICMP socket: permission denied. pingwin uses unprivileged ICMP
+datagram sockets, which Linux only allows for groups listed in the sysctl
+net.ipv4.ping_group_range (it also covers IPv6). Allow all groups with `sysctl -w
+net.ipv4.ping_group_range="0 2147483647"` on the host, or `--sysctl
+net.ipv4.ping_group_range="0 2147483647"` on `docker run`.
+```
+
+Newer Docker versions already default the sysctl to an open range inside
+containers; the explicit setting keeps it working on older engines and documents
+the requirement. Try it with `pingwin probe <host>` (see [Probing a host
+manually](#probing-a-host-manually)).
+
+## Dashboard
+
+A password-protected htmx dashboard served on `PINGWIN_LISTEN` (default port
+8080). Behind a reverse proxy, terminate TLS there and keep
+`PINGWIN_ALLOW_HTTP` unset (the default).
 
 ### Dashboard login, sessions and CSRF
 
@@ -228,53 +287,7 @@ CSS and JavaScript are compiled into the binary and served under `/assets/`
 (see `assets/README.md`). The dashboard uses **htmx 2.0.11** (`htmx.min.js`,
 downloaded unchanged from unpkg, license Zero-Clause BSD).
 
-### Healthcheck
-
-`pingwin healthcheck` sends `GET /health` to the local server (using
-`PINGWIN_LISTEN`; `0.0.0.0` / `::` are replaced by loopback) and exits 0 on
-HTTP 200, 1 otherwise. The Dockerfile uses it as `HEALTHCHECK`.
-
-### Probing a host manually
-
-`pingwin probe` runs one check, the same way the scheduler will, and prints a
-report. It needs no configuration or secrets.
-
-```sh
-pingwin probe <host> [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get] [--timeout SECS]
-```
-
-- `<host>`: IPv4 or IPv6 address, or a host name (first address the resolver
-  returns). Put it before the options: `--ssh`/`--https` take an optional port.
-- `--ssh`: also check SSH (default port 22): TCP connect and an `SSH-` banner.
-- `--https`: also check HTTPS (default port 443): TCP connect and TLS handshake.
-  `--sni` sets the TLS server name and `Host` header (default: the host);
-  `--get` also sends `GET /` and shows the status code.
-- `--timeout`: timeout of each service probe, 1 to 60 seconds (default 5).
-
-Services only run if the ping succeeds; otherwise they are shown as `skipped`.
-Exit code 0 if every probe succeeded, 1 otherwise.
-
-```text
-$ pingwin probe 1.1.1.1 --https --get
-probing 1.1.1.1
-ping   success
-  detail     1.1.1.1
-  replies    11 ms, 11 ms, 11 ms
-https  success
-  detail     1.1.1.1:443; TLSv1_3; certificate valid; GET / -> HTTP 301
-  connect    12 ms
-  handshake  18 ms
-  cert       valid
-  http       301
-```
-
-Ping needs unprivileged ICMP sockets: the sysctl `net.ipv4.ping_group_range`
-must include pingwin's group (it also applies to IPv6), e.g.
-`sysctl -w net.ipv4.ping_group_range="0 2147483647"` on the host or
-`--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
-not, the ping fails with `socket_error` and a message saying so.
-
-### Scheduler
+## Scheduler
 
 `pingwin serve` checks every enabled target on its own interval (5 minutes to 7
 days, default 1 hour), plus a random jitter of up to 10% of the interval (at most
@@ -299,127 +312,6 @@ days, default 1 hour), plus a random jitter of up to 10% of the interval (at mos
   seconds per target.
 - The scheduler does not send alerts. After every run it hands a `RunReport` to a
   `NotificationSink` (for now one that only logs).
-
-## Quick start (compose)
-
-Build the image from source (about 8 MB) and start it with the example compose
-file:
-
-```sh
-docker build -t pingwin .
-cp docker-compose.example.yml docker-compose.yml
-cp .env.example .env
-# edit .env: set PINGWIN_PASSWORD (the only required setting)
-docker compose up -d
-```
-
-Then open <http://localhost:8080> (set `PINGWIN_ALLOW_HTTP=true` in `.env` if
-there is no HTTPS in front). The example file sets the `ping_group_range` sysctl,
-drops all capabilities, makes the root filesystem read-only (only the `/data` and
-`/keys` volumes are writable) and sets `no-new-privileges`. See [Password, session
-key and encryption key](#password-session-key-and-encryption-key) and [How ICMP permissions
-work](#how-icmp-permissions-work).
-
-## Configuration
-
-pingwin is configured with environment variables. Everything else (targets,
-schedules, notification channels) is edited in the dashboard and stored in the
-database.
-
-| Variable | Required | Default | Purpose |
-|---|---|---|---|
-| `PINGWIN_LISTEN` | no | `0.0.0.0:8080` | Web server address (`IP:port`) |
-| `PINGWIN_DATA_DIR` | no | `/data` | Directory of the database file `pingwin.redb` |
-| `PINGWIN_PASSWORD` | yes | | Dashboard password in plain text (hashed with argon2 in memory at startup) |
-| `PINGWIN_ALLOW_HTTP` | no | `false` | `true` serves the dashboard over plain HTTP: the session cookie loses its `Secure` flag |
-| `PINGWIN_SESSION_DAYS` | no | `7` | Dashboard session lifetime in days, 1 to 365 |
-| `PINGWIN_KEY_FILE` | no | `<PINGWIN_DATA_DIR>/encryption.key` | File with the key that encrypts stored secrets; created on first start |
-| `PINGWIN_LOG_FORMAT` | no | `text` | `text` or `json` |
-| `RUST_LOG` | no | `info` | Log level filter, e.g. `debug` or `pingwin=debug,info` |
-
-pingwin refuses to start if the password is missing or a variable is invalid, and
-names the variable in the error. Secret values are never logged. The minimal setup
-is `PINGWIN_PASSWORD` alone.
-
-## Password, session key and encryption key
-
-Only the password is something you have to provide. The two keys are generated.
-
-- **Password.** `PINGWIN_PASSWORD` is the plain dashboard password. It is hashed
-  with argon2id once at startup and only the hash is kept in memory. In a compose
-  `.env` file `$` starts a variable, so a password containing `$` must be
-  single-quoted (`PINGWIN_PASSWORD='pa$word'` is taken literally) or have each `$`
-  written as `$$`. With `docker run --env-file` nothing is interpolated. The password
-  stays visible in the container environment (`docker inspect`,
-  `/proc/<pid>/environ`), just as the old hash was; whoever can read that can
-  administer the host anyway.
-- **Session key.** Generated (32 random bytes) on the first start and stored in the
-  database (settings key `session_secret`); later starts reuse it, so logins survive
-  restarts. It is never shown or logged.
-- **Encryption key.** Encrypts the stored secrets (Telegram bot token, SMTP
-  password, proxy URL). It lives in the file `PINGWIN_KEY_FILE` (default
-  `<PINGWIN_DATA_DIR>/encryption.key`; the compose example uses its own `/keys`
-  volume, so a backup of the data volume does not contain it). The file is one
-  line of base64 that decodes to 32 bytes, so it can be copied or restored by
-  hand. It is created with owner-only permissions (0600) on first start, and
-  **back it up**: without it the stored secrets cannot be read.
-
-What `serve` does with the key file (`notify-config` and `notify-test` apply the
-same checks but **never create a key**: with a missing file they fail with "the
-encryption key file ... does not exist; start `pingwin serve` once". Run them with the
-same volumes and `PINGWIN_KEY_FILE` as `serve`, e.g. `docker compose run --rm pingwin
-notify-config ...`):
-
-| Key file | Encrypted values in the database | Result |
-|---|---|---|
-| exists | none, or all decrypt | used |
-| exists | some do not decrypt (different key) | **refuses to start** |
-| missing | none | a new key is generated and written (atomically, via a temporary file), and logged (never the key) |
-| missing | some | **refuses to start** |
-
-A refusal names the key file path and both ways out:
-
-1. Restore the original key file and start again.
-2. Run `pingwin reset-secrets` (in compose: `docker compose run --rm pingwin
-   reset-secrets`) and enter the secrets again. It deletes only the encrypted
-   values (bot token, SMTP password, proxy URL) and prints which ones it cleared.
-   Chat id, SMTP host, user, from, to and the enabled flags stay. It never
-   decrypts, so it works without a valid key, and it needs `serve` to be stopped.
-   The next start generates a new key file if none exists, and the channels show
-   "not set" until the secrets are entered.
-
-## How ICMP permissions work
-
-pingwin sends ICMP echo requests **without** raw sockets. It opens an
-unprivileged ICMP *datagram* socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): the kernel
-builds and parses the ICMP headers, and allows this only for processes whose group
-is inside the sysctl `net.ipv4.ping_group_range` (it also covers IPv6). That is why
-the container needs **no `NET_RAW` capability** and no root: the compose example
-drops every capability and sets the sysctl for the container's network namespace
-instead:
-
-```yaml
-sysctls:
-  net.ipv4.ping_group_range: "0 2147483647"
-cap_drop: [ALL]
-```
-
-With `docker run` the same is `--sysctl net.ipv4.ping_group_range="0 2147483647"
---cap-drop ALL`. If the group is not allowed, the ping fails with `socket_error`
-and this message:
-
-```text
-cannot open an ICMP socket: permission denied. pingwin uses unprivileged ICMP
-datagram sockets, which Linux only allows for groups listed in the sysctl
-net.ipv4.ping_group_range (it also covers IPv6). Allow all groups with `sysctl -w
-net.ipv4.ping_group_range="0 2147483647"` on the host, or `--sysctl
-net.ipv4.ping_group_range="0 2147483647"` on `docker run`.
-```
-
-Newer Docker versions already default the sysctl to an open range inside
-containers; the explicit setting keeps it working on older engines and documents
-the requirement. Try it with `pingwin probe <host>` (see [Probing a host
-manually](#probing-a-host-manually)).
 
 ## Notifications setup
 
@@ -690,65 +582,6 @@ The database must already exist (a wrong `PINGWIN_DATA_DIR` is an error, no empt
 database is created). Each file is written as `<name>.tmp` and renamed at the end,
 so an error never leaves a mix of old and new files; **existing files of the same
 names in the output directory are replaced.**
-## Dashboard
-
-A password-protected htmx dashboard served on `PINGWIN_LISTEN` (default port
-8080). Behind a reverse proxy, terminate TLS there and keep
-`PINGWIN_ALLOW_HTTP` unset (the default).
-
-### Dashboard login, sessions and CSRF
-
-The dashboard is protected by one password (`PINGWIN_PASSWORD`, hashed in memory
-at startup). Only `/health`, `/login` and `/assets/*` are reachable
-without logging in.
-
-- **Session.** A successful login sets a signed cookie
-  (`pingwin_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure`
-  unless `PINGWIN_ALLOW_HTTP=true`). The cookie holds the expiry time and a
-  random per-session CSRF token, signed with HMAC-SHA256 using
-  the session key stored in the database. The server stores no sessions, so
-  **logout only clears the cookie** in the browser: a copied cookie stays valid
-  until it expires (`PINGWIN_SESSION_DAYS`). Changing the password does not
-  invalidate existing sessions, and there is no command to rotate the session key
-  yet.
-- **Expired sessions.** A normal request is redirected to `/login` (303). An htmx
-  request (the 10 s polling fragments) gets `401` with `HX-Redirect: /login`.
-- **CSRF.** Every state-changing request is a POST and must carry the session's
-  CSRF token, either in the form field `csrf_token` or in the `X-CSRF-Token`
-  header (htmx requests get the header from `assets/pingwin.js`); otherwise 403.
-  `POST /login` has no session yet, so it uses a double-submit token: `GET /login`
-  sets a signed `pingwin_login` cookie and the form carries the same token.
-- **Rate limiting.** At most 5 login attempts per minute per client IP, and
-  50 per minute across all clients (a global budget, since this is a
-  single-user app: rotating addresses does not make guessing unlimited).
-  Attempts are counted when they start, in one locked step, so parallel
-  requests cannot slip past the limit; a successful login, or a "busy" refusal,
-  gives its attempt back. Over a limit you get `429` with `Retry-After` until the oldest attempt
-  leaves the window. At most 2 password checks (argon2, ~19 MiB each) run at
-  once; when both slots are busy a login gets `429` with `Retry-After: 1`. The
-  limiter is in memory (lost on restart) and bounded (4096 clients; IPv6 is
-  keyed by /64, IPv4-mapped IPv6 as plain IPv4). The client IP is the TCP peer
-  address; **`X-Forwarded-For` is not trusted**, so behind a reverse proxy all
-  users share the proxy's address and one limit. That is a known limitation; the
-  alternative (trusting the header blindly) would let anyone bypass the limit by
-  forging it.
-- **Hardening.** Responses carry a Content-Security-Policy that only allows the
-  binary's own scripts and styles, plus `nosniff`, `X-Frame-Options: DENY` and
-  `Referrer-Policy: no-referrer`.
-
-### Embedded assets
-
-CSS and JavaScript are compiled into the binary and served under `/assets/`
-(see `assets/README.md`). The dashboard uses **htmx 2.0.11** (`htmx.min.js`,
-downloaded unchanged from unpkg, license Zero-Clause BSD).
-
-### Pages
-
-_To be documented with the dashboard pages._
-
-### Data retention and export
-
-_To be documented with the retention and export work._
 
 ## CLI commands
 
