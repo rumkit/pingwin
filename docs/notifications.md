@@ -185,8 +185,9 @@ needed). An empty username means no authentication.
   nothing else: it is its own request (`POST /notifications/{channel}/clear/{field}`
   with `telegram`/`bot_token`, `telegram`/`proxy_url` or `smtp`/`password`), so
   unsaved edits in the form are kept. The button only shows while the secret is
-  set. They are stored
-  encrypted with the key file (see [Password, session key and encryption key](configuration.md#password-session-key-and-encryption-key)) and are never logged.
+  set. The button has its own small form, so Enter in a field never presses it. If
+  the channel is enabled, the confirmation warns that alerts will fail until a new
+  value is saved. They are stored encrypted with the key file (see [Password, session key and encryption key](configuration.md#password-session-key-and-encryption-key)) and are never logged.
 - **Send test** posts the values currently in the form, saved or not (an empty secret
   field falls back to the stored secret), straight to that channel. It bypasses
   failover and the queue and is logged as a "test message" event. The result appears

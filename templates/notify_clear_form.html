@@ -1,0 +1,1 @@
+{% if sc.is_set %}<form id="{{ sc.form_id }}" method="post" action="{{ sc.clear_path }}" hx-post="{{ sc.clear_path }}" hx-confirm="{{ sc.confirm }}" hx-target="#{{ sc.dom_id }}" hx-swap="outerHTML"><input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}"></form>{% endif %}

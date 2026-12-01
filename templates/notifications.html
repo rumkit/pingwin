@@ -57,6 +57,9 @@
     <p class="hint">"Send test" uses the values in this form, saved or not.</p>
     <div id="tg-result" aria-live="polite">{% if let Some(r) = tg_result %}{% include "notify_result.html" %}{% endif %}</div>
   </form>
+  {# Clear has its own forms, outside the settings form: Enter in a field must never press it. #}
+  {% let sc = tg.token %}{% include "notify_clear_form.html" %}
+  {% let sc = tg.proxy %}{% include "notify_clear_form.html" %}
 </section>
 
 <section class="card" id="email">
@@ -126,6 +129,7 @@
     </div>
     <div id="failover-result" aria-live="polite">{% if let Some(r) = failover_result %}{% include "notify_result.html" %}{% endif %}</div>
   </form>
+  {% let sc = smtp.password %}{% include "notify_clear_form.html" %}
 </section>
 
 {{ queue_html|safe }}

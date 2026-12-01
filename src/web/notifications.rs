@@ -8,8 +8,10 @@
 //! `user:password@`) are never put into HTML, not even when a form is shown again
 //! after a validation error: the page only says "set" or "not set". A secret field
 //! left empty **keeps** the stored value, typing a value **replaces** it, and the
-//! "Clear" button next to the field **removes** it (a separate request, see
-//! [`clear_secret`]; the form itself can only keep or replace). The merge of form and stored values happens in
+//! "Clear" button next to the field **removes** it. Clear is a separate request
+//! (see [`clear_secret`]) with its own small `<form>` outside the settings form, so
+//! pressing Enter in a settings field can never trigger it; the form itself can only
+//! keep or replace. The merge of form and stored values happens in
 //! [`merge_telegram`] / [`merge_smtp`]; "Send test" uses the same merge, so a test
 //! with an empty token field uses the saved token.
 //!
@@ -208,34 +210,54 @@ pub struct SecretControl {
     pub is_set: bool,
     /// `/notifications/{channel}/clear/{field}`
     pub clear_path: &'static str,
+    /// Id of the separate Clear `<form>` (outside the settings form) that the
+    /// button points to with its `form` attribute.
+    pub form_id: &'static str,
     /// Question of the browser's confirm dialog (`hx-confirm`).
-    pub confirm: &'static str,
+    pub confirm: String,
 }
 
 impl SecretControl {
-    fn new(field: SecretField, state: &'static str) -> Self {
-        let (dom_id, clear_path, confirm) = match field {
+    /// `channel_enabled`: clearing a secret the enabled channel needs is allowed but
+    /// leaves a configuration a save would refuse, so the confirm text says so.
+    fn new(field: SecretField, state: &'static str, channel_enabled: bool) -> Self {
+        let (dom_id, form_id, clear_path, mut confirm) = match field {
             SecretField::TelegramBotToken => (
                 "tg-token-state",
+                "clear-tg-token",
                 "/notifications/telegram/clear/bot_token",
-                "Clear the stored bot token?",
+                "Clear the stored bot token?".to_owned(),
             ),
             SecretField::TelegramProxyUrl => (
                 "tg-proxy-state",
+                "clear-tg-proxy",
                 "/notifications/telegram/clear/proxy_url",
-                "Clear the stored proxy URL?",
+                "Clear the stored proxy URL?".to_owned(),
             ),
             SecretField::SmtpPassword => (
                 "smtp-pass-state",
+                "clear-smtp-pass",
                 "/notifications/smtp/clear/password",
-                "Clear the stored SMTP password?",
+                "Clear the stored SMTP password?".to_owned(),
             ),
         };
+        if channel_enabled {
+            match field {
+                SecretField::TelegramBotToken => confirm.push_str(
+                    " Telegram is enabled: alerts by Telegram will fail until a new token is saved.",
+                ),
+                SecretField::SmtpPassword => confirm.push_str(
+                    " Email is enabled: alerts by email will fail until a new password is saved.",
+                ),
+                SecretField::TelegramProxyUrl => {}
+            }
+        }
         Self {
             dom_id,
             state,
             is_set: state != "not set",
             clear_path,
+            form_id,
             confirm,
         }
     }
@@ -295,10 +317,12 @@ impl TelegramView {
             token: SecretControl::new(
                 SecretField::TelegramBotToken,
                 secret_state(saved.bot_token.is_some()),
+                saved.enabled,
             ),
             proxy: SecretControl::new(
                 SecretField::TelegramProxyUrl,
                 proxy_state(saved.proxy_url.as_deref()),
+                saved.enabled,
             ),
             errors,
         }
@@ -325,6 +349,7 @@ impl SmtpView {
             password: SecretControl::new(
                 SecretField::SmtpPassword,
                 secret_state(saved.password.is_some()),
+                saved.enabled,
             ),
             from: submitted.from.clone(),
             to: submitted.to.clone(),
@@ -781,7 +806,7 @@ pub async fn clear_secret(
     }
     if is_htmx(&headers) {
         // The state after the clear is known without reading the store again.
-        let now_empty = SecretControl::new(which, "not set");
+        let now_empty = SecretControl::new(which, "not set", false);
         return render(&SecretTemplate { sc: &now_empty });
     }
     Redirect::to(&format!("/notifications?saved=cleared-{field}")).into_response()
