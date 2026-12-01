@@ -434,6 +434,26 @@ async fn target_page_polls_the_state_fragment_only() {
 }
 
 #[tokio::test]
+async fn htmx_state_poll_of_a_deleted_target_redirects_to_the_overview() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let mut req = get_with_cookie("/targets/999/fragments/state", &cookie);
+    req.headers_mut()
+        .insert("hx-request", "true".parse().unwrap());
+    let resp = send(&h.app, req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(header_str(&resp, "hx-redirect"), "/");
+    // A plain request gets no such header.
+    let resp = send(
+        &h.app,
+        get_with_cookie("/targets/999/fragments/state", &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(resp.headers().get("hx-redirect").is_none());
+}
+
+#[tokio::test]
 async fn state_fragment_of_an_unknown_target_is_404() {
     let h = harness();
     let (cookie, _) = session_for(&h);

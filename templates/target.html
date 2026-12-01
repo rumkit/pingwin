@@ -6,7 +6,7 @@
 
 <div class="toolbar">
   {% if state.card.enabled %}
-  <form method="post" action="/targets/{{ id }}/check-now" hx-post="/targets/{{ id }}/check-now?from=target" hx-target="#target-state" hx-swap="innerHTML" class="inline">
+  <form method="post" action="/targets/{{ id }}/check-now" hx-post="/targets/{{ id }}/check-now?from=target" hx-target="#target-state" hx-swap="innerHTML" hx-sync="#target-state:replace" class="inline">
     <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
     <button type="submit">Check now</button>
   </form>

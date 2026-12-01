@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::Deserialize;
 
@@ -26,7 +27,7 @@ use super::SharedState;
 use super::chart::{self, Bucket};
 use super::labels::{rtt_text, state_class, state_label, trigger_label};
 use super::overview::{TargetCard, card};
-use super::pages::{Layout, render, store_error, target_not_found};
+use super::pages::{Layout, render, store_error, target_gone, target_not_found};
 use super::session::Session;
 use super::timefmt::TimeFmt;
 use super::timeline::{self, StateChange, TimelineRow};
@@ -348,12 +349,14 @@ struct StateTemplate {
 pub async fn state_fragment(
     State(state): State<SharedState>,
     Extension(session): Extension<Session>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    let htmx = super::auth::is_htmx(&headers);
     let Ok(id) = id.parse::<u32>() else {
-        return target_not_found(Layout::logged_in(&session, "overview"));
+        return target_gone(Layout::logged_in(&session, "overview"), htmx);
     };
-    state_fragment_response(&state, &session, id, None).await
+    state_fragment_response(&state, &session, id, htmx, None).await
 }
 
 /// The state fragment for `id` (404 page if it does not exist), with an optional
@@ -362,11 +365,12 @@ pub async fn state_fragment_response(
     state: &SharedState,
     session: &Session,
     id: u32,
+    htmx: bool,
     notice: Option<String>,
 ) -> Response {
     let t = match state.store.target_overview(id).await {
         Ok(Some(t)) => t,
-        Ok(None) => return target_not_found(Layout::logged_in(session, "overview")),
+        Ok(None) => return target_gone(Layout::logged_in(session, "overview"), htmx),
         Err(e) => return store_error(&e),
     };
     let fmt = TimeFmt::load(&state.store).await;

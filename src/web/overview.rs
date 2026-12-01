@@ -245,13 +245,21 @@ async fn after_check(
     }
 }
 
+/// Where a "Check now" was clicked, besides the overview.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckNowFrom {
+    Target,
+}
+
 /// Query of `POST /targets/{id}/check-now`.
 #[derive(Debug, Deserialize)]
 pub struct CheckNowQuery {
     /// `from=target`: the button on the target page. Its htmx request gets the
     /// target's state fragment instead of the overview fragment. A query flag (not a
     /// separate route) keeps one handler, one CSRF/session path and one test setup.
-    from: Option<String>,
+    /// Any other value is rejected with a 400; absent means the overview.
+    from: Option<CheckNowFrom>,
 }
 
 /// `POST /targets/{id}/check-now`: start a manual check of one target. It does not
@@ -271,8 +279,9 @@ pub async fn check_now(
         None => None,
     };
     let notice = check_now_notice(result);
-    if query.from.as_deref() == Some("target") && super::auth::is_htmx(&headers) {
-        return super::target::state_fragment_response(&state, &session, id, Some(notice)).await;
+    if query.from == Some(CheckNowFrom::Target) && super::auth::is_htmx(&headers) {
+        return super::target::state_fragment_response(&state, &session, id, true, Some(notice))
+            .await;
     }
     after_check(&state, &session, &headers, notice, format!("/targets/{id}")).await
 }
