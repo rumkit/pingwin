@@ -26,7 +26,7 @@ use serde::Deserialize;
 use super::SharedState;
 use super::chart::{self, Bucket};
 use super::labels::{rtt_text, state_class, state_label, trigger_label};
-use super::overview::{TargetCard, card};
+use super::overview::{NOT_CHECKED, NOT_CHECKED_WHY, TargetCard, card, skipped_in_last_run};
 use super::pages::{Layout, render, store_error, target_gone, target_not_found};
 use super::session::Session;
 use super::timefmt::TimeFmt;
@@ -303,16 +303,27 @@ pub struct StateView {
     pub notice: Option<String>,
 }
 
-fn current_states(subjects: &[(SubjectKind, SubjectV1)], fmt: &TimeFmt) -> Vec<CurrentState> {
-    subjects
+fn current_states(t: &TargetOverview, fmt: &TimeFmt) -> Vec<CurrentState> {
+    t.subjects
         .iter()
         .map(|(kind, s)| {
             let state = SubjectState::from_code(s.state);
+            let since = fmt.datetime(s.state_since_ms);
+            if skipped_in_last_run(t, *kind) {
+                // The stale state stays visible as text, but not as the headline.
+                return CurrentState {
+                    name: kind.label(),
+                    text: NOT_CHECKED,
+                    class: state_class(SubjectState::Unchecked),
+                    since: format!("last state {} since {since}", state_label(state)),
+                    reason: Some(NOT_CHECKED_WHY),
+                };
+            }
             CurrentState {
                 name: kind.label(),
                 text: state_label(state),
                 class: state_class(state),
-                since: fmt.datetime(s.state_since_ms),
+                since: format!("since {since}"),
                 reason: s.last_reason.map(|c| FailureReason::from_code(c).label()),
             }
         })
@@ -331,7 +342,7 @@ async fn state_view(
         .as_ref()
         .map(|s| s.next_runs().borrow().clone());
     StateView {
-        current: current_states(&t.subjects, fmt),
+        current: current_states(t, fmt),
         card: card(t, next_runs.as_ref(), fmt),
         notice,
     }
