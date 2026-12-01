@@ -4,6 +4,8 @@
 //! (`subject`, `from_state`, `to_state`, `reason`), so the timeline can filter and
 //! colour them without parsing text.
 
+use std::ops::Bound;
+
 use redb::{ReadableDatabase, ReadableTable, Table};
 
 use super::codes::{EventKind, FailureReason, SubjectKind, SubjectState};
@@ -138,6 +140,44 @@ impl Store {
             for item in table.range(time_range(from_ms, to_ms))?.rev().take(limit) {
                 let (key, row) = item?;
                 out.push(entry(key.value(), row.value()));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// One page of the event log for the events page: events strictly before the
+    /// key `before` (`None` = from the newest), **newest first**, at most `limit`,
+    /// optionally only those of one target and/or one kind.
+    ///
+    /// Like [`Store::events_for_target`] this is a filtered scan of the time-keyed
+    /// table, which is fine at this scale.
+    pub async fn events_newest_first(
+        &self,
+        before: Option<(i64, u32)>,
+        target_id: Option<u32>,
+        kind: Option<EventKind>,
+        limit: usize,
+    ) -> Result<Vec<EventEntry>, StoreError> {
+        self.run(move |db| {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(EVENTS_V1)?;
+            let end = match before {
+                Some((time_ms, seq)) => Bound::Excluded(EventKeyV1 { time_ms, seq }),
+                None => Bound::Unbounded,
+            };
+            let mut out = Vec::new();
+            for item in table.range((Bound::Unbounded, end))?.rev() {
+                if out.len() >= limit {
+                    break;
+                }
+                let (key, row) = item?;
+                let row = row.value();
+                let wanted = target_id.is_none_or(|id| row.target_id == Some(id))
+                    && kind.is_none_or(|k| EventKind::from_code(row.kind) == k);
+                if wanted {
+                    out.push(entry(key.value(), row));
+                }
             }
             Ok(out)
         })

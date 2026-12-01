@@ -613,9 +613,9 @@ async fn events_of_a_deleted_target_are_still_listed() {
 }
 
 #[tokio::test]
-async fn type_filter_reaches_every_match_when_a_read_is_a_bit_over_a_batch() {
-    // 250 events, every 5th a channel outage: the first read (200 + slack rows)
-    // returns all 250, more than one batch, so the rest must not be dropped.
+async fn type_filter_reaches_every_match_in_a_long_log() {
+    // 250 events, every 5th a channel outage: the filtered scan has to walk the
+    // whole log to fill the page, and must not drop any match on the way.
     let h = harness();
     let (cookie, _) = session_for(&h);
     for i in 0..250i64 {
