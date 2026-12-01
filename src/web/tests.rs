@@ -23,6 +23,7 @@ use crate::config::{self, Config, Secret};
 use crate::store::Store;
 
 mod dashboard;
+mod notifications;
 mod write;
 
 const PASSWORD: &str = "correct horse battery";
@@ -714,6 +715,14 @@ async fn post_to_every_route_is_never_a_success() {
         "/events",
         "/settings",
         "/notifications",
+        "/notifications/telegram",
+        "/notifications/smtp",
+        "/notifications/telegram/test",
+        "/notifications/telegram/chats",
+        "/notifications/smtp/test",
+        "/notifications/smtp/failover-test",
+        "/notifications/queue/retry",
+        "/notifications/queue/1/discard",
         "/logout",
         "/health",
         "/assets/pingwin.js",

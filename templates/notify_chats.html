@@ -1,0 +1,14 @@
+{% if let Some(e) = c.error %}
+<p class="banner warn" role="status">Could not read the bot's updates: {{ e }}</p>
+{% else if c.chats.is_empty() %}
+<p class="banner info" role="status">No chats found. Send <code>/start</code> to your bot (or add it to the group), then press the button again. Telegram keeps updates for 24 hours.</p>
+{% else %}
+<ul class="chats">
+  {% for chat in c.chats %}
+  <li>
+    <button type="button" class="secondary small" data-fill="#tg-chat" data-value="{{ chat.id }}">Use {{ chat.id }}</button>
+    {{ chat.title }} <span class="muted">({{ chat.kind }})</span>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}

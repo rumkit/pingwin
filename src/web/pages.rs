@@ -1,12 +1,11 @@
-//! Shared page plumbing: the layout data, template rendering, error pages and the
-//! placeholder pages. The real pages live in `overview`, `target`, `events`,
-//! `target_form` and `settings`.
+//! Shared page plumbing: the layout data, template rendering and error pages. The
+//! real pages live in `overview`, `target`, `events`, `target_form`, `settings` and
+//! `notifications`.
 //! Each page is an askama template struct; the HTML is in `templates/`. Templates
 //! are compiled into the binary and checked at build time (a typo in a field name
 //! is a compile error).
 
 use askama::Template;
-use axum::Extension;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 
@@ -47,13 +46,6 @@ struct LoginTemplate {
     /// Pre-login CSRF token for the hidden field.
     form_token: String,
     error: Option<String>,
-}
-
-#[derive(Template)]
-#[template(path = "coming_soon.html")]
-struct ComingSoonTemplate {
-    layout: Layout,
-    section: &'static str,
 }
 
 #[derive(Template)]
@@ -126,15 +118,4 @@ pub async fn not_found() -> Response {
         "Not found",
         "There is nothing at this address.",
     )
-}
-
-fn coming_soon(session: &Session, section: &'static str) -> Response {
-    render(&ComingSoonTemplate {
-        layout: Layout::logged_in(session, section),
-        section,
-    })
-}
-
-pub async fn notifications(Extension(session): Extension<Session>) -> Response {
-    coming_soon(&session, "notifications")
 }

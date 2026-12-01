@@ -534,19 +534,6 @@ async fn test_failover_sends_email_with_note_only() {
 }
 
 #[tokio::test]
-async fn saved_secret_fills_an_empty_form_field() {
-    let fx = fixture(true, true).await;
-    let mut form = tg_config(true);
-    form.bot_token = None;
-    let merged = fx.notifier.merge_saved_telegram(form).await;
-    assert_eq!(merged.bot_token.unwrap().expose(), TOKEN);
-    let mut form = smtp_config(true, 25);
-    form.password = None;
-    let merged = fx.notifier.merge_saved_smtp(form).await;
-    assert_eq!(merged.password.unwrap().expose(), SMTP_PASSWORD);
-}
-
-#[tokio::test]
 async fn wrong_encryption_key_does_not_lose_the_alert() {
     let fx = fixture(true, true).await;
     // Same database, different key: secrets cannot be decrypted.

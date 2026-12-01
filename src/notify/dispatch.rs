@@ -286,6 +286,7 @@ pub struct ChannelView {
 
 impl ChannelView {
     /// Enabled and working as far as we know.
+    #[cfg(test)]
     pub fn is_healthy(&self) -> bool {
         self.enabled && !self.is_failing()
     }
@@ -305,6 +306,7 @@ pub struct NotifyStatus {
 }
 
 /// One row of the queue / history list.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEntry {
     pub id: u64,
@@ -380,6 +382,7 @@ impl Notifier {
         Self::build(store, encryption_key, Arc::new(SystemClock))
     }
 
+    #[cfg(test)]
     pub fn with_clock(
         store: Store,
         encryption_key: Secret<[u8; 32]>,
@@ -408,6 +411,7 @@ impl Notifier {
 
     /// Change a setting of a freshly built notifier. The `with_*` methods below are
     /// for tests and must be called before the notifier is cloned or shared.
+    #[cfg(test)]
     fn tweak(mut self, change: impl FnOnce(&mut Inner)) -> Self {
         match Arc::get_mut(&mut self.inner) {
             Some(inner) => change(inner),
@@ -417,6 +421,7 @@ impl Notifier {
     }
 
     /// Point the Telegram client at another server (tests).
+    #[cfg(test)]
     pub fn with_telegram_base_url(self, base_url: &str, retry_delay: Duration) -> Self {
         self.tweak(|i| {
             i.telegram_base_url = base_url.to_owned();
@@ -425,11 +430,13 @@ impl Notifier {
     }
 
     /// Change the pause between messages of a backlog flush (tests use zero).
+    #[cfg(test)]
     pub fn with_flush_pace(self, pace: Duration) -> Self {
         self.tweak(|i| i.flush_pace = pace)
     }
 
     /// Change the overall time limit of one email send (tests).
+    #[cfg(test)]
     pub fn with_smtp_timeout(self, timeout: Duration) -> Self {
         self.tweak(|i| i.smtp_timeout = timeout)
     }
@@ -486,14 +493,6 @@ impl Notifier {
         let row = new_row(&text, change.at_ms, tg_enabled, email_enabled);
         self.store().insert_notification(row).await?;
         Ok(())
-    }
-
-    /// Send an already rendered text through the failover logic, stamped with the
-    /// current time (shown as "originally" if the message is delayed). Returns the
-    /// queue id.
-    pub async fn send_text(&self, text: &str) -> Result<u64, NotifyError> {
-        let _guard = self.inner.lock.lock().await;
-        self.deliver_new(None, text, self.now()).await
     }
 
     /// Whether a channel is enabled. When its settings cannot be decrypted we read
@@ -974,6 +973,7 @@ impl Notifier {
     // ------------------------------------------------------- queue operations
 
     /// Newest notifications first, any status (the dashboard filters for open ones).
+    #[cfg(test)]
     pub async fn queue(&self, limit: usize) -> Result<Vec<QueueEntry>, NotifyError> {
         Ok(self
             .store()
@@ -1076,8 +1076,8 @@ impl Notifier {
     /// configuration. Bypasses failover, the queue and the health state; the result
     /// is logged as a `TestMessage` event. The `enabled` flag is ignored.
     ///
-    /// A form that leaves a secret field empty ("keep the saved one") should be
-    /// passed through [`Notifier::merge_saved_telegram`] / [`Notifier::merge_saved_smtp`] first.
+    /// The caller fills empty secret fields from the saved settings first (see
+    /// `web::notifications`).
     pub async fn send_test(&self, channel: TestChannel) -> TestOutcome {
         let started = Instant::now();
         let tz = load_display_tz(self.store()).await;
@@ -1145,24 +1145,22 @@ impl Notifier {
         client.recent_chats().await.map_err(|e| e.to_string())
     }
 
-    /// Fill a form's empty bot token with the saved one (secrets are write-only in the UI).
-    pub async fn merge_saved_telegram(&self, mut form: TelegramConfig) -> TelegramConfig {
-        if form.bot_token.is_none()
-            && let Ok(saved) = self.telegram_config().await
-        {
-            form.bot_token = saved.bot_token;
-        }
-        form
+    /// Store the Telegram settings (the secrets are encrypted on the way). The notifier
+    /// reads its configuration from the store for every send, so a save takes effect
+    /// at once, no restart.
+    pub async fn save_telegram(&self, cfg: &TelegramConfig) -> Result<(), NotifyError> {
+        // Under the notifier lock, so a send or retry never reads a config while it
+        // is being replaced (the write itself is one transaction as well).
+        let _guard = self.inner.lock.lock().await;
+        config::save_telegram(self.store(), &self.inner.key, cfg).await?;
+        Ok(())
     }
 
-    /// Fill a form's empty SMTP password with the saved one.
-    pub async fn merge_saved_smtp(&self, mut form: SmtpConfig) -> SmtpConfig {
-        if form.password.is_none()
-            && let Ok(saved) = self.smtp_config().await
-        {
-            form.password = saved.password;
-        }
-        form
+    /// Store the email settings (the password is encrypted on the way).
+    pub async fn save_smtp(&self, cfg: &SmtpConfig) -> Result<(), NotifyError> {
+        let _guard = self.inner.lock.lock().await;
+        config::save_smtp(self.store(), &self.inner.key, cfg).await?;
+        Ok(())
     }
 
     async fn log_test(&self, channel: &str, outcome: &TestOutcome) {
@@ -1234,13 +1232,13 @@ impl Notifier {
 
     /// Loaded config, or the error text if stored settings cannot be read (for
     /// example after a key change). Never contains secrets.
-    pub(super) async fn telegram_config(&self) -> Result<TelegramConfig, String> {
+    pub async fn telegram_config(&self) -> Result<TelegramConfig, String> {
         load_telegram(self.store(), &self.inner.key)
             .await
             .map_err(|e| format!("cannot read Telegram settings: {e}"))
     }
 
-    async fn smtp_config(&self) -> Result<SmtpConfig, String> {
+    pub async fn smtp_config(&self) -> Result<SmtpConfig, String> {
         config::load_smtp(self.store(), &self.inner.key)
             .await
             .map_err(|e| format!("cannot read email settings: {e}"))

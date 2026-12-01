@@ -50,12 +50,6 @@ if [ "$bytes" -lt $((30 * 1000 * 1000)) ]; then pass "size $bytes bytes"; else f
 echo "== 4. serve: healthy, idle memory under 50 MB, fast stop"
 docker volume create "$VOL" >/dev/null
 docker volume create "$KEYVOL" >/dev/null
-i=1
-for ip in "$PROBE_IP" 8.8.8.8 9.9.9.9; do
-  docker run --rm -v "$VOL:/data" "${hardened[@]}" "$IMAGE" target add --name "t$i" --host "$ip" >/dev/null || fail "target add $ip"
-  i=$((i + 1))
-done
-docker run --rm -v "$VOL:/data" "${hardened[@]}" "$IMAGE" target list
 docker run -d --name "$NAME" -v "$VOL:/data" -v "$KEYVOL:/keys" -p 127.0.0.1:18080:8080 "${hardened[@]}" \
   --sysctl "$SYSCTL" --health-interval 5s --health-start-period 5s \
   -e PINGWIN_PASSWORD=acceptance-password -e PINGWIN_KEY_FILE=/keys/encryption.key \
@@ -68,6 +62,25 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 if [ "$health" = healthy ]; then pass "healthcheck is healthy"; else fail "healthcheck is $health"; docker logs "$NAME" 2>&1 | tail -20; fi
+
+# Targets are added through the dashboard like a user would (there is no CLI for it):
+# log in (the login form carries a CSRF token), read the session's token from the page,
+# then POST the add-target form with it in the X-CSRF-Token header.
+BASE=http://127.0.0.1:18080
+JAR=$(mktemp)
+form_token=$(curl -s -c "$JAR" "$BASE/login" | sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' | head -1)
+curl -s -o /dev/null -b "$JAR" -c "$JAR" --data-urlencode "password=acceptance-password" \
+  --data-urlencode "csrf_token=$form_token" "$BASE/login"
+csrf=$(curl -s -b "$JAR" "$BASE/" | sed -n 's/.*name="csrf-token" content="\([^"]*\)".*/\1/p' | head -1)
+i=1
+for ip in "$PROBE_IP" 8.8.8.8 9.9.9.9; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -H "X-CSRF-Token: $csrf" \
+    --data-urlencode "name=t$i" --data-urlencode "host=$ip" --data-urlencode enabled=on \
+    --data-urlencode interval_minutes=60 "$BASE/targets/new")
+  if [ "$code" = 303 ]; then pass "target t$i ($ip) added through the dashboard"; else fail "adding target $ip gave HTTP $code"; fi
+  i=$((i + 1))
+done
+rm -f "$JAR"
 
 # First start: the key file is generated in the /keys volume, which must be writable
 # for the non-root user (the image pre-creates /keys owned by 10001).

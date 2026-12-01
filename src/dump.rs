@@ -3,7 +3,7 @@
 //! The redb file cannot be opened by other tools, and not at all while `serve` runs
 //! (redb locks it), so this opens the database directly like the other admin
 //! commands: **`serve` must be stopped**. Opening goes through
-//! [`admin::open_store`], which turns a locked file into the "database in use,
+//! [`admin::open_existing_store_in`], which turns a locked file into the "database in use,
 //! stop `serve` first" message.
 //!
 //! Files written into the output directory (created if missing). **Existing files

@@ -7,7 +7,8 @@
 //! - `rate_limit`: failed-login limiter
 //! - `pages`: shared page plumbing (askama templates live in `templates/`)
 //! - `overview`, `target`, `events`: the read-only pages; `target_form`, `settings`:
-//!   the pages that change data; `csv_export`: the CSV download
+//!   the pages that change data; `notifications`: channel setup, tests and the
+//!   queue; `csv_export`: the CSV download
 //! - `assets`: CSS/JS embedded in the binary
 //!
 //! Only `/health`, `/login` and `/assets/*` are reachable without a session.
@@ -19,6 +20,7 @@ mod csrf;
 mod csv_export;
 mod events;
 mod labels;
+mod notifications;
 mod overview;
 mod pages;
 mod rate_limit;
@@ -186,7 +188,33 @@ pub fn router(state: SharedState) -> Router {
         .route("/targets/{id}/export.csv", get(csv_export::export))
         .route("/events", get(events::page))
         .route("/settings", get(settings::page).post(settings::save))
-        .route("/notifications", get(pages::notifications))
+        .route("/notifications", get(notifications::page))
+        .route(
+            "/notifications/telegram",
+            post(notifications::save_telegram),
+        )
+        .route("/notifications/smtp", post(notifications::save_smtp))
+        .route(
+            "/notifications/telegram/test",
+            post(notifications::test_telegram),
+        )
+        .route(
+            "/notifications/telegram/chats",
+            post(notifications::detect_chats),
+        )
+        .route("/notifications/smtp/test", post(notifications::test_smtp))
+        .route(
+            "/notifications/smtp/failover-test",
+            post(notifications::test_failover),
+        )
+        .route(
+            "/notifications/queue/retry",
+            post(notifications::retry_queue),
+        )
+        .route(
+            "/notifications/queue/{id}/discard",
+            post(notifications::discard),
+        )
         .route("/logout", post(auth::logout))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

@@ -103,6 +103,7 @@ impl Store {
     }
 
     /// The newest `limit` notifications, newest first (for the dashboard list).
+    #[cfg(test)]
     pub async fn recent_notifications(
         &self,
         limit: usize,
