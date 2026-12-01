@@ -5,14 +5,14 @@
 //! The database file lives in a Docker volume and ends up in backups, in `pingwin dump`
 //! exports and in the `.bak-vN` copies made before migrations. Whoever gets a copy of
 //! the file should not automatically get the Telegram bot token or the mail password.
-//! The key (`PINGWIN_ENCRYPTION_KEY`) is only ever in the environment, never in the
-//! database, so the file alone is useless for reading secrets.
+//! The key lives in a separate key file (`PINGWIN_KEY_FILE`, see `keyfile.rs`), never in
+//! the database, so the database file alone is useless for reading secrets.
 //!
 //! # Scheme
 //!
 //! - Cipher: XChaCha20-Poly1305 (an AEAD: it encrypts *and* authenticates, so a wrong
 //!   key or a modified value is detected instead of producing garbage).
-//! - Key: the 32 bytes from `PINGWIN_ENCRYPTION_KEY`.
+//! - Key: the 32 bytes from the key file.
 //! - Nonce: 24 random bytes per value, from the OS random number generator. XChaCha's
 //!   nonce is long enough that random nonces never realistically collide, so there is
 //!   no counter to store or get wrong.
@@ -52,8 +52,9 @@ pub enum CryptoError {
     /// Wrong key, a value that was modified, or a value stored under another name.
     /// The cipher cannot tell these apart, and neither can we.
     #[error(
-        "cannot decrypt the stored secret: PINGWIN_ENCRYPTION_KEY does not match the key it \
-         was encrypted with (or the stored value is damaged). Enter the secret again to replace it"
+        "cannot decrypt the stored secret: the encryption key does not match the key it \
+         was encrypted with (or the stored value is damaged). Restore the original key file, \
+         or run `pingwin reset-secrets` and enter the secrets again"
     )]
     WrongKey,
     #[error("decrypted secret is not valid UTF-8")]
@@ -161,7 +162,7 @@ mod tests {
         let stored = encrypt(&key(1), "n", "secret").unwrap();
         let err = decrypt(&key(2), "n", &stored).unwrap_err();
         assert!(matches!(err, CryptoError::WrongKey));
-        assert!(err.to_string().contains("PINGWIN_ENCRYPTION_KEY"));
+        assert!(err.to_string().contains("encryption key"));
     }
 
     #[test]

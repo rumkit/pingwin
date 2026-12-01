@@ -215,7 +215,7 @@ impl Notifier {
     pub fn spawn_background<S: SummarySource>(&self, source: S) -> tokio::task::JoinHandle<()> {
         let notifier = self.clone();
         tokio::spawn(async move {
-            // Right at startup: a wrong PINGWIN_ENCRYPTION_KEY should be in the log.
+            // Right at startup: a wrong key should be in the log.
             notifier.check_settings().await;
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             loop {

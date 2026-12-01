@@ -25,14 +25,14 @@
 
 use std::io::{BufRead, IsTerminal};
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::config::{
     self, SmtpConfig, TelegramConfig, TlsMode, load_smtp, load_telegram, save_smtp, save_telegram,
 };
 use super::dispatch::{Notifier, TestChannel};
-use crate::config::{Secret, decode_key};
+use crate::config::Secret;
 use crate::store::Store;
 
 #[derive(Debug, Args)]
@@ -350,13 +350,13 @@ fn iso(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms).map_or_else(|_| ms.to_string(), |t| t.to_string())
 }
 
-/// Open the database in `PINGWIN_DATA_DIR` and read `PINGWIN_ENCRYPTION_KEY`.
-/// Only these two variables are needed, not the password hash or session secret.
+/// Open the database in `PINGWIN_DATA_DIR` and get the encryption key from
+/// `PINGWIN_KEY_FILE`, with the same rules as `serve` (see `keyfile`): a missing key
+/// is created only while the database holds no encrypted secrets.
 async fn open() -> anyhow::Result<(Store, Secret<[u8; 32]>)> {
-    let key = std::env::var(crate::config::ENCRYPTION_KEY)
-        .with_context(|| format!("{} is required but not set", crate::config::ENCRYPTION_KEY))?;
-    let key = Secret::new(decode_key(&key)?);
     let store = crate::admin::open_store(false).await?;
+    let path = crate::config::key_file_from_lookup(|name| std::env::var(name).ok());
+    let key = crate::keyfile::load_or_create(&store, &path).await?;
     Ok((store, key))
 }
 

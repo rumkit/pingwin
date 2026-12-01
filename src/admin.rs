@@ -124,6 +124,30 @@ pub async fn open_existing_store_in(dir: PathBuf) -> anyhow::Result<Store> {
         .with_context(|| format!("cannot open the database in {}", dir.display()))
 }
 
+/// `pingwin reset-secrets`: delete the encrypted values (bot token, SMTP password, proxy
+/// URL) from the database, keeping every other channel setting.
+///
+/// This never decrypts anything, so it works without a valid key file; that is the
+/// whole point, it is the way out when the key is lost. It is a command and not an
+/// environment flag on purpose: a flag would stay set and wipe the secrets again on
+/// every later start. The key file is not touched.
+pub async fn reset_secrets() -> anyhow::Result<()> {
+    let store = open_existing_store_in(data_dir()).await?;
+    let cleared = crate::notify::config::clear_secrets(&store).await?;
+    if cleared.is_empty() {
+        println!("No encrypted values were stored; nothing to reset.");
+    } else {
+        println!("Cleared the encrypted values of:");
+        for name in cleared {
+            println!("  {name}");
+        }
+        println!(
+            "Other settings were kept. Start pingwin again (a new key file is created if              the old one is missing) and enter the secrets again."
+        );
+    }
+    Ok(())
+}
+
 /// `pingwin target ...`
 pub async fn target(command: TargetCommand) -> anyhow::Result<()> {
     match command {

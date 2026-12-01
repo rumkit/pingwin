@@ -1,60 +1,15 @@
 //! Helper subcommands that do not need the full configuration:
-//! `hash-password`, `gen-key`, `healthcheck` and `probe`.
+//! `healthcheck` and `probe`.
 
-use std::io::{BufRead, IsTerminal};
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use argon2::Argon2;
-use argon2::password_hash::PasswordHasher;
-use base64::prelude::*;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::probe::https::parse_status_line;
 use crate::probe::{self, CheckSpec, HttpsSpec, ProbeResult, ServiceTimeout};
-
-/// `pingwin hash-password`: read a password and print its argon2id PHC hash.
-///
-/// On a terminal the password is read twice without echo. Otherwise (e.g.
-/// `echo secret | pingwin hash-password`) one line is read from stdin.
-pub fn hash_password() -> anyhow::Result<()> {
-    let password = if std::io::stdin().is_terminal() {
-        let first = rpassword::prompt_password("Password: ")?;
-        let second = rpassword::prompt_password("Repeat password: ")?;
-        if first != second {
-            bail!("passwords do not match");
-        }
-        first
-    } else {
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        line.trim_end_matches(['\r', '\n']).to_owned()
-    };
-    if password.is_empty() {
-        bail!("empty password");
-    }
-    println!("{}", hash(&password)?);
-    Ok(())
-}
-
-/// argon2id with the crate's default parameters and a random salt from the OS RNG.
-fn hash(password: &str) -> anyhow::Result<String> {
-    let hash = Argon2::default()
-        .hash_password(password.as_bytes())
-        .map_err(|e| anyhow::anyhow!("hashing failed: {e}"))?;
-    Ok(hash.to_string())
-}
-
-/// `pingwin gen-key`: print 32 random bytes from the OS RNG, base64-encoded.
-pub fn gen_key() -> anyhow::Result<()> {
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key)
-        .map_err(|e| anyhow::anyhow!("OS random number generator failed: {e}"))?;
-    println!("{}", BASE64_STANDARD.encode(key));
-    Ok(())
-}
 
 /// Total time budget for the healthcheck (connect + request + response).
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -186,27 +141,6 @@ fn format_report(results: &[ProbeResult]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use argon2::PasswordVerifier;
-    use argon2::password_hash::phc::PasswordHash;
-
-    #[test]
-    fn hash_verifies_and_is_argon2id() {
-        let h = hash("hunter42").unwrap();
-        assert!(h.starts_with("$argon2id$"));
-        let parsed = PasswordHash::new(&h).unwrap();
-        assert!(
-            Argon2::default()
-                .verify_password(b"hunter42", &parsed)
-                .is_ok()
-        );
-        assert!(
-            Argon2::default()
-                .verify_password(b"wrong", &parsed)
-                .is_err()
-        );
-        // Two hashes of the same password differ (random salt).
-        assert_ne!(h, hash("hunter42").unwrap());
-    }
 
     #[test]
     fn probe_report_format() {

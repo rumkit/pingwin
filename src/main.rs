@@ -10,6 +10,7 @@ mod crypto;
 mod dump;
 #[allow(dead_code, reason = "the web route wraps it in the web milestone")]
 mod export;
+mod keyfile;
 mod logging;
 // The wired parts are used by `serve`; the rest of the notifier API (queue view, test
 // sends, settings forms) is for the dashboard (milestone 6).
@@ -50,10 +51,6 @@ struct Cli {
 enum Command {
     /// Run the monitor and web dashboard (default).
     Serve,
-    /// Read a password and print its argon2 hash for PINGWIN_PASSWORD_HASH.
-    HashPassword,
-    /// Print a random 32-byte base64 key for PINGWIN_ENCRYPTION_KEY.
-    GenKey,
     /// Exit 0 if the local web server responds (used by Docker HEALTHCHECK).
     Healthcheck,
     /// Probe a host once (ping, optionally SSH/HTTPS) and print a report.
@@ -71,6 +68,12 @@ enum Command {
     /// Opens the database directly, so `serve` must be stopped.
     #[command(subcommand)]
     Target(admin::TargetCommand),
+    /// Delete the stored Telegram token, SMTP password and proxy URL.
+    ///
+    /// Use it when the encryption key file is lost: `serve` refuses to start until the
+    /// key is restored or the secrets are reset. Other settings are kept. Needs no key.
+    /// Opens the database directly, so `serve` must be stopped.
+    ResetSecrets,
     /// Show the recent checks of a target (temporary; `serve` must be stopped).
     History(admin::HistoryArgs),
     /// Write targets, probe results, events and notifications to CSV files.
@@ -84,8 +87,6 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve().await,
-        Command::HashPassword => commands::hash_password(),
-        Command::GenKey => commands::gen_key(),
         Command::Healthcheck => {
             let listen = config::listen_from_lookup(|name| std::env::var(name).ok())?;
             let result = commands::healthcheck(config::local_connect_addr(listen)).await;
@@ -98,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Target(command) => admin::target(command).await,
         Command::History(args) => admin::history(args).await,
+        Command::ResetSecrets => admin::reset_secrets().await,
         Command::Dump(args) => dump::run(args).await,
         Command::Probe(args) => {
             if !commands::probe(args).await? {
@@ -133,13 +135,18 @@ async fn serve() -> anyhow::Result<()> {
 
 /// Everything `serve` does after the logger is installed.
 async fn run_server() -> anyhow::Result<()> {
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
+    // Hash the password now and drop the plain text: from here on only the hash
+    // exists. argon2 is CPU heavy, so it runs on the blocking pool.
+    let password = config.take_password();
+    let password_hash =
+        tokio::task::spawn_blocking(move || web::hash_password(password.expose())).await??;
     // Only non-secret fields are logged here; secrets are `Secret<_>` anyway.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         listen = %config.listen,
         data_dir = %config.data_dir.display(),
-        cookie_secure = config.cookie_secure,
+        allow_http = config.allow_http,
         "starting pingwin"
     );
 
@@ -169,9 +176,19 @@ async fn run_server() -> anyhow::Result<()> {
         "database ready"
     );
 
+    // The two keys that are not configuration: the session signing secret (in the
+    // database, created on first start) and the encryption key (in the key file).
+    // Opening the key file refuses to continue if stored secrets cannot be decrypted.
+    let session_secret = store.session_secret().await?;
+    let encryption_key = keyfile::load_or_create(&store, &config.key_file).await?;
+    let auth = web::AuthSecrets {
+        password_hash,
+        session_secret,
+    };
+
     // Notifications: the notifier, its background task (queue retries and the daily
     // heartbeat) and the sink that feeds it from the scheduler (see `notify::wiring`).
-    let notifier = Notifier::new(store.clone(), config.encryption_key.clone());
+    let notifier = Notifier::new(store.clone(), encryption_key);
     let web_notifier = notifier.clone();
     let background = notifier.spawn_background(StoreSummary(store.clone()));
     let (sink, consumer) = NotifySink::start(notifier);
@@ -196,6 +213,7 @@ async fn run_server() -> anyhow::Result<()> {
 
     let served = web::serve(
         &config,
+        auth,
         store,
         scheduler_handle,
         web_notifier,
