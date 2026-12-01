@@ -49,14 +49,19 @@ async fn with_scheduler() -> (Harness, Scheduler) {
 }
 
 /// A POST with the CSRF token as a form field, like the HTML forms send it.
-fn post(cookie: &str, token: &str, path: &str, fields: &[(&str, &str)]) -> Request<Body> {
+pub(super) fn post(
+    cookie: &str,
+    token: &str,
+    path: &str,
+    fields: &[(&str, &str)],
+) -> Request<Body> {
     let mut all = fields.to_vec();
     all.push(("csrf_token", token));
     form_post(path, cookie, &all)
 }
 
 /// A POST the way htmx sends it: token in the header, `HX-Request` set.
-fn htmx_post(cookie: &str, token: &str, path: &str) -> Request<Body> {
+pub(super) fn htmx_post(cookie: &str, token: &str, path: &str) -> Request<Body> {
     let mut req = form_post(path, cookie, &[]);
     req.headers_mut()
         .insert("x-csrf-token", token.parse().unwrap());
@@ -76,7 +81,7 @@ fn valid_fields<'a>(name: &'a str, host: &'a str) -> Vec<(&'a str, &'a str)> {
     ]
 }
 
-fn location(resp: &Response<Body>) -> String {
+pub(super) fn location(resp: &Response<Body>) -> String {
     header_str(resp, "location").to_owned()
 }
 

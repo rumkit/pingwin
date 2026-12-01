@@ -7,3 +7,15 @@ document.addEventListener("htmx:configRequest", function (event) {
     event.detail.headers["X-CSRF-Token"] = meta.content;
   }
 });
+
+// "Detect chat ID" lists chats as buttons carrying data-fill (a CSS selector) and
+// data-value; clicking one copies the value into that input.
+document.addEventListener("click", function (event) {
+  var button = event.target.closest("button[data-fill]");
+  if (!button) return;
+  var input = document.querySelector(button.dataset.fill);
+  if (input) {
+    input.value = button.dataset.value;
+    input.focus();
+  }
+});

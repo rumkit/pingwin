@@ -1,0 +1,32 @@
+<section id="queue" class="card">
+  <h2>Queue</h2>
+  {% if let Some(n) = notice %}<p class="banner info" role="status">{{ n }}</p>{% endif %}
+  {% if rows.is_empty() %}
+  <p class="muted">Nothing is waiting for delivery.</p>
+  {% else %}
+  <p class="muted small">Messages not yet delivered on every channel, oldest first. Times are in {{ zone }}.</p>
+  <form method="post" action="/notifications/queue/retry" hx-post="/notifications/queue/retry" hx-target="#queue" hx-swap="outerHTML" class="inline">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="secondary small">Retry now</button>
+  </form>
+  <span class="hint">Retries all queued messages at once, ignoring the backoff.</span>
+  <ul class="events">
+    {% for r in rows %}
+    <li class="card event">
+      <div class="event-head">
+        <span class="nowrap">#{{ r.id }} &middot; {{ r.created }}</span>
+        <span class="tag">Telegram: {{ r.telegram }}</span>
+        <span class="tag">Email: {{ r.email }}</span>
+        <span class="muted small">attempts {{ r.attempts }}</span>
+      </div>
+      <p class="queued-text">{{ r.message }}</p>
+      {% if let Some(e) = r.last_error %}<p class="muted small">Last error: {{ e }}</p>{% endif %}
+      <form method="post" action="/notifications/queue/{{ r.id }}/discard" hx-post="/notifications/queue/{{ r.id }}/discard" hx-target="#queue" hx-swap="outerHTML" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary small">Discard</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>

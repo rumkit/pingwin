@@ -49,6 +49,7 @@ pub enum SmtpError {
 
 /// Send one plain-text email using `cfg`. The `enabled` flag is ignored: the caller
 /// decides whether the channel should be used (a "Send test" works while disabled).
+#[cfg(test)]
 pub async fn send_email(cfg: &SmtpConfig, subject: &str, body: &str) -> Result<(), SmtpError> {
     send_email_with_timeout(cfg, subject, body, SMTP_OVERALL_TIMEOUT).await
 }

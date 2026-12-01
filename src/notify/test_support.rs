@@ -90,10 +90,6 @@ impl FakeSmtp {
     pub fn auth_attempts(&self) -> usize {
         self.inner.lock().unwrap().auth_attempts
     }
-
-    pub fn connections(&self) -> usize {
-        self.inner.lock().unwrap().connections
-    }
 }
 
 async fn serve_connection(

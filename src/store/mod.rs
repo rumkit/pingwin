@@ -26,7 +26,6 @@ pub mod schema;
 pub mod settings;
 pub mod targets;
 
-pub use checks::ProbeEntry;
 pub use settings::Settings;
 pub use targets::Target;
 

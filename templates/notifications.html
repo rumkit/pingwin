@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Notifications - pingwin{% endblock %}
+{% block content %}
+<h1>Notifications</h1>
+{% if both_failing %}
+<div class="banner warn" role="alert">
+  <strong>Alerts cannot be delivered.</strong>
+  Both notification channels are failing, so you will not be told when a target goes down.
+  Messages are queued and sent when a channel recovers.
+</div>
+{% endif %}
+{% if let Some(f) = flash %}<p class="banner ok" role="status">{{ f }}</p>{% endif %}
+<p class="muted small">Telegram is the primary channel; email is the backup when Telegram fails. Secrets (bot token, proxy URL, SMTP password) are stored encrypted and are never shown again: leave a field empty to keep the stored value.</p>
+
+<section class="card" id="telegram">
+  <h2>Telegram</h2>
+  <p>
+    <span class="badge {{ tg_status.class }}">{{ tg_status.label }}</span>
+    {% if let Some(since) = tg_status.unreachable_since %}unreachable since {{ since }}{% endif %}
+  </p>
+  <ul class="summary">
+    <li>Last successful delivery: {{ tg_status.last_success }}</li>
+    {% if let Some(e) = tg_status.last_error %}<li>Last error: {{ e }}</li>{% endif %}
+    {% if let Some(e) = tg_status.config_error %}<li>Settings problem: {{ e }}</li>{% endif %}
+    <li>Queued messages: {{ tg_status.queued }}</li>
+  </ul>
+
+  <form method="post" action="/notifications/telegram" class="form">
+    <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+    <label class="check"><input type="checkbox" name="enabled" value="on"{% if tg.enabled %} checked{% endif %}> Enabled</label>
+
+    <label for="tg-token">Bot token (currently: {{ tg.token_state }})</label>
+    <input id="tg-token" name="bot_token" type="password" autocomplete="off" placeholder="{% if tg.token_state == "set" %}leave empty to keep the stored token{% else %}123456789:ABC...{% endif %}">
+    <label class="check"><input type="checkbox" name="clear_bot_token" value="on"> Clear the stored token</label>
+    <p class="hint">From @BotFather.</p>
+    {% if let Some(e) = tg.error("bot_token") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="tg-chat">Chat ID</label>
+    <input id="tg-chat" name="chat_id" type="text" value="{{ tg.chat_id }}" autocapitalize="none" spellcheck="false">
+    <p class="hint">A number such as <code>123456789</code> (negative for groups) or <code>@channelname</code>.</p>
+    {% if let Some(e) = tg.error("chat_id") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+    <div class="actions">
+      <button type="submit" class="secondary small" formaction="/notifications/telegram/chats" hx-post="/notifications/telegram/chats" hx-target="#tg-chats" hx-swap="innerHTML">Detect chat ID</button>
+    </div>
+    <div id="tg-chats" aria-live="polite">{% if let Some(c) = tg_chats %}{% include "notify_chats.html" %}{% endif %}</div>
+
+    <label for="tg-proxy">Proxy URL, optional (currently: {{ tg.proxy_state }})</label>
+    <input id="tg-proxy" name="proxy_url" type="password" autocomplete="off" placeholder="socks5h://host:1080" spellcheck="false">
+    <label class="check"><input type="checkbox" name="clear_proxy_url" value="on"> Clear the stored proxy</label>
+    <p class="hint">Schemes: socks5, socks5h, http, https. Empty and nothing stored means a direct connection (environment proxy variables are ignored).</p>
+    {% if let Some(e) = tg.error("proxy_url") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <div class="actions">
+      <button type="submit">Save Telegram settings</button>
+      <button type="submit" class="secondary" formaction="/notifications/telegram/test" hx-post="/notifications/telegram/test" hx-target="#tg-result" hx-swap="innerHTML">Send test</button>
+    </div>
+    <p class="hint">"Send test" uses the values in this form, saved or not.</p>
+    <div id="tg-result" aria-live="polite">{% if let Some(r) = tg_result %}{% include "notify_result.html" %}{% endif %}</div>
+  </form>
+</section>
+
+<section class="card" id="email">
+  <h2>Email (SMTP)</h2>
+  <p>
+    <span class="badge {{ smtp_status.class }}">{{ smtp_status.label }}</span>
+    {% if let Some(since) = smtp_status.unreachable_since %}unreachable since {{ since }}{% endif %}
+  </p>
+  <ul class="summary">
+    <li>Last successful delivery: {{ smtp_status.last_success }}</li>
+    {% if let Some(e) = smtp_status.last_error %}<li>Last error: {{ e }}</li>{% endif %}
+    {% if let Some(e) = smtp_status.config_error %}<li>Settings problem: {{ e }}</li>{% endif %}
+    <li>Queued messages: {{ smtp_status.queued }}</li>
+  </ul>
+
+  <form method="post" action="/notifications/smtp" class="form">
+    <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+    <label class="check"><input type="checkbox" name="enabled" value="on"{% if smtp.enabled %} checked{% endif %}> Enabled</label>
+
+    <label for="smtp-host">Host</label>
+    <input id="smtp-host" name="host" type="text" value="{{ smtp.host }}" autocapitalize="none" spellcheck="false">
+    {% if let Some(e) = smtp.error("host") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="smtp-tls">Connection security</label>
+    <select id="smtp-tls" name="tls">
+      <option value="implicit"{% if smtp.tls == "implicit" %} selected{% endif %}>Implicit TLS (usually port 465)</option>
+      <option value="starttls"{% if smtp.tls == "starttls" %} selected{% endif %}>STARTTLS (usually port 587)</option>
+      <option value="none"{% if smtp.tls == "none" %} selected{% endif %}>None (clear text; trusted LAN relay only)</option>
+    </select>
+    {% if let Some(e) = smtp.error("tls") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="smtp-port">Port</label>
+    <input id="smtp-port" name="port" type="number" inputmode="numeric" value="{{ smtp.port }}" min="1" max="65535">
+    {% if let Some(e) = smtp.error("port") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="smtp-user">Username</label>
+    <input id="smtp-user" name="username" type="text" value="{{ smtp.username }}" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <p class="hint">Empty means no authentication.</p>
+
+    <label for="smtp-pass">Password (currently: {{ smtp.password_state }})</label>
+    <input id="smtp-pass" name="password" type="password" autocomplete="new-password" placeholder="{% if smtp.password_state == "set" %}leave empty to keep the stored password{% endif %}">
+    <label class="check"><input type="checkbox" name="clear_password" value="on"> Clear the stored password</label>
+    {% if let Some(e) = smtp.error("password") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="smtp-from">From</label>
+    <input id="smtp-from" name="from" type="text" value="{{ smtp.from }}" autocapitalize="none" spellcheck="false">
+    {% if let Some(e) = smtp.error("from") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="smtp-to">To</label>
+    <input id="smtp-to" name="to" type="text" value="{{ smtp.to }}" autocapitalize="none" spellcheck="false">
+    {% if let Some(e) = smtp.error("to") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <div class="actions">
+      <button type="submit">Save email settings</button>
+      <button type="submit" class="secondary" formaction="/notifications/smtp/test" hx-post="/notifications/smtp/test" hx-target="#smtp-result" hx-swap="innerHTML">Send test</button>
+    </div>
+    <p class="hint">"Send test" uses the values in this form, saved or not.</p>
+    <div id="smtp-result" aria-live="polite">{% if let Some(r) = smtp_result %}{% include "notify_result.html" %}{% endif %}</div>
+
+    <h3>Test failover</h3>
+    <p class="hint">Simulates a Telegram failure and sends a sample alert through this email channel, including the note about the Telegram outage, so you can check what a real failover message looks like. Nothing is queued and no channel state changes.</p>
+    <div class="actions">
+      <button type="submit" class="secondary" formaction="/notifications/smtp/failover-test" hx-post="/notifications/smtp/failover-test" hx-target="#failover-result" hx-swap="innerHTML">Test failover</button>
+    </div>
+    <div id="failover-result" aria-live="polite">{% if let Some(r) = failover_result %}{% include "notify_result.html" %}{% endif %}</div>
+  </form>
+</section>
+
+{{ queue_html|safe }}
+
+<p class="muted small">The daily heartbeat is set on the <a href="/settings">Settings</a> page.</p>
+{% endblock %}

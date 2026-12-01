@@ -6,7 +6,6 @@
 //! - [`message`]: one aggregated message per target, times in the display zone.
 //! - [`dispatch`]: [`Notifier`], failover, queue, status, test sends.
 //! - [`heartbeat`]: optional daily summary over Telegram.
-//! - [`cli`]: the temporary `notify-config` / `notify-test` subcommands.
 //!
 //! - [`wiring`]: the scheduler-to-notifier hand-over (`NotifySink`, one consumer
 //!   task) and the heartbeat's data source.
@@ -21,7 +20,6 @@
 //! Notifier::spawn_background(StoreSummary)  -> queue retries + daily heartbeat
 //! ```
 
-pub mod cli;
 pub mod config;
 pub mod dispatch;
 pub mod heartbeat;
@@ -33,5 +31,4 @@ pub(crate) mod test_support;
 pub mod wiring;
 
 pub use dispatch::Notifier;
-#[allow(unused_imports, reason = "used by the dashboard (milestone 6)")]
-pub use dispatch::{NotifyStatus, TestChannel, TestOutcome};
+pub use dispatch::TestChannel;

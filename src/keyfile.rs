@@ -85,9 +85,9 @@ pub async fn load_or_create(store: &Store, path: &Path) -> Result<Secret<[u8; 32
 }
 
 /// Like [`load_or_create`] but never creates a key: a missing file (with no secrets in
-/// the database) is [`KeyError::NotCreated`]. Used by the CLI commands, so a run
-/// without the right volumes cannot create a key in a throwaway container layer and
-/// encrypt secrets with it. Only `serve` creates keys.
+/// the database) is [`KeyError::NotCreated`]. Only `serve` creates keys; this is the
+/// check that nothing else does.
+#[cfg(test)]
 pub async fn load_existing(store: &Store, path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
     resolve(store, path, false).await
 }

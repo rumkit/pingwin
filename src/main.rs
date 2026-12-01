@@ -12,9 +12,6 @@ mod dump;
 mod export;
 mod keyfile;
 mod logging;
-// The wired parts are used by `serve`; the rest of the notifier API (queue view, test
-// sends, settings forms) is for the dashboard (milestone 6).
-#[allow(dead_code, reason = "notifier API for the dashboard (milestone 6)")]
 mod notify;
 mod probe;
 mod retention;
@@ -57,25 +54,12 @@ enum Command {
     ///
     /// Exits 0 if every probe succeeded, 1 otherwise. Needs no configuration.
     Probe(commands::ProbeArgs),
-    /// Configure the Telegram / email channels (temporary until the dashboard forms).
-    ///
-    /// Opens the database directly, so `serve` must be stopped.
-    NotifyConfig(notify::cli::ConfigArgs),
-    /// Send a test message through one channel using the saved settings.
-    NotifyTest(notify::cli::TestArgs),
-    /// Add, list or remove targets (temporary, until the dashboard can).
-    ///
-    /// Opens the database directly, so `serve` must be stopped.
-    #[command(subcommand)]
-    Target(admin::TargetCommand),
     /// Delete the stored Telegram token, SMTP password and proxy URL.
     ///
     /// Use it when the encryption key file is lost: `serve` refuses to start until the
     /// key is restored or the secrets are reset. Other settings are kept. Needs no key.
     /// Opens the database directly, so `serve` must be stopped.
     ResetSecrets,
-    /// Show the recent checks of a target (temporary; `serve` must be stopped).
-    History(admin::HistoryArgs),
     /// Write targets, probe results, events and notifications to CSV files.
     ///
     /// Opens the database directly, so `serve` must be stopped.
@@ -97,19 +81,10 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Command::Target(command) => admin::target(command).await,
-        Command::History(args) => admin::history(args).await,
         Command::ResetSecrets => admin::reset_secrets().await,
         Command::Dump(args) => dump::run(args).await,
         Command::Probe(args) => {
             if !commands::probe(args).await? {
-                std::process::exit(1);
-            }
-            Ok(())
-        }
-        Command::NotifyConfig(args) => notify::cli::run_config(args).await,
-        Command::NotifyTest(args) => {
-            if !notify::cli::run_test(args).await? {
                 std::process::exit(1);
             }
             Ok(())

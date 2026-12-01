@@ -182,3 +182,27 @@ label.check input { width: auto; margin: 0; }
 .field-error { margin: 0.35rem 0 0; font-size: 0.9rem; }
 .banner.info, .banner.ok { color: var(--fg); background: var(--card); border-color: var(--accent); }
 .banner.ok { border-color: var(--ok); }
+
+/* ---- notifications page ---- */
+form.form select {
+  width: 100%;
+  padding: 0.6rem;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+form.form input[type="password"] {
+  width: 100%;
+  padding: 0.6rem;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+ul.chats { list-style: none; margin: 0.5rem 0; padding: 0; }
+ul.chats li { margin: 0.35rem 0; }
+ul.chats button { margin: 0 0.5rem 0 0; }
+.queued-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.5rem 0; }
