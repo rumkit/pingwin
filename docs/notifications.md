@@ -77,14 +77,13 @@ scheduler --RunReport--> NotifySink --(try_send)--> channel --> one consumer tas
    minutes. The first message that gets through after an outage starts with
    `Telegram restored after <duration> (unreachable since <time>)` (after a rate
    limit: `Telegram rate limit ended after <duration> (rate limited since <time>)`).
-   That is the
-   backlog flush, or the new alert that served as the probe, or the daily
-   heartbeat, whichever comes first; the line is computed before the send (a
+   That is the backlog flush, or the new alert that served as the probe, or the
+   daily heartbeat, whichever comes first; the line is computed before the send (a
    successful send clears the outage) and appears exactly once, before the delayed
-   rows. The queued messages follow, prefixed `[delayed (originally <time>)]`,
-   oldest first. They are **merged** into as few Telegram messages as fit in 4000
-   characters (each keeps its own marker) and sent about one per second, at most 5
-   messages per tick (15 s); a longer backlog continues on the next tick.
+   rows. The queued messages follow oldest first, **one Telegram message each**,
+   prefixed `[delayed (originally <time>)]` and sent one per second (Telegram's
+   limit for a chat), at most 5 messages per tick (15 s); a longer backlog
+   continues on the next tick.
 5. If **both** channels fail, the message stays queued for both (email is retried
    on the same backoff) and the status reports `both_failing`, which the dashboard
    shows as a warning.

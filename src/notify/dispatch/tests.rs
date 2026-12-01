@@ -287,19 +287,25 @@ async fn telegram_recovery_flushes_queue_with_restored_message_first() {
 
     fx.clock.advance_secs(90);
     fx.notifier.tick().await.unwrap();
-    // The restored notice and both delayed messages fit into ONE Telegram message.
+    // One message per queued alert, oldest first; the restored notice tops the first.
     let texts = fx.tg_texts().await;
-    assert_eq!(texts.len(), 1, "{texts:?}");
-    let text = &texts[0];
-    assert!(text.starts_with("Telegram restored after 2m"), "{text}");
-    assert!(text.contains("unreachable since 2026-11-30 14:00 UTC"));
-    let alpha = text
-        .find("[delayed (originally 2026-11-30 14:00 UTC)] alpha:")
-        .expect("alpha is marked delayed");
-    let beta = text
-        .find("[delayed (originally 2026-11-30 14:00 UTC)] beta:")
-        .expect("beta is marked delayed");
-    assert!(alpha < beta, "oldest first: {text}");
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[0].starts_with("Telegram restored after 2m"),
+        "{texts:?}"
+    );
+    assert!(texts[0].contains("unreachable since 2026-11-30 14:00 UTC"));
+    assert!(texts[0].contains("2 queued message(s) follow"));
+    assert!(
+        texts[0].ends_with("[delayed (originally 2026-11-30 14:00 UTC)] alpha: ping OK, https OFFLINE (handshake_reset) since 14:00 UTC"),
+        "{}",
+        texts[0]
+    );
+    assert!(
+        texts[1].starts_with("[delayed (originally 2026-11-30 14:00 UTC)] beta:"),
+        "{}",
+        texts[1]
+    );
 
     for (_, row) in fx.rows().await {
         assert_eq!(row.telegram(), ChannelStatus::Delivered);
@@ -318,7 +324,7 @@ async fn telegram_recovery_flushes_queue_with_restored_message_first() {
 
     // A second tick has nothing left to do.
     fx.notifier.tick().await.unwrap();
-    assert_eq!(fx.tg_texts().await.len(), 1);
+    assert_eq!(fx.tg_texts().await.len(), 2);
 }
 
 #[tokio::test]
@@ -338,7 +344,7 @@ async fn failed_retry_backs_off_further() {
     // retry_now ignores the backoff clock.
     fx.tg_up().await;
     fx.notifier.retry_now().await.unwrap();
-    assert_eq!(fx.tg_texts().await.len(), 1); // restored + delayed message, merged
+    assert_eq!(fx.tg_texts().await.len(), 1); // restored line on top of the delayed row
     assert!(fx.notifier.status().await.unwrap().telegram.is_healthy());
 }
 
@@ -905,50 +911,27 @@ async fn alert_is_queued_before_sending_and_survives_a_crash() {
 
 // ------------------------------------------------------- backlog flush behaviour
 
-#[test]
-fn merge_groups_fills_messages_up_to_the_limit() {
-    // limit 10, separator 2 characters
-    assert_eq!(merge_groups(&[], 10), Vec::<Vec<usize>>::new());
-    assert_eq!(merge_groups(&[4, 4], 10), vec![vec![0, 1]]);
-    assert_eq!(merge_groups(&[4, 5], 10), vec![vec![0], vec![1]]);
-    assert_eq!(
-        merge_groups(&[3, 3, 3, 3], 10),
-        vec![vec![0, 1], vec![2, 3]]
-    );
-    // An oversized part stands alone; the next one starts a new group.
-    assert_eq!(merge_groups(&[20, 1], 10), vec![vec![0], vec![1]]);
-}
-
 #[tokio::test]
-async fn large_backlog_is_merged_into_a_few_messages() {
+async fn backlog_is_sent_one_message_per_row_oldest_first() {
     let fx = fixture(true, false).await;
-    for i in 0..120 {
-        let text = format!("node-{i:03}: {}", "x".repeat(100));
+    for (i, name) in ["first", "second", "third"].iter().enumerate() {
+        let created = T0 - 3000 + i as i64 * 1000;
         fx.store
-            .insert_notification(pending_row(&text, T0 - 1000))
+            .insert_notification(pending_row(name, created))
             .await
             .unwrap();
     }
     fx.notifier.tick().await.unwrap();
-    let texts = fx.tg_texts().await;
-    assert!(
-        (2..=6).contains(&texts.len()),
-        "120 messages should need only a handful of requests, got {}",
-        texts.len()
+    // No outage was recorded, so there is no "restored" line: just the rows.
+    assert_eq!(
+        fx.tg_texts().await,
+        vec![
+            "[delayed (originally 2026-11-30 13:59 UTC)] first",
+            "[delayed (originally 2026-11-30 13:59 UTC)] second",
+            "[delayed (originally 2026-11-30 13:59 UTC)] third",
+        ]
     );
-    for t in &texts {
-        assert!(
-            t.chars().count() <= MAX_TEXT_CHARS,
-            "{} chars",
-            t.chars().count()
-        );
-    }
-    let all = texts.join("\n");
-    assert_eq!(all.matches("[delayed (originally ").count(), 120);
-    assert!(all.find("node-000").unwrap() < all.find("node-119").unwrap());
-    let rows = fx.store.recent_notifications(500).await.unwrap();
-    assert_eq!(rows.len(), 120);
-    for (_, row) in rows {
+    for (_, row) in fx.rows().await {
         assert_eq!(row.telegram(), ChannelStatus::Delivered);
         assert_eq!(row.telegram_attempts, 1);
     }
@@ -1258,31 +1241,28 @@ async fn handle_does_not_wait_for_a_huge_backlog() {
 #[tokio::test]
 async fn one_flush_sends_at_most_five_messages_and_the_tick_continues() {
     let fx = fixture(true, false).await;
-    insert_backlog(&fx, 400).await;
-    fx.notifier.tick().await.unwrap();
-    assert_eq!(fx.tg_texts().await.len(), MAX_FLUSH_GROUPS);
-    let queued = fx.notifier.status().await.unwrap().telegram.queued;
-    assert!(queued > 0 && queued < 400, "{queued}");
-
-    for _ in 0..6 {
+    insert_backlog(&fx, 12).await;
+    for (sent, queued) in [(5, 7), (10, 2), (12, 0)] {
         fx.notifier.tick().await.unwrap();
+        assert_eq!(fx.tg_texts().await.len(), sent);
+        assert_eq!(fx.notifier.status().await.unwrap().telegram.queued, queued);
     }
-    assert_eq!(fx.notifier.status().await.unwrap().telegram.queued, 0);
-    let all = fx.tg_texts().await.join("\n");
-    assert_eq!(all.matches("[delayed (originally ").count(), 400);
+    let texts = fx.tg_texts().await;
+    assert!(texts[0].contains("node-000"));
+    assert!(texts[11].contains("node-011"));
 }
 
 #[tokio::test]
 async fn flush_pacing_is_applied_between_messages() {
     let fx = fixture(true, false).await;
-    insert_backlog(&fx, 400).await;
+    insert_backlog(&fx, 10).await;
     let paced = Notifier::with_clock(fx.store.clone(), key(), fx.clock.clone() as Arc<dyn Clock>)
         .with_telegram_base_url(&fx.tg.uri(), Duration::ZERO)
         .with_flush_pace(Duration::from_millis(100));
     let started = Instant::now();
     paced.tick().await.unwrap();
     // 5 messages are 4 pauses (a lower bound only, so a slow machine cannot fail it).
-    assert_eq!(fx.tg_texts().await.len(), MAX_FLUSH_GROUPS);
+    assert_eq!(fx.tg_texts().await.len(), MAX_FLUSH_MESSAGES);
     assert!(
         started.elapsed() >= Duration::from_millis(400),
         "{:?}",

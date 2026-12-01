@@ -248,12 +248,16 @@
   queue exists to give the Telegram history; a queued message whose email was
   `pending` (both channels failed) is marked `not used` once Telegram delivers it.
   Email retries stop after 12 failures (status `failed`).
-- **One merged "restored" flush.** After an outage the "Telegram restored after ..."
-  line and the queued messages go out as one message where they fit (4000
-  characters), with a `[delayed (originally <time>)]` marker per row; the line comes
-  first. Whoever sends first (flush, probe alert or heartbeat) carries it, computed
-  before the send because a success clears the outage. This keeps the chat short and
-  stays within Telegram's rate limits.
+- **The backlog is flushed one message per queued alert** (simplified later). After
+  an outage the "Telegram restored after ..." line goes on top of the first message
+  that gets through; whoever sends first (flush, probe alert or heartbeat) carries
+  it, computed before the send because a success clears the outage. Each queued
+  alert follows as its own message with a `[delayed (originally <time>)]` marker,
+  one per second, at most 5 per 15 s tick. An earlier version merged the backlog
+  into as few 4000-character messages as possible; with one owner and a few alerts
+  a day a backlog is short, so the merging and its bookkeeping were removed. The
+  1 s pace keeps the flush under Telegram's per-chat rate limit, and the per-tick
+  cap keeps the notifier lock short.
 - **At-least-once delivery.** The alert is written to the queue before it is sent, so
   a crash can deliver one message twice (second time marked delayed), never lose it.
 - **Queued Telegram messages expire after 7 days** (if tried at least once; messages

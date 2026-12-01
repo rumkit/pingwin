@@ -52,16 +52,15 @@
 //! 2. **"Telegram restored" travels in the first message that gets through**
 //!    ([`restored_header`]). Whoever sends first after an outage computes the header
 //!    *while the outage is still recorded* (a successful send clears it) and puts it
-//!    at the top of its own text: the probe alert in `deliver_new`, the first group
-//!    of a backlog flush, or the daily heartbeat. So the header is in the very
+//!    at the top of its own text: the probe alert in `deliver_new`, the first
+//!    message of a backlog flush, or the daily heartbeat. So the header is in the very
 //!    message that proves Telegram works again, exactly once, and always before the
 //!    delayed rows. The pending rows follow, oldest first, each prefixed
-//!    `[delayed (originally <time>)]`. To spare the chat (and Telegram's rate limits)
-//!    they are **merged** into as few messages as fit in
-//!    [`telegram::MAX_TEXT_CHARS`](super::telegram::MAX_TEXT_CHARS) characters, sent
-//!    about one per [`FLUSH_PACE`]. Each delivered row becomes `Delivered`, and a
-//!    still-pending email for it becomes `NotUsed`.
-//! 3. **Bounded work per call.** One flush sends at most [`MAX_FLUSH_GROUPS`]
+//!    `[delayed (originally <time>)]`, **one Telegram message per row**, sent one
+//!    per [`FLUSH_PACE`] (1 s) to stay under Telegram's rate limit for a chat. Each
+//!    delivered row becomes `Delivered`, and a still-pending email for it becomes
+//!    `NotUsed`.
+//! 3. **Bounded work per call.** One flush sends at most [`MAX_FLUSH_MESSAGES`]
 //!    Telegram messages and one email retry round at most [`MAX_EMAIL_RETRIES`]
 //!    emails; the rest continues on the next tick (15 s). A new alert (`handle`) never
 //!    flushes the backlog itself: after a probe success it leaves the backlog to the
@@ -110,7 +109,7 @@
 //!
 //! The lock is held only for **bounded work**: at most one Telegram send with its
 //! single retry (about 2 x 10 s), one email (at most 60 s), or one flush of at most
-//! [`MAX_FLUSH_GROUPS`] messages / [`MAX_EMAIL_RETRIES`] emails. Nothing waits for
+//! [`MAX_FLUSH_MESSAGES`] messages / [`MAX_EMAIL_RETRIES`] emails. Nothing waits for
 //! a 429's `retry_after` under the lock. So `handle` returns after the channel
 //! timeouts even when a huge backlog is queued. The scheduler calls `handle` through a channel and a
 //! consumer task, so a slow send never blocks a check run directly either.
@@ -134,7 +133,7 @@ use super::config::{
 };
 use super::message::{self, TargetChange, format_time_full, human_duration};
 use super::smtp::{self, SMTP_OVERALL_TIMEOUT, SmtpError};
-use super::telegram::{ChatInfo, DEFAULT_BASE_URL, MAX_TEXT_CHARS, TelegramClient, TelegramError};
+use super::telegram::{ChatInfo, DEFAULT_BASE_URL, TelegramClient, TelegramError};
 use crate::config::Secret;
 use crate::store::codes::{ChannelStatus, EventKind};
 use crate::store::events::NewEvent;
@@ -152,13 +151,12 @@ pub const TELEGRAM_QUEUE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Pause between two messages of a backlog flush (Telegram allows about one message
 /// per second to the same chat).
 pub const FLUSH_PACE: Duration = Duration::from_secs(1);
-/// One flush call sends at most this many (merged) Telegram messages.
-pub const MAX_FLUSH_GROUPS: usize = 5;
+/// One flush call sends at most this many Telegram messages (keeps the notifier
+/// lock short; the next tick continues).
+pub const MAX_FLUSH_MESSAGES: usize = 5;
 /// One email retry round sends at most this many emails.
 pub const MAX_EMAIL_RETRIES: usize = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
-/// Separator between merged messages.
-const MERGE_SEPARATOR: &str = "\n\n";
 
 /// Wait before retry number `attempt` (0 = first retry): 1, 2, 4, 8, 16, then 30 min.
 pub fn backoff(attempt: u32) -> Duration {
@@ -560,7 +558,7 @@ impl Notifier {
                 // "Restored" is computed now, while the outage is still recorded, and
                 // sent as part of this very message.
                 let outgoing = match restored_header(&health, self.now(), &tz) {
-                    Some(header) => format!("{header}{MERGE_SEPARATOR}{text}"),
+                    Some(header) => format!("{header}\n\n{text}"),
                     None => text.to_owned(),
                 };
                 let result = match &tg_cfg {
@@ -666,7 +664,7 @@ impl Notifier {
     }
 
     /// One round of background work: retry queued messages whose backoff has elapsed.
-    /// Bounded: see [`MAX_FLUSH_GROUPS`] and [`MAX_EMAIL_RETRIES`].
+    /// Bounded: see [`MAX_FLUSH_MESSAGES`] and [`MAX_EMAIL_RETRIES`].
     pub async fn tick(&self) -> Result<(), NotifyError> {
         let _guard = self.inner.lock.lock().await;
         self.process_queue(false).await
@@ -756,9 +754,11 @@ impl Notifier {
         self.flush_telegram(&cfg, tz).await
     }
 
-    /// Send the "restored" header (if an outage is being ended) and the pending
-    /// Telegram rows, merged into as few messages as possible and paced. At most
-    /// [`MAX_FLUSH_GROUPS`] messages per call; the rest waits for the next tick.
+    /// Send the pending Telegram rows, oldest first, one message each, paced by
+    /// [`FLUSH_PACE`]. The "restored" header (if an outage is being ended) goes on top
+    /// of the first one, or alone if nothing is queued. At most
+    /// [`MAX_FLUSH_MESSAGES`] messages per call; the rest waits for the next tick.
+    /// Stops at the first failure.
     pub(super) async fn flush_telegram(
         &self,
         cfg: &TelegramConfig,
@@ -772,54 +772,33 @@ impl Notifier {
             .filter(|(_, r)| r.telegram() == ChannelStatus::Pending)
             .collect();
 
-        // The parts to send, in order; `owner[i]` is the row a part belongs to
-        // (`None` for the "restored" header).
-        let mut parts: Vec<String> = Vec::new();
-        let mut owner: Vec<Option<usize>> = Vec::new();
+        // `texts[i]` is the message for `rows[i]`. With an empty queue there may be
+        // one text (the header alone) and no row.
+        let mut texts: Vec<String> = rows.iter().map(|(_, row)| delayed(row, tz)).collect();
         let health = self.health(Channel::Telegram).await;
         // Computed before the first send: the first successful send clears the outage.
-        if let Some(mut text) = restored_header(&health, self.now(), tz) {
-            if !rows.is_empty() {
-                text.push_str(&format!(
-                    "\n{} queued message(s) follow, marked as delayed.",
-                    rows.len()
-                ));
+        if let Some(header) = restored_header(&health, self.now(), tz) {
+            match texts.first_mut() {
+                Some(first) => {
+                    *first = format!(
+                        "{header}\n{} queued message(s) follow, marked as delayed.\n\n{first}",
+                        rows.len()
+                    );
+                }
+                None => texts.push(header),
             }
-            parts.push(text);
-            owner.push(None);
-        }
-        for (index, (_, row)) in rows.iter().enumerate() {
-            parts.push(format!(
-                "[delayed (originally {})] {}",
-                format_time_full(row.created_ms, tz),
-                row.message
-            ));
-            owner.push(Some(index));
         }
 
-        let lengths: Vec<usize> = parts.iter().map(|p| p.chars().count()).collect();
-        for (n, group) in merge_groups(&lengths, MAX_TEXT_CHARS)
-            .iter()
-            .take(MAX_FLUSH_GROUPS)
-            .enumerate()
-        {
+        for (n, text) in texts.iter().enumerate().take(MAX_FLUSH_MESSAGES) {
             if n > 0 {
                 tokio::time::sleep(self.inner.flush_pace).await;
             }
-            let text = group
-                .iter()
-                .map(|&i| parts[i].as_str())
-                .collect::<Vec<_>>()
-                .join(MERGE_SEPARATOR);
-            let batch: Vec<usize> = group.iter().filter_map(|&i| owner[i]).collect();
-            for &r in &batch {
-                rows[r].1.telegram_attempts += 1;
-            }
-            match self.send_telegram_typed(cfg, &text).await {
+            let row = rows.get_mut(n);
+            match self.send_telegram_typed(cfg, text).await {
                 Ok(()) => {
                     self.record_success(Channel::Telegram).await;
-                    for &r in &batch {
-                        let (id, row) = &mut rows[r];
+                    if let Some((id, row)) = row {
+                        row.telegram_attempts += 1;
                         row.telegram_status = ChannelStatus::Delivered.code();
                         if row.email() == ChannelStatus::Pending {
                             row.email_status = ChannelStatus::NotUsed.code();
@@ -835,8 +814,8 @@ impl Notifier {
                     }
                 }
                 Err(failure) => {
-                    for &r in &batch {
-                        let (id, row) = &mut rows[r];
+                    if let Some((id, row)) = row {
+                        row.telegram_attempts += 1;
                         row.last_error = Some(format!("telegram: {}", failure.text));
                         self.store().update_notification(*id, row.clone()).await?;
                     }
@@ -883,11 +862,7 @@ impl Notifier {
             } else {
                 None
             };
-            let text = format!(
-                "[delayed (originally {})] {}",
-                format_time_full(row.created_ms, tz),
-                row.message
-            );
+            let text = delayed(&row, tz);
             row.email_attempts += 1;
             match self
                 .send_email(&cfg, &row.message, &email_body(&text, note.as_deref()))
@@ -1388,27 +1363,13 @@ fn email_body(text: &str, note: Option<&str>) -> String {
     }
 }
 
-/// Greedy grouping of messages (given by their lengths in characters) into as few
-/// Telegram messages as possible: each group, joined with [`MERGE_SEPARATOR`], stays
-/// within `limit` characters. A single part longer than the limit gets a group of its
-/// own (the Telegram client truncates it). Returns the part indexes of each group.
-fn merge_groups(lengths: &[usize], limit: usize) -> Vec<Vec<usize>> {
-    let separator = MERGE_SEPARATOR.chars().count();
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut current_len = 0;
-    for (index, &len) in lengths.iter().enumerate() {
-        match groups.last_mut() {
-            Some(group) if current_len + separator + len <= limit => {
-                group.push(index);
-                current_len += separator + len;
-            }
-            _ => {
-                groups.push(vec![index]);
-                current_len = len;
-            }
-        }
-    }
-    groups
+/// `[delayed (originally <time>)] <message>`: a queued row sent late.
+fn delayed(row: &NotificationV1, tz: &TimeZone) -> String {
+    format!(
+        "[delayed (originally {})] {}",
+        format_time_full(row.created_ms, tz),
+        row.message
+    )
 }
 
 #[cfg(test)]
