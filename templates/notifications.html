@@ -40,7 +40,7 @@
     <p class="hint">A number such as <code>123456789</code> (negative for groups) or <code>@channelname</code>.</p>
     {% if let Some(e) = tg.error("chat_id") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
     <div class="actions">
-      <button type="submit" class="secondary small" formaction="/notifications/telegram/chats" hx-post="/notifications/telegram/chats" hx-target="#tg-chats" hx-swap="innerHTML">Detect chat ID</button>
+      <button type="submit" class="secondary small" formaction="/notifications/telegram/chats" hx-post="/notifications/telegram/chats" hx-target="#tg-chats" hx-swap="innerHTML" hx-disabled-elt="this">Detect chat ID</button>
     </div>
     <div id="tg-chats" aria-live="polite">{% if let Some(c) = tg_chats %}{% include "notify_chats.html" %}{% endif %}</div>
 
@@ -52,7 +52,7 @@
 
     <div class="actions">
       <button type="submit">Save Telegram settings</button>
-      <button type="submit" class="secondary" formaction="/notifications/telegram/test" hx-post="/notifications/telegram/test" hx-target="#tg-result" hx-swap="innerHTML">Send test</button>
+      <button type="submit" class="secondary" formaction="/notifications/telegram/test" hx-post="/notifications/telegram/test" hx-target="#tg-result" hx-swap="innerHTML" hx-disabled-elt="this">Send test</button>
     </div>
     <p class="hint">"Send test" uses the values in this form, saved or not.</p>
     <div id="tg-result" aria-live="polite">{% if let Some(r) = tg_result %}{% include "notify_result.html" %}{% endif %}</div>
@@ -86,6 +86,7 @@
       <option value="starttls"{% if smtp.tls == "starttls" %} selected{% endif %}>STARTTLS (usually port 587)</option>
       <option value="none"{% if smtp.tls == "none" %} selected{% endif %}>None (clear text; trusted LAN relay only)</option>
     </select>
+    {% if smtp.clear_text_auth %}<p class="banner warn" role="alert">TLS mode is none: the username, the password and the mail are sent unencrypted. Use this only for a trusted LAN relay.</p>{% endif %}
     {% if let Some(e) = smtp.error("tls") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
 
     <label for="smtp-port">Port</label>
@@ -111,7 +112,7 @@
 
     <div class="actions">
       <button type="submit">Save email settings</button>
-      <button type="submit" class="secondary" formaction="/notifications/smtp/test" hx-post="/notifications/smtp/test" hx-target="#smtp-result" hx-swap="innerHTML">Send test</button>
+      <button type="submit" class="secondary" formaction="/notifications/smtp/test" hx-post="/notifications/smtp/test" hx-target="#smtp-result" hx-swap="innerHTML" hx-disabled-elt="this">Send test</button>
     </div>
     <p class="hint">"Send test" uses the values in this form, saved or not.</p>
     <div id="smtp-result" aria-live="polite">{% if let Some(r) = smtp_result %}{% include "notify_result.html" %}{% endif %}</div>
@@ -119,7 +120,7 @@
     <h3>Test failover</h3>
     <p class="hint">Simulates a Telegram failure and sends a sample alert through this email channel, including the note about the Telegram outage, so you can check what a real failover message looks like. Nothing is queued and no channel state changes.</p>
     <div class="actions">
-      <button type="submit" class="secondary" formaction="/notifications/smtp/failover-test" hx-post="/notifications/smtp/failover-test" hx-target="#failover-result" hx-swap="innerHTML">Test failover</button>
+      <button type="submit" class="secondary" formaction="/notifications/smtp/failover-test" hx-post="/notifications/smtp/failover-test" hx-target="#failover-result" hx-swap="innerHTML" hx-disabled-elt="this">Test failover</button>
     </div>
     <div id="failover-result" aria-live="polite">{% if let Some(r) = failover_result %}{% include "notify_result.html" %}{% endif %}</div>
   </form>

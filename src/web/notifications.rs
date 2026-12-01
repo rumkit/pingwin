@@ -48,7 +48,7 @@ const QUEUE_LIMIT: usize = 100;
 
 /// Telegram form fields. Everything is text so a bad value can be shown back as typed
 /// (except secrets, which are never shown). Checkboxes are present only when ticked.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct TelegramForm {
     pub enabled: String,
@@ -59,7 +59,7 @@ pub struct TelegramForm {
     pub clear_proxy_url: String,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct SmtpForm {
     pub enabled: String,
@@ -71,6 +71,32 @@ pub struct SmtpForm {
     pub clear_password: String,
     pub from: String,
     pub to: String,
+}
+
+/// `Debug` is written by hand: the forms carry the typed secrets as plain strings, so a
+/// stray `{:?}` must not print them.
+impl std::fmt::Debug for TelegramForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramForm")
+            .field("enabled", &self.enabled)
+            .field("bot_token", &"[redacted]")
+            .field("chat_id", &self.chat_id)
+            .field("proxy_url", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SmtpForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpForm")
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Replace / keep / clear one secret. A typed value and "clear" together are
@@ -157,7 +183,7 @@ pub fn merge_smtp(form: &SmtpForm, saved: &SmtpConfig) -> (SmtpConfig, Vec<Field
         "password",
         &mut errors,
     );
-    let cfg = SmtpConfig {
+    let mut cfg = SmtpConfig {
         enabled: !form.enabled.is_empty(),
         host: form.host.trim().to_owned(),
         port,
@@ -167,6 +193,24 @@ pub fn merge_smtp(form: &SmtpForm, saved: &SmtpConfig) -> (SmtpConfig, Vec<Field
         from: form.from.trim().to_owned(),
         to: form.to.trim().to_owned(),
     };
+    // The stored password belongs to the stored server. If the server or the user
+    // changed and no new password was typed, sending the old one would hand it to
+    // whatever host was typed (a typo, or a malicious edit), so it is not reused.
+    let server_changed = cfg.host != saved.host
+        || cfg.port != saved.port
+        || cfg.tls != saved.tls
+        || cfg.username != saved.username;
+    if server_changed
+        && form.password.is_empty()
+        && form.clear_password.is_empty()
+        && saved.password.is_some()
+    {
+        errors.push(field_error(
+            "password",
+            "re-enter the password when changing the server",
+        ));
+        cfg.password = None;
+    }
     (cfg, errors)
 }
 
@@ -209,8 +253,18 @@ pub struct SmtpView {
     pub password_state: &'static str,
     pub from: String,
     pub to: String,
+    /// TLS mode `none` with credentials: show the clear-text warning.
+    pub clear_text_auth: bool,
     pub errors: Vec<FieldError>,
 }
+
+/// Credentials would travel unencrypted (TLS mode `none` with a user name or password).
+fn clear_text_auth(cfg: &SmtpConfig) -> bool {
+    cfg.tls == TlsMode::None && (!cfg.username.is_empty() || cfg.password.is_some())
+}
+
+const CLEAR_TEXT_WARNING: &str =
+    "Warning: TLS mode is none, so the username and password are sent unencrypted.";
 
 fn secret_state(secret: bool) -> &'static str {
     if secret { "set" } else { "not set" }
@@ -219,11 +273,21 @@ fn secret_state(secret: bool) -> &'static str {
 impl TelegramView {
     /// Show `cfg` (its secrets only as set / not set) with `errors`.
     fn of(cfg: &TelegramConfig, errors: Vec<FieldError>) -> Self {
+        Self::of_form(cfg, cfg, errors)
+    }
+
+    /// Show the submitted values, except that "set / not set" describes what is
+    /// **stored** (`saved`): a rejected form saved nothing.
+    fn of_form(
+        submitted: &TelegramConfig,
+        saved: &TelegramConfig,
+        errors: Vec<FieldError>,
+    ) -> Self {
         Self {
-            enabled: cfg.enabled,
-            chat_id: cfg.chat_id.clone(),
-            token_state: secret_state(cfg.bot_token.is_some()),
-            proxy_state: proxy_state(cfg.proxy_url.as_deref()),
+            enabled: submitted.enabled,
+            chat_id: submitted.chat_id.clone(),
+            token_state: secret_state(saved.bot_token.is_some()),
+            proxy_state: proxy_state(saved.proxy_url.as_deref()),
             errors,
         }
     }
@@ -235,15 +299,21 @@ impl TelegramView {
 
 impl SmtpView {
     fn of(cfg: &SmtpConfig, errors: Vec<FieldError>) -> Self {
+        Self::of_form(cfg, cfg, errors)
+    }
+
+    /// Like [`TelegramView::of_form`].
+    fn of_form(submitted: &SmtpConfig, saved: &SmtpConfig, errors: Vec<FieldError>) -> Self {
         Self {
-            enabled: cfg.enabled,
-            host: cfg.host.clone(),
-            port: cfg.port.to_string(),
-            tls: cfg.tls.as_str(),
-            username: cfg.username.clone(),
-            password_state: secret_state(cfg.password.is_some()),
-            from: cfg.from.clone(),
-            to: cfg.to.clone(),
+            enabled: submitted.enabled,
+            host: submitted.host.clone(),
+            port: submitted.port.to_string(),
+            tls: submitted.tls.as_str(),
+            username: submitted.username.clone(),
+            password_state: secret_state(saved.password.is_some()),
+            from: submitted.from.clone(),
+            to: submitted.to.clone(),
+            clear_text_auth: clear_text_auth(submitted),
             errors,
         }
     }
@@ -519,14 +589,41 @@ async fn answer_test(
     page_response(state, session, ov).await
 }
 
-/// The saved Telegram settings; unreadable ones count as empty (the status block
-/// reports why).
+/// The saved Telegram settings for display: unreadable ones show as empty (the status
+/// block reports why). Saves and tests do **not** use this: they stop instead (see
+/// [`stored_telegram`]), so unreadable secrets are never overwritten by blanks.
 async fn saved_telegram(notifier: &Notifier) -> TelegramConfig {
     notifier.telegram_config().await.unwrap_or_default()
 }
 
 async fn saved_smtp(notifier: &Notifier) -> SmtpConfig {
     notifier.smtp_config().await.unwrap_or_default()
+}
+
+/// The stored settings, or the reason they cannot be read (never a secret).
+async fn stored_telegram(notifier: &Notifier) -> Result<TelegramConfig, String> {
+    notifier.telegram_config().await
+}
+
+async fn stored_smtp(notifier: &Notifier) -> Result<SmtpConfig, String> {
+    notifier.smtp_config().await
+}
+
+/// 503 page for a save that cannot start because the stored settings are unreadable.
+fn unreadable(session: &Session, reason: &str) -> Response {
+    error_page_with(
+        Layout::logged_in(session, "notifications"),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Stored settings unreadable",
+        &format!("Nothing was changed. {reason}"),
+    )
+}
+
+fn unreadable_test(reason: &str) -> TestView {
+    TestView {
+        ok: false,
+        text: format!("Not sent: {reason}"),
+    }
 }
 
 // ---------------------------------------------------------------- handlers
@@ -567,14 +664,18 @@ pub async fn save_telegram(
     let Some(notifier) = &state.notifier else {
         return unavailable(&session);
     };
-    let (cfg, merge_errors) = merge_telegram(&form, &saved_telegram(notifier).await);
+    let saved = match stored_telegram(notifier).await {
+        Ok(saved) => saved,
+        Err(e) => return unreadable(&session, &e),
+    };
+    let (cfg, merge_errors) = merge_telegram(&form, &saved);
     let errors = with_validation(merge_errors, cfg.validate());
     if !errors.is_empty() {
         return page_response(
             &state,
             &session,
             Overrides {
-                tg: Some(TelegramView::of(&cfg, errors)),
+                tg: Some(TelegramView::of_form(&cfg, &saved, errors)),
                 status: Some(StatusCode::UNPROCESSABLE_ENTITY),
                 ..Overrides::default()
             },
@@ -599,14 +700,18 @@ pub async fn save_smtp(
     let Some(notifier) = &state.notifier else {
         return unavailable(&session);
     };
-    let (cfg, merge_errors) = merge_smtp(&form, &saved_smtp(notifier).await);
+    let saved = match stored_smtp(notifier).await {
+        Ok(saved) => saved,
+        Err(e) => return unreadable(&session, &e),
+    };
+    let (cfg, merge_errors) = merge_smtp(&form, &saved);
     let errors = with_validation(merge_errors, cfg.validate());
     if !errors.is_empty() {
         return page_response(
             &state,
             &session,
             Overrides {
-                smtp: Some(SmtpView::of(&cfg, errors)),
+                smtp: Some(SmtpView::of_form(&cfg, &saved, errors)),
                 status: Some(StatusCode::UNPROCESSABLE_ENTITY),
                 ..Overrides::default()
             },
@@ -627,18 +732,29 @@ pub async fn save_smtp(
 async fn telegram_for_test(
     notifier: &Notifier,
     form: &TelegramForm,
-) -> (TelegramConfig, Vec<FieldError>) {
-    let (mut cfg, errors) = merge_telegram(form, &saved_telegram(notifier).await);
+) -> Result<(TelegramConfig, Vec<FieldError>), String> {
+    let (mut cfg, errors) = merge_telegram(form, &stored_telegram(notifier).await?);
     cfg.enabled = true;
     let errors = with_validation(errors, cfg.validate());
-    (cfg, errors)
+    Ok((cfg, errors))
 }
 
-async fn smtp_for_test(notifier: &Notifier, form: &SmtpForm) -> (SmtpConfig, Vec<FieldError>) {
-    let (mut cfg, errors) = merge_smtp(form, &saved_smtp(notifier).await);
+async fn smtp_for_test(
+    notifier: &Notifier,
+    form: &SmtpForm,
+) -> Result<(SmtpConfig, Vec<FieldError>), String> {
+    let (mut cfg, errors) = merge_smtp(form, &stored_smtp(notifier).await?);
     cfg.enabled = true;
     let errors = with_validation(errors, cfg.validate());
-    (cfg, errors)
+    Ok((cfg, errors))
+}
+
+/// Add the clear-text warning to an email result when it applies.
+fn with_clear_text_note(mut view: TestView, cfg: &SmtpConfig) -> TestView {
+    if clear_text_auth(cfg) {
+        view.text = format!("{} {CLEAR_TEXT_WARNING}", view.text);
+    }
+    view
 }
 
 /// `POST /notifications/telegram/test`: send with the values in the form.
@@ -651,14 +767,13 @@ pub async fn test_telegram(
     let Some(notifier) = &state.notifier else {
         return unavailable(&session);
     };
-    let (cfg, errors) = telegram_for_test(notifier, &form).await;
-    let result = if errors.is_empty() {
-        test_view(
+    let result = match telegram_for_test(notifier, &form).await {
+        Err(reason) => unreadable_test(&reason),
+        Ok((_, errors)) if !errors.is_empty() => not_sent(&errors),
+        Ok((cfg, _)) => test_view(
             "Telegram test",
             &notifier.send_test(TestChannel::Telegram(cfg)).await,
-        )
-    } else {
-        not_sent(&errors)
+        ),
     };
     answer_test(&state, &session, &headers, result, |ov, r| {
         ov.tg_result = Some(r);
@@ -676,14 +791,13 @@ pub async fn test_smtp(
     let Some(notifier) = &state.notifier else {
         return unavailable(&session);
     };
-    let (cfg, errors) = smtp_for_test(notifier, &form).await;
-    let result = if errors.is_empty() {
-        test_view(
-            "Email test",
-            &notifier.send_test(TestChannel::Email(cfg)).await,
-        )
-    } else {
-        not_sent(&errors)
+    let result = match smtp_for_test(notifier, &form).await {
+        Err(reason) => unreadable_test(&reason),
+        Ok((_, errors)) if !errors.is_empty() => not_sent(&errors),
+        Ok((cfg, _)) => {
+            let outcome = notifier.send_test(TestChannel::Email(cfg.clone())).await;
+            with_clear_text_note(test_view("Email test", &outcome), &cfg)
+        }
     };
     answer_test(&state, &session, &headers, result, |ov, r| {
         ov.smtp_result = Some(r);
@@ -702,11 +816,13 @@ pub async fn test_failover(
     let Some(notifier) = &state.notifier else {
         return unavailable(&session);
     };
-    let (cfg, errors) = smtp_for_test(notifier, &form).await;
-    let result = if errors.is_empty() {
-        test_view("Failover test", &notifier.test_failover(Some(cfg)).await)
-    } else {
-        not_sent(&errors)
+    let result = match smtp_for_test(notifier, &form).await {
+        Err(reason) => unreadable_test(&reason),
+        Ok((_, errors)) if !errors.is_empty() => not_sent(&errors),
+        Ok((cfg, _)) => {
+            let outcome = notifier.test_failover(Some(cfg.clone())).await;
+            with_clear_text_note(test_view("Failover test", &outcome), &cfg)
+        }
     };
     answer_test(&state, &session, &headers, result, |ov, r| {
         ov.failover_result = Some(r);
@@ -724,10 +840,15 @@ pub async fn detect_chats(
     let Some(notifier) = &state.notifier else {
         return unavailable(&session);
     };
-    let (cfg, merge_errors) = merge_telegram(&form, &saved_telegram(notifier).await);
     let failed = |error: String| ChatsView {
         error: Some(error),
         chats: vec![],
+    };
+    let (cfg, merge_errors) = match stored_telegram(notifier).await {
+        Ok(saved) => merge_telegram(&form, &saved),
+        Err(reason) => {
+            return render(&ChatsTemplate { c: &failed(reason) });
+        }
     };
     let view = if let Some(problem) = merge_errors
         .iter()
@@ -884,5 +1005,84 @@ mod tests {
         let (_, errors) = merge_smtp(&form, &SmtpConfig::default());
         let fields: Vec<_> = errors.iter().map(|e| e.field).collect();
         assert_eq!(fields, ["tls", "port"]);
+    }
+
+    #[test]
+    fn debug_output_hides_secrets() {
+        let t = TelegramForm {
+            bot_token: "TOKEN-SECRET".into(),
+            proxy_url: "socks5h://u:PROXY-SECRET@h:1".into(),
+            ..TelegramForm::default()
+        };
+        let m = SmtpForm {
+            password: "PASSWORD-SECRET".into(),
+            ..SmtpForm::default()
+        };
+        let text = format!("{t:?} {m:?}");
+        for secret in ["TOKEN-SECRET", "PROXY-SECRET", "PASSWORD-SECRET"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    fn saved_smtp() -> SmtpConfig {
+        SmtpConfig {
+            enabled: true,
+            host: "mail.example.org".into(),
+            port: 587,
+            tls: TlsMode::StartTls,
+            username: "owner".into(),
+            password: Some(Secret::new("stored-pw".to_owned())),
+            from: "a@example.org".into(),
+            to: "b@example.org".into(),
+        }
+    }
+
+    fn form_for(saved: &SmtpConfig) -> SmtpForm {
+        SmtpForm {
+            enabled: "on".into(),
+            host: saved.host.clone(),
+            port: saved.port.to_string(),
+            tls: saved.tls.as_str().into(),
+            username: saved.username.clone(),
+            from: saved.from.clone(),
+            to: saved.to.clone(),
+            ..SmtpForm::default()
+        }
+    }
+
+    #[test]
+    fn the_stored_password_does_not_follow_an_edited_server() {
+        let saved = saved_smtp();
+        // Unchanged server: the password is kept.
+        let (cfg, errors) = merge_smtp(&form_for(&saved), &saved);
+        assert!(errors.is_empty());
+        assert_eq!(cfg.password.unwrap().expose(), "stored-pw");
+        // Each of host, port, tls, username changes: refused.
+        let edits: [fn(&mut SmtpForm); 4] = [
+            |f| f.host = "evil.example".into(),
+            |f| f.port = "2525".into(),
+            |f| f.tls = "implicit".into(),
+            |f| f.username = "other".into(),
+        ];
+        for edit in edits {
+            let mut form = form_for(&saved);
+            edit(&mut form);
+            let (cfg, errors) = merge_smtp(&form, &saved);
+            assert!(cfg.password.is_none());
+            assert_eq!(
+                errors
+                    .iter()
+                    .find(|e| e.field == "password")
+                    .map(|e| e.message.as_str()),
+                Some("re-enter the password when changing the server")
+            );
+        }
+        // A newly typed password is fine with a new server.
+        let mut form = form_for(&saved);
+        form.host = "new.example.org".into();
+        form.password = "new-pw".into();
+        let (cfg, errors) = merge_smtp(&form, &saved);
+        assert!(errors.is_empty());
+        assert_eq!(cfg.password.unwrap().expose(), "new-pw");
     }
 }

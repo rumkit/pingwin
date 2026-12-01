@@ -191,7 +191,16 @@ async fn the_page_shows_both_channels_and_the_queue() {
 #[tokio::test]
 async fn saving_needs_the_csrf_token() {
     let fx = fixture().await;
-    for path in ["/notifications/telegram", "/notifications/smtp"] {
+    for path in [
+        "/notifications/telegram",
+        "/notifications/smtp",
+        "/notifications/telegram/test",
+        "/notifications/telegram/chats",
+        "/notifications/smtp/test",
+        "/notifications/smtp/failover-test",
+        "/notifications/queue/retry",
+        "/notifications/queue/1/discard",
+    ] {
         let resp = send(
             &fx.h.app,
             form_post(path, &fx.cookie, &[("bot_token", SAVED_TOKEN)]),
@@ -763,4 +772,144 @@ async fn both_channels_failing_shows_the_warning_and_the_outage() {
     assert!(html.contains("Alerts cannot be delivered"), "{html}");
     assert!(html.contains("unreachable since 2026-11-30 14:00:00"));
     assert!(html.contains("Last error: connection timed out"));
+}
+
+#[tokio::test]
+async fn the_stored_smtp_password_is_not_used_for_an_edited_server() {
+    let fx = fixture().await;
+    let port = fx.smtp.port().to_string();
+    fx.save_smtp_ok().await;
+
+    // Same user, other port, empty password: refused for save, test and failover test.
+    let mut fields = smtp_fields("2525", "");
+    fields.retain(|(k, _)| *k != "password");
+    fields.push(("password", ""));
+    let resp = fx.post("/notifications/smtp", &fields).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = fx.text(resp).await;
+    assert!(html.contains("re-enter the password when changing the server"));
+    assert_eq!(
+        load_smtp(&fx.h.store, &key()).await.unwrap().port,
+        fx.smtp.port()
+    );
+    for path in [
+        "/notifications/smtp/test",
+        "/notifications/smtp/failover-test",
+    ] {
+        let resp = fx.htmx(path, &fields).await;
+        let html = fx.text(resp).await;
+        assert!(
+            html.contains("re-enter the password when changing the server"),
+            "{html}"
+        );
+    }
+    assert_eq!(fx.smtp.auth_attempts(), 0, "the stored password was used");
+    assert!(fx.smtp.messages().is_empty());
+
+    // Typing a password (or an unchanged server) works.
+    let resp = fx
+        .htmx("/notifications/smtp/test", &smtp_fields(&port, ""))
+        .await;
+    assert!(fx.text(resp).await.contains("sent successfully"));
+}
+
+#[tokio::test]
+async fn a_rejected_form_still_shows_what_is_stored() {
+    let fx = fixture().await;
+    // Nothing stored; a rejected form that carries a token must not say "set".
+    let resp = fx
+        .post(
+            "/notifications/telegram",
+            &[
+                ("enabled", "on"),
+                ("bot_token", TYPED_TOKEN),
+                ("chat_id", "bad"),
+            ],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = fx.text(resp).await;
+    assert!(html.contains("Bot token (currently: not set)"), "{html}");
+
+    // And the other way round: stored secrets stay "set" after a rejected clear.
+    fx.save_telegram_ok().await;
+    let resp = fx
+        .post(
+            "/notifications/telegram",
+            &[("chat_id", "bad"), ("clear_bot_token", "on")],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = fx.text(resp).await;
+    assert!(html.contains("Bot token (currently: set)"), "{html}");
+}
+
+#[tokio::test]
+async fn unreadable_stored_settings_stop_saves_and_tests() {
+    let fx = fixture().await;
+    fx.save_telegram_ok().await;
+    fx.h.store
+        .set_setting("notify.telegram.bot_token", "v1:garbage")
+        .await
+        .unwrap();
+
+    let resp = fx
+        .post(
+            "/notifications/telegram",
+            &[
+                ("enabled", "on"),
+                ("bot_token", TYPED_TOKEN),
+                ("chat_id", "42"),
+            ],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let raw =
+        fx.h.store
+            .get_setting("notify.telegram.bot_token")
+            .await
+            .unwrap();
+    assert_eq!(raw.as_deref(), Some("v1:garbage"));
+
+    let resp = fx
+        .htmx("/notifications/telegram/test", &[("chat_id", "42")])
+        .await;
+    assert!(
+        fx.text(resp)
+            .await
+            .contains("Not sent: cannot read Telegram settings")
+    );
+    let resp = fx.htmx("/notifications/telegram/chats", &[]).await;
+    assert!(
+        fx.text(resp)
+            .await
+            .contains("cannot read Telegram settings")
+    );
+    assert!(fx.tg_requests().await.is_empty());
+}
+
+#[tokio::test]
+async fn tls_none_with_credentials_shows_a_warning_and_is_still_allowed() {
+    let fx = fixture().await;
+    let port = fx.smtp.port().to_string();
+    let resp = fx
+        .htmx(
+            "/notifications/smtp/test",
+            &smtp_fields(&port, SMTP_PASSWORD),
+        )
+        .await;
+    let html = fx.text(resp).await;
+    assert!(html.contains("sent successfully"), "{html}");
+    assert!(html.contains("sent unencrypted"), "{html}");
+
+    fx.save_smtp_ok().await;
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(html.contains("TLS mode is none: the username"));
+}
+
+#[tokio::test]
+async fn slow_buttons_disable_themselves_while_running() {
+    let fx = fixture().await;
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert_eq!(html.matches("hx-disabled-elt=\"this\"").count(), 4);
 }

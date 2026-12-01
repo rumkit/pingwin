@@ -1149,12 +1149,16 @@ impl Notifier {
     /// reads its configuration from the store for every send, so a save takes effect
     /// at once, no restart.
     pub async fn save_telegram(&self, cfg: &TelegramConfig) -> Result<(), NotifyError> {
+        // Under the notifier lock, so a send or retry never reads a config while it
+        // is being replaced (the write itself is one transaction as well).
+        let _guard = self.inner.lock.lock().await;
         config::save_telegram(self.store(), &self.inner.key, cfg).await?;
         Ok(())
     }
 
     /// Store the email settings (the password is encrypted on the way).
     pub async fn save_smtp(&self, cfg: &SmtpConfig) -> Result<(), NotifyError> {
+        let _guard = self.inner.lock.lock().await;
         config::save_smtp(self.store(), &self.inner.key, cfg).await?;
         Ok(())
     }
