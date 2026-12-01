@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Events - pingwin{% endblock %}
+{% block content %}
+<h1>Events</h1>
+<form method="get" action="/events" class="filters">
+  <label for="f-target">Target</label>
+  <select id="f-target" name="target">
+    <option value=""{% if target_filter.is_empty() %} selected{% endif %}>All targets</option>
+    {% for t in target_options %}<option value="{{ t.value }}"{% if t.selected %} selected{% endif %}>{{ t.label }}</option>{% endfor %}
+  </select>
+  <label for="f-kind">Type</label>
+  <select id="f-kind" name="kind">
+    <option value=""{% if kind_filter.is_empty() %} selected{% endif %}>All types</option>
+    {% for k in kind_options %}<option value="{{ k.value }}"{% if k.selected %} selected{% endif %}>{{ k.label }}</option>{% endfor %}
+  </select>
+  <button type="submit">Filter</button>
+</form>
+<p class="muted small">Newest first. Times are in {{ zone }}.</p>
+
+{% if rows.is_empty() %}
+<p class="muted">No events match.</p>
+{% else %}
+<ul class="events">
+  {% for e in rows %}
+  <li class="card event">
+    <div class="event-head">
+      <span class="nowrap">{{ e.time }}</span>
+      <span class="tag">{{ e.kind }}</span>
+      {% if let Some(t) = e.target %}
+        {% if t.known %}<a href="/targets/{{ t.id }}">{{ t.name }}</a>{% else %}<span class="muted">{{ t.name }}</span>{% endif %}
+      {% endif %}
+    </div>
+    {% if let Some(c) = e.change %}
+    <p class="change"><strong>{{ c.subject }}</strong>
+      <span class="badge {{ c.from_class }}">{{ c.from_text }}</span> &rarr; <span class="badge {{ c.to_class }}">{{ c.to_text }}</span>{% if let Some(r) = c.reason %} <span class="reason">({{ r }})</span>{% endif %}</p>
+    {% endif %}
+    <p class="message">{{ e.message }}</p>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+<p class="pager">
+  {% if let Some(u) = newest_url %}<a href="{{ u }}">&larr; Newest</a>{% endif %}
+  {% if let Some(u) = older_url %}<a href="{{ u }}">Older events &rarr;</a>{% endif %}
+</p>
+{% endblock %}

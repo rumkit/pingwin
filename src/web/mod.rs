@@ -12,10 +12,17 @@
 
 mod assets;
 mod auth;
+mod chart;
 mod csrf;
+mod events;
+mod labels;
+mod overview;
 mod pages;
 mod rate_limit;
 mod session;
+mod target;
+mod timefmt;
+mod timeline;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +40,9 @@ use axum::routing::{get, post};
 use tokio::sync::Semaphore;
 
 use crate::config::{Config, Secret};
+use crate::notify::Notifier;
+use crate::scheduler::SchedulerHandle;
+use crate::store::Store;
 use rate_limit::LoginLimiter;
 
 /// Everything the request handlers share, behind an `Arc` (see [`SharedState`]).
@@ -41,18 +51,19 @@ use rate_limit::LoginLimiter;
 /// change at runtime (like the limiter) use interior mutability (a `Mutex`
 /// inside), so handlers only ever need `&AppState`.
 ///
-/// # Adding the store and the scheduler (later milestones)
+/// # The backend handles
 ///
-/// Add the handles here and fill them in [`AppState::new`] (give it extra
-/// parameters). Nothing else needs restructuring, because `router` and the
-/// middleware already take the whole state:
-///
-/// ```text
-/// // TODO(m5b): pub store: crate::store::Store,   // Clone handle; call it from handlers
-/// // TODO(m6):  pub scheduler: tokio::sync::mpsc::Sender<SchedulerCommand>, // "check now"
-/// ```
-#[derive(Debug)]
+/// `store`, `scheduler` and `notifier` are cheap-to-clone handles. The scheduler
+/// and notifier are `Option`s so router tests can build a state with just a
+/// temporary store; in production (`serve`) both are always `Some`. Pages treat
+/// `None` as "no information" (no next-check times, no notification warning).
 pub struct AppState {
+    /// The database (all calls are async and run on the blocking pool).
+    pub store: Store,
+    /// Scheduler handle: next-run times today, "check now" and target changes later.
+    pub scheduler: Option<SchedulerHandle>,
+    /// Notifier: channel status for the warning banner.
+    pub notifier: Option<Notifier>,
     /// argon2 PHC string of the dashboard password.
     pub password_hash: Secret<String>,
     /// Key that signs the cookies.
@@ -107,8 +118,16 @@ impl std::fmt::Debug for Clock {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(
+        config: &Config,
+        store: Store,
+        scheduler: Option<SchedulerHandle>,
+        notifier: Option<Notifier>,
+    ) -> Self {
         Self {
+            store,
+            scheduler,
+            notifier,
             password_hash: config.password_hash.clone(),
             session_secret: config.session_secret.clone(),
             cookie_secure: config.cookie_secure,
@@ -131,9 +150,10 @@ pub fn router(state: SharedState) -> Router {
     // `route_layer` applies the middleware to these routes only, so unknown
     // paths still get a plain 404 instead of a redirect to the login page.
     let protected = Router::new()
-        .route("/", get(pages::overview))
-        .route("/fragments/overview", get(pages::overview_fragment))
-        .route("/events", get(pages::events))
+        .route("/", get(overview::page))
+        .route("/fragments/overview", get(overview::fragment))
+        .route("/targets/{id}", get(target::page))
+        .route("/events", get(events::page))
         .route("/settings", get(pages::settings))
         .route("/notifications", get(pages::notifications))
         .route("/logout", post(auth::logout))
@@ -189,10 +209,18 @@ async fn security_headers(req: Request, next: Next) -> Response {
 /// allowed to finish ("graceful shutdown").
 pub async fn serve(
     config: &Config,
+    store: Store,
+    scheduler: SchedulerHandle,
+    notifier: Notifier,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let listen = config.listen;
-    let state = Arc::new(AppState::new(config));
+    let state = Arc::new(AppState::new(
+        config,
+        store,
+        Some(scheduler),
+        Some(notifier),
+    ));
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| anyhow::anyhow!("cannot listen on {listen}: {e}"))?;

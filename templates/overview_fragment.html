@@ -1,1 +1,34 @@
+{% if both_failing %}
+<div class="banner warn" role="alert">
+  <strong>Alerts cannot be delivered.</strong>
+  Both notification channels are failing, so you will not be told when a target goes down.
+  Messages are queued and sent when a channel recovers.
+</div>
+{% endif %}
+{% if cards.is_empty() %}
 <p class="muted">No targets yet.</p>
+{% else %}
+<ul class="cards">
+  {% for c in cards %}
+  <li class="card target">
+    <div class="target-head">
+      <h2><a href="/targets/{{ c.id }}">{{ c.name }}</a></h2>
+      <span class="muted host">{{ c.host }}</span>
+      {% if !c.enabled %}<span class="tag">paused</span>{% endif %}
+    </div>
+    <ul class="subjects">
+      {% for s in c.subjects %}
+      <li class="badge {{ s.class }}"><span class="subject">{{ s.name }}</span> <strong>{{ s.text }}</strong>{% if let Some(r) = s.reason %} <span class="reason">({{ r }})</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+    <dl class="facts">
+      <div><dt>Last check</dt><dd>{% if let Some(t) = c.last_check %}{{ t }}{% else %}never{% endif %}</dd></div>
+      <div><dt>Last RTT</dt><dd>{{ c.last_rtt }}</dd></div>
+      <div><dt>Next check</dt><dd>{{ c.next.text }}{% if c.next.recheck %} <span class="tag">re-check</span>{% endif %}</dd></div>
+    </dl>
+    {# M6: the "Check now" button goes here (inside .target, after .facts). #}
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+<p class="muted small">Times are shown in {{ zone }}. Refreshes every 10 seconds.</p>

@@ -8,4 +8,5 @@ Everything here is compiled into the binary (`src/web/assets.rs`) and served und
   (bigskysoftware/htmx). To upgrade, download the new exact version and update this
   file and the top-level README.
 - `pingwin.js`: sends the CSRF token with htmx requests.
-- `pingwin.css`: styles (light and dark via `prefers-color-scheme`).
+- `pingwin.css`: base styles (light and dark via `prefers-color-scheme`).
+- `dashboard.css`: state colours, cards, the SVG chart styles, tables.

@@ -1,6 +1,8 @@
-//! HTML pages and htmx fragments. Each page is an askama template struct; the
-//! HTML lives in `templates/`. Templates are compiled into the binary and
-//! checked at build time (a typo in a field name is a compile error).
+//! Shared page plumbing: the layout data, template rendering, error pages and the
+//! placeholder pages. The real pages live in `overview`, `target` and `events`.
+//! Each page is an askama template struct; the HTML is in `templates/`. Templates
+//! are compiled into the binary and checked at build time (a typo in a field name
+//! is a compile error).
 
 use askama::Template;
 use axum::Extension;
@@ -20,7 +22,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn logged_in(session: &Session, active: &'static str) -> Self {
+    pub fn logged_in(session: &Session, active: &'static str) -> Self {
         Self {
             authed: true,
             csrf_token: session.csrf_token.clone(),
@@ -47,16 +49,6 @@ struct LoginTemplate {
 }
 
 #[derive(Template)]
-#[template(path = "overview.html")]
-struct OverviewTemplate {
-    layout: Layout,
-}
-
-#[derive(Template)]
-#[template(path = "overview_fragment.html")]
-struct OverviewFragmentTemplate;
-
-#[derive(Template)]
 #[template(path = "coming_soon.html")]
 struct ComingSoonTemplate {
     layout: Layout,
@@ -72,7 +64,7 @@ struct ErrorTemplate {
 }
 
 /// Render a template to an HTML response (500 if rendering fails).
-fn render(template: &impl Template) -> Response {
+pub fn render(template: &impl Template) -> Response {
     match template.render() {
         Ok(body) => Html(body).into_response(),
         Err(e) => {
@@ -86,6 +78,12 @@ pub fn server_error() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
 }
 
+/// Log a store failure and answer with a plain 500 (details stay in the log).
+pub fn store_error(e: &crate::store::StoreError) -> Response {
+    tracing::error!(error = %e, "database read failed");
+    server_error()
+}
+
 /// The login form (status 200; callers change the status for errors).
 pub fn login(form_token: String, error: Option<String>) -> Response {
     render(&LoginTemplate {
@@ -97,8 +95,13 @@ pub fn login(form_token: String, error: Option<String>) -> Response {
 
 /// A simple error page with the given status.
 pub fn error_page(status: StatusCode, title: &str, message: &str) -> Response {
+    error_page_with(Layout::anonymous(), status, title, message)
+}
+
+/// An error page inside a given layout (the logged-in navigation, for example).
+pub fn error_page_with(layout: Layout, status: StatusCode, title: &str, message: &str) -> Response {
     let mut resp = render(&ErrorTemplate {
-        layout: Layout::anonymous(),
+        layout,
         title: title.to_string(),
         message: message.to_string(),
     });
@@ -114,29 +117,11 @@ pub async fn not_found() -> Response {
     )
 }
 
-/// `GET /`: the page shell. The target list is a fragment that htmx reloads every
-/// 10 seconds; it goes through the same login check as any page, so an expired
-/// session ends in `HX-Redirect: /login` (see `auth::require_session`).
-pub async fn overview(Extension(session): Extension<Session>) -> Response {
-    render(&OverviewTemplate {
-        layout: Layout::logged_in(&session, "overview"),
-    })
-}
-
-/// `GET /fragments/overview`: placeholder until the store queries land.
-pub async fn overview_fragment() -> Response {
-    render(&OverviewFragmentTemplate)
-}
-
 fn coming_soon(session: &Session, section: &'static str) -> Response {
     render(&ComingSoonTemplate {
         layout: Layout::logged_in(session, section),
         section,
     })
-}
-
-pub async fn events(Extension(session): Extension<Session>) -> Response {
-    coming_soon(&session, "events")
 }
 
 pub async fn settings(Extension(session): Extension<Session>) -> Response {

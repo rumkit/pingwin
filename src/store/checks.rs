@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use redb::{ReadableDatabase, ReadableTable};
 
-use super::codes::{SubjectKind, Trigger};
+use super::codes::{ProbeOutcome, SubjectKind, Trigger};
 use super::events::{NewEvent, insert_event};
 use super::schema::*;
 use super::{Store, StoreError};
@@ -255,6 +255,57 @@ impl Store {
                 let results = probes_of(&probes, target_id, check.started_ms)?;
                 out.push((check, results));
             }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// The ping series of a target for charting: `(started_ms, rtt, lost_any)` for
+    /// every run with `from_ms <= started <= to_ms` that has a decided ping probe,
+    /// **oldest first**, at most the newest `limit` runs.
+    ///
+    /// - `rtt` is the ping RTT of a successful probe, `None` for a failed one.
+    /// - `lost_any` is true when the probe failed or any single reply of its burst
+    ///   was lost.
+    ///
+    /// Unlike [`Store::runs_between`] this keeps three small fields per run instead
+    /// of whole check and probe rows, so a year of 5-minute checks (~105 000 runs)
+    /// stays a couple of megabytes. One read transaction, one range scan over the
+    /// probe table (keys are `(target, time, kind)`, so a target's probes of any
+    /// kind in a time range are contiguous).
+    pub async fn ping_series(
+        &self,
+        target_id: u32,
+        from_ms: i64,
+        to_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, Option<u16>, bool)>, StoreError> {
+        self.run(move |db| {
+            let txn = db.begin_read()?;
+            let probes = txn.open_table(PROBE_RESULTS_V1)?;
+            let mut out = Vec::new();
+            for item in probes.range(probe_range(target_id, from_ms, to_ms))?.rev() {
+                if out.len() >= limit {
+                    break;
+                }
+                let (key, row) = item?;
+                let key = key.value();
+                if SubjectKind::from_code(key.kind) != SubjectKind::Ping {
+                    continue;
+                }
+                let row = row.value();
+                match ProbeOutcome::from_code(row.outcome) {
+                    ProbeOutcome::Success => {
+                        if let Some(rtt) = row.rtt_ms {
+                            let partial = row.ping_rtts_ms.iter().any(Option::is_none);
+                            out.push((key.started_ms, Some(rtt), partial));
+                        }
+                    }
+                    ProbeOutcome::Failure => out.push((key.started_ms, None, true)),
+                    _ => {}
+                }
+            }
+            out.reverse();
             Ok(out)
         })
         .await

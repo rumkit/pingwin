@@ -20,7 +20,7 @@ Ships as a single static Rust binary in a `FROM scratch` container.
 2. Probes: ping, SSH, HTTPS with failure classification
 3. State machine and scheduler
 4. Notifications: Telegram, SMTP, failover, persistent queue
-5. Dashboard (read-only): foundation with login and layout done, data pages to follow
+5. Dashboard (read-only): login and layout, overview, target detail, events
 6. Dashboard (write): targets, settings, check now, CSV export
 7. Notifications UI
 8. Packaging: Dockerfile, compose example, docs
@@ -99,6 +99,55 @@ without logging in.
 - **Hardening.** Responses carry a Content-Security-Policy that only allows the
   binary's own scripts and styles, plus `nosniff`, `X-Frame-Options: DENY` and
   `Referrer-Policy: no-referrer`.
+
+### Dashboard pages (read-only)
+
+All pages need a session. Times are stored in UTC and shown in the `display_tz`
+setting (an IANA name such as `Europe/Dublin`, default UTC; the same setting the
+notifier uses). Every page says which zone it uses.
+
+- **Overview** (`/`, refreshed every 10 s through `/fragments/overview`): one card
+  per target with the state of each subject (ping, ssh, https) as colour **and**
+  text (Online, Degraded, Offline, Unchecked), the failure reason while failing,
+  the last check time, the last ping RTT and the next check time. The next check
+  reads "checking..." while a check runs or its time is not decided yet, and is
+  tagged "re-check" when the next (or running) check is a re-check after a
+  failure. A warning banner appears when both notification channels are failing
+  (no alert can be delivered). One refresh reads the display time zone, one store
+  read transaction for all targets, the scheduler's in-memory next-run map and the
+  notifier status (a few small settings reads); nothing grows with the history.
+- **Target detail** (`/targets/{id}?range=24h|7d|30d|1y`): the current states, a
+  **status timeline** per subject (server-side SVG with a legend and a text
+  summary of the share of time in each state), an **RTT chart** of the ping
+  round-trip time (lost pings are red ticks, missing data is a gap), and the
+  **check history**: one row per run with the trigger and, per probe, the outcome,
+  failure reason, detail and RTT. The history pages with "Older checks" /
+  "Newest" links. The history is not limited to the chosen range: "Older checks"
+  keeps going back past the start of the range, to the first stored run. The
+  "Export CSV" link is a disabled placeholder until
+  milestone 6. An unknown id gives a 404 page.
+- **Events** (`/events?target=<id>&kind=<type>`): the event log, newest first,
+  filterable by target and by type (state changes, notifications sent / failed /
+  discarded, channel outages and recoveries, test messages, target changes). State
+  changes show the subject, the old and new state and the failure reason.
+
+Both lists use **cursor pagination**: the "older" link carries the key of the last
+row shown (`before=<time>` for the history, `before=<time>.<seq>` for events), so
+new rows arriving meanwhile never shift or repeat a page.
+
+Charts are drawn on the server as inline SVG (no JavaScript, nothing inline that the
+Content-Security-Policy would block). The RTT chart reduces long ranges to at most
+500 points (min / average / max per time bucket). It reads only three small fields
+per check (`Store::ping_series`), at most the newest 120 000, which covers a year of
+5-minute checks; the page says so when that limit applies. The y-axis is scaled to
+the 99th percentile of the per-bucket maximum RTT, so one spike does not flatten the chart;
+values above the axis are clipped and marked with a red triangle and a note.
+
+Times in a repeated local hour (when daylight saving time ends) carry their UTC
+offset, e.g. `2026-11-01 01:30 -04:00`; other times are shown without it.
+
+A service that was disabled (its state row is gone) keeps its last known state until
+the end of its timeline bar: the store keeps no "removed at" time.
 
 ### Embedded assets
 
@@ -687,6 +736,24 @@ that PR's older run; runs on master are never cancelled.
   (`hmac` 0.13, `sha2` 0.11, constant-time check) over `s1.<expiry>.<csrf token>`.
   No session table, nothing to clean up, but no server-side revocation (see
   "Dashboard login").
+- **Dashboard read path (milestone 5b).** `AppState` holds the `Store`, and the
+  scheduler handle and notifier as `Option`s (tests run without them; `serve`
+  always sets both). The overview reads `Store::overview()` once per refresh (no
+  per-target queries) plus the display time zone, the scheduler's in-memory next-run
+  map and the notifier status (a few small settings reads). Every query is
+  bounded: the RTT chart reads at most 120 000 ping points, the timeline at most 2 000
+  events, the history 51 runs per page. The state at the start of a timeline range
+  comes from the newest state change before it (a lookback over the 100 newest
+  earlier events of the target; when the 2 000-event cap moves the timeline start,
+  that lookup is skipped and the first change in the window gives the state); if there is none, from the
+  `from_state` of the first change inside the range, else from the current state
+  (a target younger than the range shows "Unchecked" for the time before its
+  first state). Timeline and chart are drawn as server-side SVG styled by CSS
+  classes, so the CSP needs no relaxation. The history uses plain "Older" links
+  instead of htmx "load more": it works without JavaScript and keeps every page
+  addressable. The event type filter is applied by the page, not the store (the
+  store only filters by time and target), by scanning batches of 200 events up to
+  a budget; a page can then be short and the "Older" link continues the scan.
 - **Askama for templates** (`askama` 0.16, compile-time checked, no JS build
   step); htmx 2.0.11 is vendored rather than loaded from a CDN, so the dashboard
   works offline and the CSP can stay `default-src 'self'`.
