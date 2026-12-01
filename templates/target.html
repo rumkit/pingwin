@@ -2,11 +2,11 @@
 {% block title %}{{ name }} - pingwin{% endblock %}
 {% block content %}
 <p class="crumb"><a href="/">&larr; Overview</a></p>
-<h1>{{ name }} <span class="muted host">{{ host }}</span>{% if !enabled %} <span class="tag">paused</span>{% endif %}</h1>
+<h1>{{ name }} <span class="muted host">{{ host }}</span></h1>
 
 <div class="toolbar">
-  {% if enabled %}
-  <form method="post" action="/targets/{{ id }}/check-now" class="inline">
+  {% if state.card.enabled %}
+  <form method="post" action="/targets/{{ id }}/check-now" hx-post="/targets/{{ id }}/check-now?from=target" hx-target="#target-state" hx-swap="innerHTML" class="inline">
     <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
     <button type="submit">Check now</button>
   </form>
@@ -15,15 +15,9 @@
   <a class="button secondary danger-link" href="/targets/{{ id }}/delete">Delete</a>
 </div>
 
-<section aria-labelledby="now-h">
-  <h2 id="now-h">Current state</h2>
-  <ul class="subjects">
-    {% for s in current %}
-    <li class="badge {{ s.class }}"><span class="subject">{{ s.name }}</span> <strong>{{ s.text }}</strong>{% if let Some(r) = s.reason %} <span class="reason">({{ r }})</span>{% endif %} <span class="muted small">since {{ s.since }}</span></li>
-    {% endfor %}
-    {% if current.is_empty() %}<li class="muted">Not checked yet.</li>{% endif %}
-  </ul>
-</section>
+<div id="target-state" hx-get="/targets/{{ id }}/fragments/state" hx-trigger="every 10s" hx-swap="innerHTML">
+{% include "target_state.html" %}
+</div>
 
 <nav class="ranges" aria-label="Time range">
   {% for r in ranges %}<a href="{{ r.url }}" class="range{% if r.active %} active{% endif %}"{% if r.active %} aria-current="true"{% endif %}>{{ r.label }}</a>{% endfor %}

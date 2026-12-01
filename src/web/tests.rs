@@ -270,6 +270,7 @@ async fn unauthenticated_requests_are_redirected_to_login() {
         "/settings",
         "/notifications",
         "/fragments/overview",
+        "/targets/1/fragments/state",
     ] {
         let resp = send(&h.app, get(path)).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
@@ -280,13 +281,15 @@ async fn unauthenticated_requests_are_redirected_to_login() {
 #[tokio::test]
 async fn unauthenticated_htmx_requests_get_401_and_hx_redirect() {
     let h = harness();
-    let req = finish(
-        request("GET", "/fragments/overview").header("hx-request", "true"),
-        Body::empty(),
-    );
-    let resp = send(&h.app, req).await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(header_str(&resp, "hx-redirect"), "/login");
+    for path in ["/fragments/overview", "/targets/1/fragments/state"] {
+        let req = finish(
+            request("GET", path).header("hx-request", "true"),
+            Body::empty(),
+        );
+        let resp = send(&h.app, req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(header_str(&resp, "hx-redirect"), "/login", "{path}");
+    }
     // The same for an htmx POST (the session check comes before the CSRF check).
     let mut req = form_post("/notifications/queue/retry", "a=b", &[]);
     req.headers_mut()
@@ -708,6 +711,7 @@ async fn post_to_every_route_is_never_a_success() {
         "/targets/1/edit",
         "/targets/1/delete",
         "/targets/1/check-now",
+        "/targets/1/fragments/state",
         "/targets/1/export.csv",
         "/check-all",
         "/fragments/overview",

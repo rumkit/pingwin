@@ -9,9 +9,10 @@
 
 use askama::Template;
 use axum::Extension;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
+use serde::Deserialize;
 
 use super::SharedState;
 use super::labels::{rtt_text, state_class, state_label};
@@ -97,7 +98,11 @@ fn last_rtt(t: &TargetOverview) -> String {
     }
 }
 
-fn card(t: &TargetOverview, next_runs: Option<&NextRunMap>, fmt: &TimeFmt) -> TargetCard {
+pub(super) fn card(
+    t: &TargetOverview,
+    next_runs: Option<&NextRunMap>,
+    fmt: &TimeFmt,
+) -> TargetCard {
     let mut subjects: Vec<SubjectCell> = t
         .subjects
         .iter()
@@ -223,7 +228,7 @@ fn check_now_notice(result: Option<CheckNowResult>) -> String {
 
 /// Answer a "Check now" POST. htmx (the overview buttons) gets the refreshed
 /// fragment, which replaces the card list without a page reload. A plain form post
-/// (the button on the target page, or no JavaScript) is redirected back instead.
+/// (no JavaScript) is redirected back instead.
 async fn after_check(
     state: &SharedState,
     session: &Session,
@@ -240,6 +245,15 @@ async fn after_check(
     }
 }
 
+/// Query of `POST /targets/{id}/check-now`.
+#[derive(Debug, Deserialize)]
+pub struct CheckNowQuery {
+    /// `from=target`: the button on the target page. Its htmx request gets the
+    /// target's state fragment instead of the overview fragment. A query flag (not a
+    /// separate route) keeps one handler, one CSRF/session path and one test setup.
+    from: Option<String>,
+}
+
 /// `POST /targets/{id}/check-now`: start a manual check of one target. It does not
 /// shift the regular schedule (the scheduler's rule, SOW section 4.4).
 pub async fn check_now(
@@ -247,6 +261,7 @@ pub async fn check_now(
     Extension(session): Extension<Session>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<CheckNowQuery>,
 ) -> Response {
     let Ok(id) = id.parse::<u32>() else {
         return super::pages::target_not_found(Layout::logged_in(&session, "overview"));
@@ -256,6 +271,9 @@ pub async fn check_now(
         None => None,
     };
     let notice = check_now_notice(result);
+    if query.from.as_deref() == Some("target") && super::auth::is_htmx(&headers) {
+        return super::target::state_fragment_response(&state, &session, id, Some(notice)).await;
+    }
     after_check(&state, &session, &headers, notice, format!("/targets/{id}")).await
 }
 
