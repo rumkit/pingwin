@@ -113,7 +113,8 @@ pub async fn notification(
 ) -> u64 {
     store
         .insert_notification(NotificationV1 {
-            message: format!("message at {created_ms}"),
+            // Bold markers as real alerts have; every reader must strip them.
+            message: format!("{} at {created_ms}", crate::notify::markup::bold("message")),
             created_ms,
             telegram_status: telegram.code(),
             email_status: email.code(),

@@ -78,8 +78,8 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
     and the failover test.
   - **Queue rows from before this change** have no markers: they are sent escaped
     and not bold.
-  - **Truncation** (4000 visible characters, plus the prefix, below Telegram's 4096
-    limit) happens on the marked text, before the HTML is built, so a cut never
+  - **Truncation** (4000 visible characters including the prefix, below Telegram's
+    4096 limit) happens on the marked text, before the HTML is built, so a cut never
     splits a tag or an entity and an open bold part is closed.
 - "since" is the time of the first failed probe of the outage. Times are shown in
   the `display_tz` setting (default `UTC`); the date is added only when it differs

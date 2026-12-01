@@ -43,6 +43,7 @@ use jiff::tz::TimeZone;
 use crate::admin;
 use crate::export::{self, RunsCsv, csv_text, csv_writer, format_local, format_utc, opt};
 use crate::notify::config::load_display_tz;
+use crate::notify::markup;
 use crate::store::{Store, Target};
 
 /// Rows read from the store per page.
@@ -353,7 +354,8 @@ async fn write_files(
                     n.email_attempts.to_string(),
                     n.delivered_ms.map(format_utc).unwrap_or_default(),
                     csv_text(n.last_error.as_deref().unwrap_or_default()),
-                    csv_text(&n.message),
+                    // Stored with invisible bold markers (notify::markup): drop them.
+                    csv_text(&markup::plain(&n.message)),
                 ])?;
                 summary.notifications += 1;
             }

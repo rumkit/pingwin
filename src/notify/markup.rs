@@ -16,7 +16,9 @@
 //!
 //! The markers are never HTML, so nothing that comes from outside (target names,
 //! error texts) can inject a tag: it is escaped like all other text. [`html`] also
-//! guarantees balanced tags whatever the input looks like.
+//! guarantees balanced tags whatever the input looks like. Anything that shows a
+//! stored message outside Telegram (email, dashboard, CSV dump) must go through
+//! [`plain`].
 
 /// Start of a bold part.
 pub const BOLD_ON: char = '\u{E000}';
