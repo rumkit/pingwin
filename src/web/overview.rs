@@ -100,6 +100,8 @@ fn last_rtt(t: &TargetOverview) -> String {
 
 /// Shown instead of a service's stale state when the last run did not probe it.
 pub(super) const NOT_CHECKED: &str = "not checked";
+/// The reason shown with it. A failed ping is the only thing that skips a service
+/// today (`probe::with_skipped_services`); revisit this if that changes.
 pub(super) const NOT_CHECKED_WHY: &str = "ping failed";
 
 /// True if the last run recorded `kind` as skipped (SOW 4.2: a failed ping skips

@@ -278,7 +278,8 @@ async fn services_skipped_by_a_failed_ping_show_as_not_checked() {
             "{uri}: {page}"
         );
         assert!(page.contains("(ping failed)"), "{uri}");
-        assert!(page.contains("st-unchecked"), "{uri}");
+        // The badge itself is grey (the target page legend also has st-unchecked).
+        assert!(page.contains("badge st-unchecked"), "{uri}");
         assert_eq!(count(&page, "<strong>Online</strong>"), 1, "{uri}"); // only ping
     }
     let (_, frag) = html(&h, &cookie, &state_uri).await;

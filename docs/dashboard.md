@@ -59,16 +59,16 @@ notifier uses). Every page says which zone it uses.
   last check did not probe because the ping failed shows a grey "not checked
   (ping failed)" badge instead of its stored state, which may be out of date (the
   state machine leaves it unchanged, SOW 4.2); the next check that probes it
-  brings the normal badge back. The next check
-  reads "checking..." while a check runs or its time is not decided yet, and is
-  tagged "re-check" when the next (or running) check is a re-check after a
+  brings the normal badge back. The next check reads "checking..." while a check
+  runs or its time is not decided yet, and is tagged "re-check" when the next (or running) check is a re-check after a
   failure. A warning banner appears when both notification channels are failing
   (no alert can be delivered). One refresh reads the display time zone, one store
   read transaction for all targets, the scheduler's in-memory next-run map and the
   notifier status (a few small settings reads); nothing grows with the history.
 - **Target detail** (`/targets/{id}?range=24h|7d|30d|1y`): the current states
   (same badges as the overview; "since <time>" is a tooltip and screen-reader
-  text, and a "not checked" badge carries "last state X since <time>") with the last check, last RTT and next check (this block refreshes every 10 s
+  text, and a "not checked" badge carries "last state X since <time>") with the
+  last check, last RTT and next check (this block refreshes every 10 s
   through `/targets/{id}/fragments/state`; the timeline, chart, history and range
   links do not, so the range and page you are viewing never jump), a
   **status timeline** per subject (server-side SVG with a legend and a text
