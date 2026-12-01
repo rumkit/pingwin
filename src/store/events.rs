@@ -151,7 +151,8 @@ impl Store {
     /// optionally only those of one target and/or one kind.
     ///
     /// Like [`Store::events_for_target`] this is a filtered scan of the time-keyed
-    /// table, which is fine at this scale.
+    /// table: a filter that matches rarely (or not at all) walks the whole log.
+    /// That is fine at this scale (a few events per check, pruned by retention).
     pub async fn events_newest_first(
         &self,
         before: Option<(i64, u32)>,

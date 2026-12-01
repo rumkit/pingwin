@@ -358,9 +358,11 @@
   first state). Timeline and chart are drawn as server-side SVG styled by CSS
   classes, so the CSP needs no relaxation. The history uses plain "Older" links
   instead of htmx "load more": it works without JavaScript and keeps every page
-  addressable. The event type filter is applied by the page, not the store (the
-  store only filters by time and target), by scanning batches of 200 events up to
-  a budget; a page can then be short and the "Older" link continues the scan.
+  addressable. Each events page is one store read: it starts strictly before the
+  `(time, seq)` cursor and applies the target and type filters while it scans the
+  time-keyed log, so pages are always full and any number of events in one
+  millisecond pages correctly. A rare filter scans the whole log, which is fine at
+  this scale.
 - **Askama for templates** (`askama` 0.16, compile-time checked, no JS build
   step); htmx 2.0.11 is vendored rather than loaded from a CDN, so the dashboard
   works offline and the CSP can stay `default-src 'self'`.

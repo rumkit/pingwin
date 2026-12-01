@@ -443,6 +443,69 @@ async fn deleting_a_target_removes_its_data_but_not_other_targets() {
     );
 }
 
+#[tokio::test]
+async fn events_newest_first_pages_by_exact_key_and_filters() {
+    let (_dir, store) = open();
+    // Three events in one millisecond (seq 0, 1, 2), then two later ones.
+    for (time_ms, target, kind) in [
+        (1_000, 1, EventKind::StateChange),
+        (1_000, 2, EventKind::StateChange),
+        (1_000, 1, EventKind::TestMessage),
+        (2_000, 1, EventKind::StateChange),
+        (3_000, 2, EventKind::TestMessage),
+    ] {
+        let message = format!("{time_ms}/{target}");
+        store
+            .append_event(NewEvent::plain(time_ms, Some(target), kind, message))
+            .await
+            .unwrap();
+    }
+    let keys = |events: Vec<super::events::EventEntry>| -> Vec<(i64, u32)> {
+        events.iter().map(|e| (e.time_ms, e.seq)).collect()
+    };
+    let all = store
+        .events_newest_first(None, None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        keys(all),
+        [(3_000, 0), (2_000, 0), (1_000, 2), (1_000, 1), (1_000, 0)]
+    );
+    // Strictly before the cursor, including within the same millisecond.
+    let before = store
+        .events_newest_first(Some((1_000, 2)), None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(keys(before), [(1_000, 1), (1_000, 0)]);
+    // Target filter, kind filter, both, and the limit.
+    let t1 = store
+        .events_newest_first(None, Some(1), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(keys(t1), [(2_000, 0), (1_000, 2), (1_000, 0)]);
+    let tests = store
+        .events_newest_first(None, None, Some(EventKind::TestMessage), 10)
+        .await
+        .unwrap();
+    assert_eq!(keys(tests), [(3_000, 0), (1_000, 2)]);
+    let both = store
+        .events_newest_first(None, Some(2), Some(EventKind::StateChange), 10)
+        .await
+        .unwrap();
+    assert_eq!(keys(both), [(1_000, 1)]);
+    let limited = store
+        .events_newest_first(None, Some(1), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(keys(limited), [(2_000, 0), (1_000, 2)]);
+    // No match at all: empty, not an error.
+    let none = store
+        .events_newest_first(None, Some(9), None, 10)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}
+
 #[test]
 fn a_second_open_reports_the_lock() {
     let dir = tempfile::tempdir().unwrap();

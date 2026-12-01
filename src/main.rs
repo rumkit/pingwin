@@ -252,4 +252,10 @@ mod tests {
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
     }
+
+    #[test]
+    fn no_subcommand_means_serve() {
+        let cli = Cli::try_parse_from(["pingwin"]).unwrap();
+        assert!(cli.command.is_none());
+    }
 }
