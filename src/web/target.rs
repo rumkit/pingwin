@@ -19,14 +19,13 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
 
 use super::SharedState;
 use super::chart::{self, Bucket};
 use super::labels::{rtt_text, state_class, state_label, trigger_label};
-use super::pages::{Layout, error_page_with, render, store_error};
+use super::pages::{Layout, render, store_error, target_not_found};
 use super::session::Session;
 use super::timefmt::{TimeFmt, now_ms};
 use super::timeline::{self, StateChange, TimelineRow};
@@ -295,6 +294,7 @@ fn run_row(run: &RunEntry, fmt: &TimeFmt) -> RunRow {
 #[template(path = "target.html")]
 struct TargetTemplate {
     layout: Layout,
+    id: u32,
     name: String,
     host: String,
     enabled: bool,
@@ -370,20 +370,12 @@ pub async fn page(
     Query(query): Query<TargetQuery>,
 ) -> Response {
     let layout = Layout::logged_in(&session, "overview");
-    let not_found = |layout| {
-        error_page_with(
-            layout,
-            StatusCode::NOT_FOUND,
-            "Target not found",
-            "There is no target with this id. It may have been deleted.",
-        )
-    };
     let Ok(id) = id.parse::<u32>() else {
-        return not_found(layout);
+        return target_not_found(layout);
     };
     let target = match state.store.get_target(id).await {
         Ok(Some(t)) => t,
-        Ok(None) => return not_found(layout),
+        Ok(None) => return target_not_found(layout),
         Err(e) => return store_error(&e),
     };
 
@@ -484,6 +476,7 @@ pub async fn page(
 
     render(&TargetTemplate {
         layout,
+        id,
         name: target.row.name,
         host: target.row.host,
         enabled: target.row.enabled,

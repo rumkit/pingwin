@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Settings - pingwin{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% if saved %}<p class="banner ok" role="status">Settings saved. They apply from the next check; no restart is needed.</p>{% endif %}
+<form method="post" action="/settings" class="card form">
+  <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+
+  <fieldset>
+    <legend>Checks</legend>
+    <label for="s-rdelay">Retry delay (seconds)</label>
+    <input id="s-rdelay" name="retry_delay_secs" type="number" inputmode="numeric" value="{{ form.retry_delay_secs }}" min="10" max="86400" required>
+    <p class="hint">How long to wait before re-checking a target that failed (default 180). A target can override this.</p>
+    {% if let Some(e) = errors.retry_delay %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="s-rcount">Retries before Offline</label>
+    <input id="s-rcount" name="retry_count" type="number" inputmode="numeric" value="{{ form.retry_count }}" min="0" max="10" required>
+    <p class="hint">Re-checks after the first failure before a subject goes Offline and an alert is sent (default 1). A target can override this.</p>
+    {% if let Some(e) = errors.retry_count %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="s-timeout">Service timeout (seconds)</label>
+    <input id="s-timeout" name="service_timeout_secs" type="number" inputmode="numeric" value="{{ form.service_timeout_secs }}" min="1" max="60" required>
+    <p class="hint">Timeout of one SSH or HTTPS probe (default 5, at most 60).</p>
+    {% if let Some(e) = errors.service_timeout %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+  </fieldset>
+
+  <fieldset>
+    <legend>Data</legend>
+    <label for="s-retention">Retention (days)</label>
+    <input id="s-retention" name="retention_days" type="number" inputmode="numeric" value="{{ form.retention_days }}" min="1" max="3650" required>
+    <p class="hint">History older than this is deleted by the daily job (default 365).</p>
+    {% if let Some(e) = errors.retention %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+    <label for="s-tz">Display time zone</label>
+    <input id="s-tz" name="display_tz" type="text" value="{{ form.display_tz }}" autocapitalize="none" spellcheck="false">
+    <p class="hint">An IANA name such as <code>Europe/Dublin</code> or <code>UTC</code>. Times are stored in UTC and shown in this zone.</p>
+    {% if let Some(e) = errors.tz %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+  </fieldset>
+
+  <fieldset>
+    <legend>Heartbeat</legend>
+    <label class="check"><input type="checkbox" name="heartbeat_enabled" value="on"{% if form.heartbeat_on() %} checked{% endif %}> Send a daily summary message</label>
+    <label for="s-hbtime">Time of day (display time zone, HH:MM)</label>
+    <input id="s-hbtime" name="heartbeat_time" type="text" inputmode="numeric" value="{{ form.heartbeat_time }}" placeholder="08:00" maxlength="5">
+    {% if let Some(e) = errors.heartbeat_time %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+  </fieldset>
+
+  <div class="actions">
+    <button type="submit">Save settings</button>
+  </div>
+</form>
+{% endblock %}

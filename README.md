@@ -125,13 +125,50 @@ notifier uses). Every page says which zone it uses.
   **check history**: one row per run with the trigger and, per probe, the outcome,
   failure reason, detail and RTT. The history pages with "Older checks" /
   "Newest" links. The history is not limited to the chosen range: "Older checks"
-  keeps going back past the start of the range, to the first stored run. The
-  "Export CSV" link is a disabled placeholder until
-  milestone 6. An unknown id gives a 404 page.
+  keeps going back past the start of the range, to the first stored run. "Export
+  CSV" downloads the selected range (see below). An unknown id gives a 404 page.
 - **Events** (`/events?target=<id>&kind=<type>`): the event log, newest first,
   filterable by target and by type (state changes, notifications sent / failed /
   discarded, channel outages and recoveries, test messages, target changes). State
   changes show the subject, the old and new state and the failure reason.
+
+### Dashboard pages (write)
+
+Every change is a POST with the CSRF token (see "Dashboard login, sessions and
+CSRF"); a missing or wrong token gives 403 and changes nothing.
+
+- **Add target** (`/targets/new`, the "Add target" button on the overview) and
+  **Edit** (`/targets/{id}/edit`, a button on the target page): name (unique,
+  case-insensitive), host (IP address or host name), enabled, interval (in
+  minutes, 5 to 10080), an SSH service with its port, an HTTPS service with port,
+  optional SNI / Host name and optional `GET /`, and optional per-target retry
+  delay and retry count (empty means the global setting). Each field is checked on
+  the server; a bad value re-renders the form (status 422) with a message next to
+  the field and keeps what was typed. Saving tells the scheduler, so a new target
+  is checked within seconds and an edit applies without a restart. Adds, edits and
+  deletes are logged as "target changes" events.
+- **Delete** (`/targets/{id}/delete`): a confirmation page first; the POST from
+  there deletes the target **and its history** (subjects, checks, probe results).
+  The event log keeps its entries. To stop checking without losing history, untick
+  "Enabled".
+- **Check now**: a button on every overview card ("Check all now" above the list)
+  and on the target page. On the overview it is an htmx request: the card list is
+  replaced by the refreshed fragment with a one-line notice ("Check started", "a
+  check is already running", "this target is paused"), no page reload. The button
+  on the target page is a plain form post that redirects back. A manual check does
+  not shift the regular schedule.
+- **Settings** (`/settings`): retry delay (10 to 86400 s, default 180), retry count
+  (0 to 10, default 1), service timeout (1 to 60 s, default 5), retention (1 to
+  3650 days, default 365), display time zone (an IANA name, empty means UTC) and
+  the daily heartbeat (on/off and the `HH:MM` time in the display zone). All
+  values are validated and written in one transaction; nothing needs a restart
+  (the scheduler reads the retry and timeout settings at the start of each check,
+  the retention job reads its value when it runs).
+- **Export CSV** (`/targets/{id}/export.csv?range=24h|7d|30d|1y`): the runs of the
+  selected range in the format described under "CSV format", as a download named
+  `pingwin-<target>-<range>.csv`. It is streamed one page of runs at a time, so a
+  year of history does not sit in memory; an error after the download started
+  aborts the connection instead of ending the file as if it were complete.
 
 Both lists use **cursor pagination**: the "older" link carries the key of the last
 row shown (`before=<time>` for the history, `before=<time>.<seq>` for events), so
@@ -1143,3 +1180,12 @@ master are never cancelled.
   password check would let parallel requests all pass the check.
 - **Duplicate cookies:** if the browser sends several cookies of the same name
   (cookie tossing), each is tried and the first valid one is used.
+- **Write pages (milestone 6) go slightly beyond the SOW.** The interval is typed in
+  whole minutes (5 to 10080), not in free units, to keep the form simple. Retry
+  delay is limited to 10 s to 24 h and the retry count to 0 to 10 (the SOW gives no
+  bounds); the store itself stays lenient when it reads settings written by hand.
+  The overview also has "Check all now" (SOW section 4.4 lists "all"). The plain
+  form post of "Check now" works without JavaScript and redirects back; only htmx
+  requests get the fragment.
+- **`tokio-stream` is a dependency of the CSV download**: it turns the channel that
+  carries the CSV chunks into a response body. Pure Rust, no extra C code.

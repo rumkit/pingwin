@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }} - pingwin{% endblock %}
+{% block content %}
+<p class="crumb"><a href="{{ cancel_href }}">&larr; Back</a></p>
+<h1>{{ heading }}</h1>
+<form method="post" action="{{ action }}" class="card form">
+  <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+  {% if let Some(e) = errors.general %}<p class="error" role="alert">{{ e }}</p>{% endif %}
+
+  <label for="f-name">Name</label>
+  <input id="f-name" name="name" type="text" value="{{ form.name }}" maxlength="100" required>
+  {% if let Some(e) = errors.name %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+  <label for="f-host">Host</label>
+  <input id="f-host" name="host" type="text" value="{{ form.host }}" maxlength="253" required autocapitalize="none" spellcheck="false">
+  <p class="hint">An IP address or a host name.</p>
+  {% if let Some(e) = errors.host %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+  <label class="check"><input type="checkbox" name="enabled" value="on"{% if form.enabled_on() %} checked{% endif %}> Enabled (uncheck to pause checks)</label>
+
+  <label for="f-interval">Check every (minutes)</label>
+  <input id="f-interval" name="interval_minutes" type="number" inputmode="numeric" value="{{ form.interval_minutes }}" min="{{ min_minutes }}" max="{{ max_minutes }}" required>
+  <p class="hint">From {{ min_minutes }} minutes to {{ max_minutes }} (7 days). 60 = hourly.</p>
+  {% if let Some(e) = errors.interval %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+
+  <fieldset>
+    <legend>SSH</legend>
+    <label class="check"><input type="checkbox" name="ssh_enabled" value="on"{% if form.ssh_on() %} checked{% endif %}> Check SSH (connect and read the <code>SSH-</code> banner)</label>
+    <label for="f-ssh-port">Port</label>
+    <input id="f-ssh-port" name="ssh_port" type="number" inputmode="numeric" value="{{ form.ssh_port }}" min="1" max="65535">
+    {% if let Some(e) = errors.ssh_port %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+  </fieldset>
+
+  <fieldset>
+    <legend>HTTPS</legend>
+    <label class="check"><input type="checkbox" name="https_enabled" value="on"{% if form.https_on() %} checked{% endif %}> Check HTTPS (connect and complete the TLS handshake)</label>
+    <label for="f-https-port">Port</label>
+    <input id="f-https-port" name="https_port" type="number" inputmode="numeric" value="{{ form.https_port }}" min="1" max="65535">
+    {% if let Some(e) = errors.https_port %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+    <label for="f-sni">SNI / Host name</label>
+    <input id="f-sni" name="https_sni" type="text" value="{{ form.https_sni }}" autocapitalize="none" spellcheck="false">
+    <p class="hint">Leave empty to use the host above.</p>
+    {% if let Some(e) = errors.https_sni %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+    <label class="check"><input type="checkbox" name="https_get" value="on"{% if form.https_get_on() %} checked{% endif %}> Also send <code>GET /</code> and record the status code</label>
+  </fieldset>
+
+  <fieldset>
+    <legend>Re-checks (optional)</legend>
+    <p class="hint">Empty means: use the global value from Settings.</p>
+    <label for="f-rdelay">Retry delay (seconds)</label>
+    <input id="f-rdelay" name="retry_delay_secs" type="number" inputmode="numeric" value="{{ form.retry_delay_secs }}" min="10" max="86400">
+    {% if let Some(e) = errors.retry_delay %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+    <label for="f-rcount">Retries before Offline</label>
+    <input id="f-rcount" name="retry_count" type="number" inputmode="numeric" value="{{ form.retry_count }}" min="0" max="10">
+    {% if let Some(e) = errors.retry_count %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
+  </fieldset>
+
+  <div class="actions">
+    <button type="submit">{{ submit_label }}</button>
+    <a class="button secondary" href="{{ cancel_href }}">Cancel</a>
+  </div>
+</form>
+{% endblock %}

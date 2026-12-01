@@ -9,15 +9,16 @@
 
 use askama::Template;
 use axum::Extension;
-use axum::extract::State;
-use axum::response::Response;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Redirect, Response};
 
 use super::SharedState;
 use super::labels::{rtt_text, state_class, state_label};
 use super::pages::{Layout, render, store_error};
 use super::session::Session;
 use super::timefmt::TimeFmt;
-use crate::scheduler::{NextRunInfo, NextRunMap};
+use crate::scheduler::{CheckNowResult, NextRunInfo, NextRunMap};
 use crate::store::StoreError;
 use crate::store::codes::{FailureReason, ProbeOutcome, SubjectKind, SubjectState, Trigger};
 use crate::store::overview::TargetOverview;
@@ -147,9 +148,17 @@ struct FragmentTemplate {
     cards: Vec<TargetCard>,
     both_failing: bool,
     zone: String,
+    /// CSRF token for the "Check now" forms (they also work without JavaScript).
+    csrf_token: String,
+    /// Result of the last "Check now", shown once above the cards.
+    notice: Option<String>,
 }
 
-async fn fragment_data(state: &SharedState) -> Result<FragmentTemplate, StoreError> {
+async fn fragment_data(
+    state: &SharedState,
+    session: &Session,
+    notice: Option<String>,
+) -> Result<FragmentTemplate, StoreError> {
     let fmt = TimeFmt::load(&state.store).await;
     let overview = state.store.overview().await?;
     let next_runs = state
@@ -173,6 +182,8 @@ async fn fragment_data(state: &SharedState) -> Result<FragmentTemplate, StoreErr
             .collect(),
         both_failing,
         zone: fmt.zone_name(),
+        csrf_token: session.csrf_token.clone(),
+        notice,
     })
 }
 
@@ -186,11 +197,87 @@ pub async fn page(Extension(session): Extension<Session>) -> Response {
 }
 
 /// `GET /fragments/overview`
-pub async fn fragment(State(state): State<SharedState>) -> Response {
-    match fragment_data(&state).await {
+pub async fn fragment(
+    State(state): State<SharedState>,
+    Extension(session): Extension<Session>,
+) -> Response {
+    match fragment_data(&state, &session, None).await {
         Ok(data) => render(&data),
         Err(e) => store_error(&e),
     }
+}
+
+/// What to tell the user about a "Check now" for one target.
+fn check_now_notice(result: Option<CheckNowResult>) -> String {
+    match result {
+        Some(CheckNowResult::Started) => "Check started.",
+        Some(CheckNowResult::Busy) => {
+            "A check of this target is already running (or it is still loading). Try again shortly."
+        }
+        Some(CheckNowResult::Disabled) => "This target is paused. Enable it to check it.",
+        Some(CheckNowResult::Unknown) => "No such target (it may have been deleted).",
+        None => "The scheduler is not running, so no check was started.",
+    }
+    .to_owned()
+}
+
+/// Answer a "Check now" POST. htmx (the overview buttons) gets the refreshed
+/// fragment, which replaces the card list without a page reload. A plain form post
+/// (the button on the target page, or no JavaScript) is redirected back instead.
+async fn after_check(
+    state: &SharedState,
+    session: &Session,
+    headers: &HeaderMap,
+    notice: String,
+    back_to: String,
+) -> Response {
+    if !headers.contains_key("hx-request") {
+        return Redirect::to(&back_to).into_response();
+    }
+    match fragment_data(state, session, Some(notice)).await {
+        Ok(data) => render(&data),
+        Err(e) => store_error(&e),
+    }
+}
+
+/// `POST /targets/{id}/check-now`: start a manual check of one target. It does not
+/// shift the regular schedule (the scheduler's rule, SOW section 4.4).
+pub async fn check_now(
+    State(state): State<SharedState>,
+    Extension(session): Extension<Session>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(id) = id.parse::<u32>() else {
+        return super::pages::target_not_found(Layout::logged_in(&session, "overview"));
+    };
+    let result = match &state.scheduler {
+        Some(scheduler) => scheduler.check_now(id).await,
+        None => None,
+    };
+    let notice = check_now_notice(result);
+    after_check(&state, &session, &headers, notice, format!("/targets/{id}")).await
+}
+
+/// `POST /check-all`: start a manual check of every enabled target.
+pub async fn check_all(
+    State(state): State<SharedState>,
+    Extension(session): Extension<Session>,
+    headers: HeaderMap,
+) -> Response {
+    let result = match &state.scheduler {
+        Some(scheduler) => scheduler.check_all().await,
+        None => None,
+    };
+    let notice = match result {
+        None => "The scheduler is not running, so no check was started.".to_owned(),
+        Some(r) if r.busy == 0 => format!("Started {} check(s).", r.started),
+        Some(r) => format!(
+            "Started {} check(s); {} already running.",
+            r.started, r.busy
+        ),
+    };
+    after_check(&state, &session, &headers, notice, "/".to_owned()).await
 }
 
 #[cfg(test)]

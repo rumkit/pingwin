@@ -5,7 +5,9 @@
 //! - `session`: signed cookies (how they work is explained there)
 //! - `csrf`: the token check for POST requests
 //! - `rate_limit`: failed-login limiter
-//! - `pages`: the HTML pages and htmx fragments (askama templates in `templates/`)
+//! - `pages`: shared page plumbing (askama templates live in `templates/`)
+//! - `overview`, `target`, `events`: the read-only pages; `target_form`, `settings`:
+//!   the pages that change data; `csv_export`: the CSV download
 //! - `assets`: CSS/JS embedded in the binary
 //!
 //! Only `/health`, `/login` and `/assets/*` are reachable without a session.
@@ -14,13 +16,16 @@ mod assets;
 mod auth;
 mod chart;
 mod csrf;
+mod csv_export;
 mod events;
 mod labels;
 mod overview;
 mod pages;
 mod rate_limit;
 mod session;
+mod settings;
 mod target;
+mod target_form;
 mod timefmt;
 mod timeline;
 
@@ -152,9 +157,24 @@ pub fn router(state: SharedState) -> Router {
     let protected = Router::new()
         .route("/", get(overview::page))
         .route("/fragments/overview", get(overview::fragment))
+        .route("/check-all", post(overview::check_all))
+        .route(
+            "/targets/new",
+            get(target_form::new_page).post(target_form::create),
+        )
         .route("/targets/{id}", get(target::page))
+        .route(
+            "/targets/{id}/edit",
+            get(target_form::edit_page).post(target_form::update),
+        )
+        .route(
+            "/targets/{id}/delete",
+            get(target_form::delete_page).post(target_form::delete),
+        )
+        .route("/targets/{id}/check-now", post(overview::check_now))
+        .route("/targets/{id}/export.csv", get(csv_export::export))
         .route("/events", get(events::page))
-        .route("/settings", get(pages::settings))
+        .route("/settings", get(settings::page).post(settings::save))
         .route("/notifications", get(pages::notifications))
         .route("/logout", post(auth::logout))
         .route_layer(middleware::from_fn_with_state(

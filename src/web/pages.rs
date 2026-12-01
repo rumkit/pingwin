@@ -1,5 +1,6 @@
 //! Shared page plumbing: the layout data, template rendering, error pages and the
-//! placeholder pages. The real pages live in `overview`, `target` and `events`.
+//! placeholder pages. The real pages live in `overview`, `target`, `events`,
+//! `target_form` and `settings`.
 //! Each page is an askama template struct; the HTML is in `templates/`. Templates
 //! are compiled into the binary and checked at build time (a typo in a field name
 //! is a compile error).
@@ -109,6 +110,16 @@ pub fn error_page_with(layout: Layout, status: StatusCode, title: &str, message:
     resp
 }
 
+/// The 404 page for a target id that does not exist (any more).
+pub fn target_not_found(layout: Layout) -> Response {
+    error_page_with(
+        layout,
+        StatusCode::NOT_FOUND,
+        "Target not found",
+        "There is no target with this id. It may have been deleted.",
+    )
+}
+
 pub async fn not_found() -> Response {
     error_page(
         StatusCode::NOT_FOUND,
@@ -122,10 +133,6 @@ fn coming_soon(session: &Session, section: &'static str) -> Response {
         layout: Layout::logged_in(session, section),
         section,
     })
-}
-
-pub async fn settings(Extension(session): Extension<Session>) -> Response {
-    coming_soon(&session, "settings")
 }
 
 pub async fn notifications(Extension(session): Extension<Session>) -> Response {
