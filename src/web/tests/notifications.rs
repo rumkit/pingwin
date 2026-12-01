@@ -1101,12 +1101,15 @@ async fn clear_buttons_never_belong_to_the_settings_forms() {
         let first = form
             .split("<button")
             .skip(1)
-            // (Buttons with `formaction`, such as "Detect chat ID", are helpers, not Clear.)
-            .find(|b| {
-                let tag = b.split('>').next().unwrap();
-                !tag.contains("form=\"") && !tag.contains("formaction=")
-            })
+            // Buttons with `form="clear-..."` belong to another form.
+            .find(|b| !b.split('>').next().unwrap().contains(" form=\""))
             .unwrap();
+        // Enter submits with this button: it must be Save, posting to the save route
+        // (no `formaction`), not "Detect chat ID" or a test button.
+        assert!(
+            !first.split('>').next().unwrap().contains("formaction="),
+            "{action}: the first submit button has its own formaction: {first}"
+        );
         assert!(
             first.contains("Save"),
             "{action}: first own button is {first}"

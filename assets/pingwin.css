@@ -297,3 +297,7 @@ ul.chats { list-style: none; margin: 0.5rem 0; padding: 0; }
 ul.chats li { margin: 0.35rem 0; }
 ul.chats button { margin: 0 0.5rem 0 0; }
 .queued-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.5rem 0; }
+/* Hidden from view and assistive tech but still a real submit button: used as the
+   first button of a form so Enter saves. (display:none can be skipped by browsers
+   for implicit submission.) */
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }

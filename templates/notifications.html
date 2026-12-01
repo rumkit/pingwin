@@ -27,6 +27,8 @@
 
   <form method="post" action="/notifications/telegram" class="form">
     <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+    {# First submit button of the form, so Enter saves (not "Detect chat ID"). #}
+    <button type="submit" class="visually-hidden" tabindex="-1" aria-hidden="true">Save Telegram settings</button>
     <label class="check"><input type="checkbox" name="enabled" value="on"{% if tg.enabled %} checked{% endif %}> Enabled</label>
 
     <label for="tg-token">Bot token</label>
