@@ -278,6 +278,8 @@ form.form:not(.form-grid) { max-width: 34rem; }
 .form-col { min-width: 0; }
 .form-grid fieldset { min-width: 0; }
 .notify-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); gap: 1rem; align-items: start; margin-bottom: 1rem; }
+.secret-state { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0.35rem 0 0; color: var(--muted); font-size: 0.9rem; }
+.secret-state button { margin: 0; }
 .notify-grid > .card { margin: 0; min-width: 0; }
 form.form input[type="number"], form.form input[type="text"] {
   width: 100%;
