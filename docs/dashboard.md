@@ -121,7 +121,7 @@ new rows arriving meanwhile never shift or repeat a page.
 
 Charts are drawn on the server as inline SVG (no JavaScript, nothing inline that the
 Content-Security-Policy would block). The RTT chart reduces long ranges to at most
-500 points (min / average / max per time bucket). It reads only three small fields
+500 points (min / average / max per time bucket). It reads only two small fields
 per check (`Store::ping_series`), at most the newest 120 000, which covers a year of
 5-minute checks; the page says so when that limit applies. The y-axis is scaled to
 the 99th percentile of the per-bucket maximum RTT, so one spike does not flatten the chart;

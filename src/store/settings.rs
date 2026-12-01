@@ -216,14 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults() {
-        let s = settings(&[]);
-        assert_eq!(s.retry_delay, Duration::from_secs(180));
-        assert_eq!(s.retry_count, 1);
-        assert_eq!(s.service_timeout.get(), Duration::from_secs(5));
-    }
-
-    #[test]
     fn values_are_parsed_and_timeout_is_capped() {
         let s = settings(&[
             (RETRY_DELAY_SECS, "60"),
@@ -275,7 +267,8 @@ mod tests {
     }
 
     #[test]
-    fn garbage_falls_back_to_defaults() {
+    fn missing_or_garbage_values_fall_back_to_defaults() {
+        assert_eq!(settings(&[]), Settings::default());
         assert_eq!(settings(&[(RETRY_COUNT, "many")]), Settings::default());
     }
 

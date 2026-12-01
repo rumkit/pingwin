@@ -8,23 +8,9 @@
 //! shown, and the next page contains only events strictly older than that key.
 //! A key (not an offset) keeps pages stable while new events are appended.
 //!
-//! The store can filter by time and (with a scan) by target, but not by type, so
-//! the type filter is applied here. To still fill a page when most events are of
-//! other types, events are read in batches of `BATCH` and filtered until
-//! `PAGE_SIZE + 1` matches are found (the extra one only tells us that an older
-//! page exists). The scan stops after `MAX_BATCHES` batches; if it ran out of
-//! budget the page may be short, and the "Older" link continues from where the
-//! scan stopped, so nothing is skipped.
-//!
-//! The store's time filter is inclusive and ignores `seq`, so each read asks for
-//! `SAME_MS_SLACK` extra rows to be able to step over events of the cursor's own
-//! millisecond that were already shown.
-//!
-//! Known limit: if more than `SAME_MS_SLACK` events share the cursor's own
-//! millisecond, the read returns only rows already shown, nothing moves forward
-//! and the page ends with an "Older" link to the same position. Events are written
-//! one at a time by one process, so a burst that large in a single millisecond is
-//! not expected; the SOW's volumes are a few events per check.
+//! One page is one store read ([`Store::events_newest_first`]) that applies the
+//! target and type filters while it scans and stops after `PAGE_SIZE + 1` matches
+//! (the extra one only tells us that an older page exists).
 
 use std::collections::HashMap;
 
@@ -45,9 +31,6 @@ use crate::store::targets::Target;
 use crate::store::{Store, StoreError};
 
 pub const PAGE_SIZE: usize = 50;
-const BATCH: usize = 200;
-const MAX_BATCHES: usize = 10;
-const SAME_MS_SLACK: usize = 64;
 
 /// Position in the event log: `(time_ms, seq)`.
 pub type Cursor = (i64, u32);
@@ -74,68 +57,21 @@ pub struct EventPage {
     pub next: Option<Cursor>,
 }
 
-/// One bounded read: events strictly older than `cursor`, newest first, at most
-/// `n`, and whether the log has nothing older than what was returned.
-///
-/// The read asks for `n + SAME_MS_SLACK` rows, so it can return more than `n` after
-/// filtering. The surplus is cut off by `take(n)`; then the log is NOT exhausted
-/// even if the store returned fewer rows than it was asked for, and the caller's
-/// cursor (the last row returned) points right before the first cut-off row.
-async fn read_batch(
-    store: &Store,
-    target: Option<u32>,
-    cursor: Option<Cursor>,
-    n: usize,
-) -> Result<(Vec<EventEntry>, bool), StoreError> {
-    let to = cursor.map_or(i64::MAX, |c| c.0);
-    let want = n + SAME_MS_SLACK;
-    let raw = match target {
-        Some(id) => store.events_for_target(id, 0, to, want).await?,
-        None => store.events_between(0, to, want).await?,
-    };
-    let store_done = raw.len() < want;
-    let mut fresh = raw
-        .into_iter()
-        .filter(|e| cursor.is_none_or(|c| (e.time_ms, e.seq) < c));
-    let events: Vec<EventEntry> = fresh.by_ref().take(n).collect();
-    // Rows left over after `take` are still unread.
-    let cut_off = fresh.next().is_some();
-    Ok((events, store_done && !cut_off))
-}
-
-/// Read one page of the event log (see the module docs for the algorithm).
+/// Read one page of the event log (see the module docs).
 pub async fn read_page(
     store: &Store,
     filter: &Filter,
     before: Option<Cursor>,
 ) -> Result<EventPage, StoreError> {
-    let mut events: Vec<EventEntry> = Vec::new();
-    let mut cursor = before;
-    let mut exhausted = false;
-    'scan: for _ in 0..MAX_BATCHES {
-        let (batch, done) = read_batch(store, filter.target, cursor, BATCH).await?;
-        exhausted = done;
-        for e in batch {
-            cursor = Some((e.time_ms, e.seq));
-            if filter.kind.is_none_or(|k| k == e.kind) {
-                events.push(e);
-                if events.len() > PAGE_SIZE {
-                    break 'scan;
-                }
-            }
-        }
-        if exhausted {
-            break;
-        }
-    }
-    if events.len() > PAGE_SIZE {
+    let mut events = store
+        .events_newest_first(before, filter.target, filter.kind, PAGE_SIZE + 1)
+        .await?;
+    let next = if events.len() > PAGE_SIZE {
         events.truncate(PAGE_SIZE);
-        let next = events.last().map(|e| (e.time_ms, e.seq));
-        return Ok(EventPage { events, next });
-    }
-    // Fewer than a full page: either the log is exhausted, or the scan budget ran
-    // out and the next page continues after the last event looked at.
-    let next = if exhausted { None } else { cursor };
+        events.last().map(|e| (e.time_ms, e.seq))
+    } else {
+        None
+    };
     Ok(EventPage { events, next })
 }
 

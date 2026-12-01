@@ -6,7 +6,7 @@
 //! it sets the signed session cookie (see `session.rs`) and redirects to `/`.
 
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Argon2, PasswordVerifier};
@@ -26,14 +26,13 @@ use super::{SharedState, csrf, pages};
 /// How long the login form stays valid (the pre-login cookie's lifetime).
 const LOGIN_FORM_SECS: u64 = 10 * 60;
 
+/// Current wall-clock time in Unix seconds (cookie expiry times are in seconds).
 pub(super) fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    u64::try_from(crate::time::now_ms() / 1000).unwrap_or(0)
 }
 
 /// htmx marks its requests with `HX-Request: true`.
-fn is_htmx(headers: &HeaderMap) -> bool {
+pub(super) fn is_htmx(headers: &HeaderMap) -> bool {
     headers.contains_key("hx-request")
 }
 

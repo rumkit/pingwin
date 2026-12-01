@@ -57,8 +57,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::scheduler::Clock;
 use crate::store::{Store, StoreError};
+use crate::time::{Clock, duration_ms};
 
 /// Rows deleted per write transaction.
 pub const BATCH_ROWS: usize = 10_000;
@@ -187,10 +187,6 @@ pub async fn check_clock(store: &Store, now_ms: i64) -> Result<Option<Skip>, Sto
         }
     }
     Ok(None)
-}
-
-fn duration_ms(d: Duration) -> i64 {
-    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// [`run_once`] behind the clock guard. `Ok(None)` means the run was skipped (a

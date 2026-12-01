@@ -30,6 +30,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use super::SharedState;
+use super::auth::is_htmx;
 use super::pages::{Layout, error_page_with, render, server_error, store_error};
 use super::session::Session;
 use super::timefmt::TimeFmt;
@@ -567,10 +568,6 @@ async fn page_response(state: &SharedState, session: &Session, ov: Overrides) ->
         *resp.status_mut() = code;
     }
     resp
-}
-
-fn is_htmx(headers: &HeaderMap) -> bool {
-    headers.contains_key("hx-request")
 }
 
 /// Answer a test action: the result fragment for htmx, the whole page otherwise.

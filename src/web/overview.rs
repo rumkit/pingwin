@@ -72,7 +72,7 @@ pub fn next_check(enabled: bool, info: Option<&NextRunInfo>, fmt: &TimeFmt) -> N
     };
     let recheck = info.retry || info.running == Some(Trigger::Retry);
     match info.at_ms {
-        Some(at) if !info.in_flight => NextCheck {
+        Some(at) if info.running.is_none() => NextCheck {
             text: fmt.datetime(at),
             recheck,
         },
@@ -231,7 +231,7 @@ async fn after_check(
     notice: String,
     back_to: String,
 ) -> Response {
-    if !headers.contains_key("hx-request") {
+    if !super::auth::is_htmx(headers) {
         return Redirect::to(&back_to).into_response();
     }
     match fragment_data(state, session, Some(notice)).await {
@@ -289,16 +289,10 @@ mod tests {
         TimeFmt::new(TimeZone::UTC)
     }
 
-    fn info(
-        at_ms: Option<i64>,
-        retry: bool,
-        in_flight: bool,
-        running: Option<Trigger>,
-    ) -> NextRunInfo {
+    fn info(at_ms: Option<i64>, retry: bool, running: Option<Trigger>) -> NextRunInfo {
         NextRunInfo {
             at_ms,
             retry,
-            in_flight,
             running,
         }
     }
@@ -309,26 +303,22 @@ mod tests {
         let t0 = 1_796_047_200_000;
         assert_eq!(next_check(false, None, &f).text, "paused");
         assert_eq!(next_check(true, None, &f).text, "-");
-        let planned = next_check(true, Some(&info(Some(t0), false, false, None)), &f);
+        let planned = next_check(true, Some(&info(Some(t0), false, None)), &f);
         assert_eq!(planned.text, "2026-11-30 14:00:00");
         assert!(!planned.recheck);
-        let retry = next_check(true, Some(&info(Some(t0), true, false, None)), &f);
+        let retry = next_check(true, Some(&info(Some(t0), true, None)), &f);
         assert!(retry.recheck);
-        let running = next_check(
-            true,
-            Some(&info(None, false, true, Some(Trigger::Scheduled))),
-            &f,
-        );
+        let running = next_check(true, Some(&info(None, false, Some(Trigger::Scheduled))), &f);
         assert!(running.text.starts_with("checking"));
         assert!(!running.recheck);
-        let rerun = next_check(
-            true,
-            Some(&info(None, false, true, Some(Trigger::Retry))),
-            &f,
-        );
+        let rerun = next_check(true, Some(&info(None, false, Some(Trigger::Retry))), &f);
         assert!(rerun.recheck);
         // Time known but a check is still in flight: still "checking".
-        let both = next_check(true, Some(&info(Some(t0), false, true, None)), &f);
+        let both = next_check(
+            true,
+            Some(&info(Some(t0), false, Some(Trigger::Manual))),
+            &f,
+        );
         assert!(both.text.starts_with("checking"));
     }
 }

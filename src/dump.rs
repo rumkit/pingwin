@@ -41,7 +41,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use crate::admin;
-use crate::export::{self, RunsCsv, csv_text, csv_writer, format_local, format_utc};
+use crate::export::{self, RunsCsv, csv_text, csv_writer, format_local, format_utc, opt};
 use crate::notify::config::load_display_tz;
 use crate::store::{Store, Target};
 
@@ -364,10 +364,6 @@ async fn write_files(
     Ok(summary)
 }
 
-fn opt<T: ToString>(value: Option<T>) -> String {
-    value.map(|v| v.to_string()).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,7 +455,8 @@ mod tests {
             out.path(),
             NOW_MS - DAY_MS - 1,
             NOW_MS - 1,
-            Some("WEB"),
+            // Looked up like names are made unique: trimmed, case-insensitive.
+            Some("  Web "),
             &TimeZone::UTC,
         )
         .await
@@ -538,24 +535,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read(out.path(), "targets.csv").len(), 3);
-    }
-
-    #[tokio::test]
-    async fn target_name_is_looked_up_like_uniqueness() {
-        let (_dir, store) = seeded().await;
-        let out = tempfile::tempdir().unwrap();
-        // Trimmed and case-insensitive.
-        let summary = dump_to(
-            &store,
-            out.path(),
-            i64::MIN,
-            i64::MAX,
-            Some("  Web "),
-            &TimeZone::UTC,
-        )
-        .await
-        .unwrap();
-        assert_eq!(summary.targets, 1);
     }
 
     #[tokio::test]

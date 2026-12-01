@@ -140,8 +140,7 @@ pub struct EventV1 {
     /// [`super::codes::EventKind`] code.
     pub kind: u8,
     /// Human-readable text, always set. The structured fields below carry the same
-    /// information for the timeline page (milestone 5), so it never has to parse
-    /// this text.
+    /// information for the timeline page, so it never has to parse this text.
     pub message: String,
     /// State changes only: [`super::codes::SubjectKind`] code of the subject.
     pub subject: Option<u8>,

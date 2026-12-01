@@ -28,20 +28,17 @@ use serde::Deserialize;
 use super::SharedState;
 use super::pages::{Layout, render, store_error, target_not_found};
 use super::session::Session;
-use super::timefmt::now_ms;
+use super::settings::{RETRY_COUNT_RANGE, RETRY_DELAY_RANGE, number};
 use crate::store::codes::EventKind;
 use crate::store::events::NewEvent;
 use crate::store::schema::TargetV1;
 use crate::store::targets::{MAX_INTERVAL, MIN_INTERVAL};
 use crate::store::{StoreError, Target};
+use crate::time::now_ms;
 
 /// Interval limits in whole minutes, for the form (the form asks in minutes).
 const MIN_MINUTES: u32 = (MIN_INTERVAL.as_secs() / 60) as u32;
 const MAX_MINUTES: u32 = (MAX_INTERVAL.as_secs() / 60) as u32;
-/// Allowed range of a per-target retry delay, in seconds.
-const RETRY_DELAY_RANGE: std::ops::RangeInclusive<u32> = 10..=86_400;
-/// Allowed range of a per-target retry count.
-const RETRY_COUNT_RANGE: std::ops::RangeInclusive<u32> = 0..=10;
 const DEFAULT_INTERVAL_MINUTES: u32 = 60;
 const MAX_NAME_CHARS: usize = 100;
 
@@ -133,23 +130,6 @@ pub struct FormErrors {
 impl FormErrors {
     fn is_empty(&self) -> bool {
         *self == Self::default()
-    }
-}
-
-/// A whole number in `range`, or a message naming the field.
-fn number(text: &str, range: &std::ops::RangeInclusive<u32>, what: &str) -> Result<u32, String> {
-    let n: u32 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("{what} must be a whole number"))?;
-    if range.contains(&n) {
-        Ok(n)
-    } else {
-        Err(format!(
-            "{what} must be between {} and {}",
-            range.start(),
-            range.end()
-        ))
     }
 }
 

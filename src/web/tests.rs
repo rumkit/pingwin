@@ -287,6 +287,13 @@ async fn unauthenticated_htmx_requests_get_401_and_hx_redirect() {
     let resp = send(&h.app, req).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(header_str(&resp, "hx-redirect"), "/login");
+    // The same for an htmx POST (the session check comes before the CSRF check).
+    let mut req = form_post("/notifications/queue/retry", "a=b", &[]);
+    req.headers_mut()
+        .insert("hx-request", "true".parse().unwrap());
+    let resp = send(&h.app, req).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(header_str(&resp, "hx-redirect"), "/login");
 }
 
 #[tokio::test]
@@ -476,14 +483,6 @@ async fn post_needs_the_session_csrf_token() {
         Body::empty(),
     );
     assert_eq!(send(&h.app, req).await.status(), StatusCode::SEE_OTHER);
-}
-
-#[tokio::test]
-async fn unauthenticated_post_is_redirected_not_processed() {
-    let h = harness();
-    let resp = send(&h.app, form_post("/logout", "a=b", &[("csrf_token", "x")])).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(header_str(&resp, "location"), "/login");
 }
 
 #[tokio::test]

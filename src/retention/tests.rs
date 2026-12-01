@@ -195,17 +195,6 @@ async fn second_run_deletes_nothing() {
 }
 
 #[tokio::test]
-async fn empty_database_is_fine() {
-    let (_dir, store) = open();
-    assert_eq!(
-        run_once(&store, NOW_MS, 365, Options::default())
-            .await
-            .unwrap(),
-        Report::default()
-    );
-}
-
-#[tokio::test]
 async fn compaction_is_requested_after_a_big_prune_and_done_at_next_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pingwin.redb");

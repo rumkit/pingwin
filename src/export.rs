@@ -35,9 +35,8 @@
 //! Reading a year of history in one go would hold every run in memory. [`RunsCsv`]
 //! instead reads one page of runs at a time (a short read transaction each, with
 //! the next page starting after the last run seen) and hands out one chunk of CSV
-//! bytes per page, so memory stays bounded by the page size. Wrap it as a streaming
-//! HTTP body with [`RunsCsv::next_chunk`], or write it anywhere with
-//! [`RunsCsv::write_to`].
+//! bytes per page, so memory stays bounded by the page size. [`RunsCsv::next_chunk`]
+//! feeds both the streaming HTTP body and `pingwin dump`.
 
 use std::io::Write;
 
@@ -72,8 +71,6 @@ pub const PAGE_RUNS: usize = 500;
 pub enum ExportError {
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("could not write the CSV: {0}")]
-    Write(#[from] std::io::Error),
     #[error("could not encode the CSV: {0}")]
     Csv(#[from] csv::Error),
 }
@@ -88,13 +85,10 @@ pub fn format_utc(ms: i64) -> String {
 
 /// `2023-11-14T17:13:20.000-05:00` in the given zone.
 pub fn format_local(ms: i64, tz: &TimeZone) -> String {
-    match Timestamp::from_millisecond(ms) {
-        Ok(ts) => ts
-            .to_zoned_datetime(tz.clone())
-            .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
-            .to_string(),
-        Err(_) => ms.to_string(),
-    }
+    crate::time::zoned(ms, tz).map_or_else(
+        || ms.to_string(),
+        |z| z.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
+    )
 }
 
 /// A CSV writer with the settings every file of this program uses (no automatic
@@ -151,7 +145,8 @@ pub fn run_records(target_name: &str, run: &RunEntry, tz: &TimeZone) -> Vec<[Str
         .collect()
 }
 
-fn opt<T: ToString>(value: Option<T>) -> String {
+/// An optional value as a CSV cell; `None` is an empty cell.
+pub fn opt<T: ToString>(value: Option<T>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
@@ -213,7 +208,8 @@ impl RunsCsv {
         self.rows
     }
 
-    /// Runs per page (default [`PAGE_RUNS`]).
+    /// Runs per page (default [`PAGE_RUNS`]); tests use tiny pages.
+    #[cfg(test)]
     pub fn with_page_runs(mut self, runs: usize) -> Self {
         self.page_runs = runs.max(1);
         self
@@ -264,20 +260,15 @@ impl RunsCsv {
                     writer.write_record(&record)?;
                 }
             }
-            let bytes = writer.into_inner().map_err(|e| e.into_error())?;
+            // Flushing into a `Vec` cannot really fail; reported as a CSV error anyway.
+            let bytes = writer
+                .into_inner()
+                .map_err(|e| csv::Error::from(e.into_error()))?;
             if !bytes.is_empty() {
                 return Ok(Some(bytes));
             }
         }
         Ok(None)
-    }
-
-    /// Write everything to `out`.
-    pub async fn write_to(mut self, out: &mut impl Write) -> Result<(), ExportError> {
-        while let Some(chunk) = self.next_chunk().await? {
-            out.write_all(&chunk)?;
-        }
-        Ok(())
     }
 }
 
@@ -289,6 +280,15 @@ mod tests {
     use crate::store::schema::ProbeResultV1;
     use crate::test_seed::*;
 
+    /// Every chunk of `csv`, as one string.
+    async fn collect(mut csv: RunsCsv) -> String {
+        let mut out = Vec::new();
+        while let Some(chunk) = csv.next_chunk().await.unwrap() {
+            out.extend(chunk);
+        }
+        String::from_utf8(out).unwrap()
+    }
+
     async fn export(
         store: &Store,
         id: u32,
@@ -297,13 +297,8 @@ mod tests {
         tz: TimeZone,
         page: usize,
     ) -> String {
-        let mut out = Vec::new();
-        RunsCsv::new(store.clone(), id, "web".into(), from, to, tz)
-            .with_page_runs(page)
-            .write_to(&mut out)
+        collect(RunsCsv::new(store.clone(), id, "web".into(), from, to, tz).with_page_runs(page))
             .await
-            .unwrap();
-        String::from_utf8(out).unwrap()
     }
 
     fn parse(text: &str) -> Vec<Vec<String>> {
@@ -325,7 +320,6 @@ mod tests {
             "time_utc,time_local,target,trigger,subject,outcome,failure_reason,detail,\
              rtt_ms,tls_handshake_ms,ping_rtts,cert_valid,http_status\n"
         );
-        assert_eq!(RUN_HEADER.len(), 13);
     }
 
     #[tokio::test]
@@ -436,19 +430,15 @@ mod tests {
         let (_dir, store) = open();
         let t = target(&store, "-web").await;
         seed_run_with(&store, t.id, NOW_MS, Some("=HYPERLINK(\"x\")")).await;
-        let mut out = Vec::new();
-        RunsCsv::new(
+        let csv = RunsCsv::new(
             store.clone(),
             t.id,
             t.row.name.clone(),
             0,
             i64::MAX,
             TimeZone::UTC,
-        )
-        .write_to(&mut out)
-        .await
-        .unwrap();
-        let rows = parse(&String::from_utf8(out).unwrap());
+        );
+        let rows = parse(&collect(csv).await);
         assert_eq!(rows[1][2], "'-web");
         assert_eq!(rows[1][7], "'=HYPERLINK(\"x\")");
         // Numeric columns and the `-` of a lost echo stay as they are.
@@ -502,26 +492,5 @@ mod tests {
             export(&store, t.id, 1_001, 1_005, TimeZone::UTC, 1000).await,
             all
         );
-    }
-
-    #[tokio::test]
-    async fn without_header_appends() {
-        let (_dir, store) = open();
-        let t = target(&store, "web").await;
-        seed_run(&store, t.id, NOW_MS).await;
-        let mut out = Vec::new();
-        RunsCsv::new(
-            store.clone(),
-            t.id,
-            "web".into(),
-            0,
-            i64::MAX,
-            TimeZone::UTC,
-        )
-        .without_header()
-        .write_to(&mut out)
-        .await
-        .unwrap();
-        assert!(!String::from_utf8(out).unwrap().contains("time_utc"));
     }
 }

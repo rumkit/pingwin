@@ -84,6 +84,7 @@ use std::time::Duration;
 
 use crate::store::codes::{FailureReason, SubjectState};
 use crate::store::schema::SubjectV1;
+use crate::time::{duration_ms, elapsed};
 
 /// The state of one subject. Owned by this module, so the rules never have to deal
 /// with the database's `Unknown(u8)` fallback (see [`State::from_stored`]).
@@ -247,7 +248,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
         // Unchecked / Online, success → Online, no side effect.
         (State::Unchecked | State::Online, Observation::Success) => {
             if status.state == State::Unchecked {
-                new_status = settled(State::Online, now_ms);
+                new_status = online(now_ms);
             }
         }
 
@@ -276,7 +277,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
 
         // Degraded, re-check succeeds → Online, logged, no notification.
         (State::Degraded, Observation::Success) => {
-            new_status = settled(State::Online, now_ms);
+            new_status = online(now_ms);
             effects.push(log(State::Degraded, State::Online, None));
         }
 
@@ -315,7 +316,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
         // Offline, success → Online, logged, notify recovery with outage duration.
         (State::Offline, Observation::Success) => {
             let failing_since_ms = status.failing_since_ms.unwrap_or(status.since_ms);
-            new_status = settled(State::Online, now_ms);
+            new_status = online(now_ms);
             effects.push(log(State::Offline, State::Online, None));
             effects.push(Effect::NotifyRecovery {
                 outage: elapsed(failing_since_ms, now_ms),
@@ -352,9 +353,9 @@ pub fn recheck_at<'a>(transitions: impl IntoIterator<Item = &'a Transition>) -> 
 }
 
 /// A healthy status (Online) entered at `now_ms`.
-fn settled(state: State, now_ms: i64) -> Status {
+fn online(now_ms: i64) -> Status {
     Status {
-        state,
+        state: State::Online,
         since_ms: now_ms,
         retries_left: 0,
         last_reason: None,
@@ -377,18 +378,9 @@ fn log(from: State, to: State, reason: Option<FailureReason>) -> Effect {
 }
 
 fn recheck(policy: Policy, now_ms: i64) -> Effect {
-    // `Duration` is unsigned and can be huge; clamp instead of overflowing.
-    let delay_ms = i64::try_from(policy.retry_delay.as_millis()).unwrap_or(i64::MAX);
     Effect::ScheduleRecheck {
-        at_ms: now_ms.saturating_add(delay_ms),
+        at_ms: now_ms.saturating_add(duration_ms(policy.retry_delay)),
     }
-}
-
-/// Time from `start_ms` to `end_ms`. If the clock went backwards (e.g. the host
-/// clock was corrected), report zero rather than a negative duration.
-fn elapsed(start_ms: i64, end_ms: i64) -> Duration {
-    let ms = end_ms.saturating_sub(start_ms);
-    Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
 
 #[cfg(test)]

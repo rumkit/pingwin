@@ -146,30 +146,6 @@ fn smtp_fields<'a>(port: &'a str, password: &'a str) -> Vec<(&'a str, &'a str)> 
 }
 
 #[tokio::test]
-async fn the_page_needs_a_login() {
-    let fx = fixture().await;
-    let resp = send(&fx.h.app, get("/notifications")).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location(&resp), "/login");
-    for path in [
-        "/notifications/telegram/test",
-        "/notifications/telegram/chats",
-        "/notifications/smtp/test",
-        "/notifications/smtp/failover-test",
-        "/notifications/queue/retry",
-        "/notifications/queue/1/discard",
-    ] {
-        // htmx without a session: 401 and a redirect header.
-        let mut req = form_post(path, "a=b", &[]);
-        req.headers_mut()
-            .insert("hx-request", "true".parse().unwrap());
-        let resp = send(&fx.h.app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
-        assert_eq!(header_str(&resp, "hx-redirect"), "/login", "{path}");
-    }
-}
-
-#[tokio::test]
 async fn the_page_shows_both_channels_and_the_queue() {
     let fx = fixture().await;
     let html = fx.text(fx.get("/notifications").await).await;

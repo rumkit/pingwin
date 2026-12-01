@@ -188,12 +188,13 @@ mod tests {
     use crate::config::Secret;
     use crate::notify::config::{TelegramConfig, save_telegram};
     use crate::probe::{CheckSpec, ProbeResult};
-    use crate::scheduler::{self, BoxFuture, Clock, Deps, ProbeRunner, SystemClock, queue};
+    use crate::scheduler::{self, BoxFuture, Deps, ProbeRunner, queue};
     use crate::state::{Effect, State, Status, Transition};
     use crate::store::checks::RunRecord;
     use crate::store::codes::{FailureReason, SubjectKind, Trigger};
     use crate::store::events::NewEvent;
     use crate::store::schema::TargetV1;
+    use crate::time::{Clock, SystemClock};
 
     fn key() -> Secret<[u8; 32]> {
         Secret::new([7; 32])

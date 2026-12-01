@@ -31,11 +31,11 @@
 
 use std::time::Duration;
 
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::state::{Effect, State, Transition};
 use crate::store::codes::{FailureReason, SubjectKind};
+use crate::time::zoned;
 
 /// What happened to one target in one check run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,12 +220,6 @@ pub fn format_time_full(ms: i64, tz: &TimeZone) -> String {
     )
 }
 
-fn zoned(ms: i64, tz: &TimeZone) -> Option<jiff::ZonedDateTime> {
-    Timestamp::from_millisecond(ms)
-        .ok()
-        .map(|t| t.to_zoned_datetime(tz.clone()))
-}
-
 /// `45s`, `12m`, `3h 12m`, `2d 4h`. Zero minor units are left out (`3h`).
 pub fn human_duration(d: Duration) -> String {
     let secs = d.as_secs();
@@ -252,6 +246,7 @@ pub fn human_duration(d: Duration) -> String {
 mod tests {
     use super::*;
     use crate::state::Status;
+    use jiff::Timestamp;
 
     fn ts(s: &str) -> i64 {
         s.parse::<Timestamp>().unwrap().as_millisecond()

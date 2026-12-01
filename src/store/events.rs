@@ -1,8 +1,10 @@
-//! The event log (`events_v1`): state changes and, later, notification events.
+//! The event log (`events_v1`): state changes, notification and target events.
 //!
 //! State-change events carry both a readable `message` and the structured fields
-//! (`subject`, `from_state`, `to_state`, `reason`), so the timeline of milestone 5
-//! can filter and colour them without parsing text.
+//! (`subject`, `from_state`, `to_state`, `reason`), so the timeline can filter and
+//! colour them without parsing text.
+
+use std::ops::Bound;
 
 use redb::{ReadableDatabase, ReadableTable, Table};
 
@@ -47,7 +49,6 @@ impl NewEvent {
 }
 
 /// A stored event.
-#[allow(dead_code, reason = "read by the events page (milestone 5)")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventEntry {
     pub time_ms: i64,
@@ -125,7 +126,6 @@ impl Store {
         .await
     }
 
-    #[allow(dead_code, reason = "used by the events page (milestone 5)")]
     /// Events with `from_ms <= time <= to_ms`, newest first, at most `limit`.
     pub async fn events_between(
         &self,
@@ -146,6 +146,45 @@ impl Store {
         .await
     }
 
+    /// One page of the event log for the events page: events strictly before the
+    /// key `before` (`None` = from the newest), **newest first**, at most `limit`,
+    /// optionally only those of one target and/or one kind.
+    ///
+    /// Like [`Store::events_for_target`] this is a filtered scan of the time-keyed
+    /// table: a filter that matches rarely (or not at all) walks the whole log.
+    /// That is fine at this scale (a few events per check, pruned by retention).
+    pub async fn events_newest_first(
+        &self,
+        before: Option<(i64, u32)>,
+        target_id: Option<u32>,
+        kind: Option<EventKind>,
+        limit: usize,
+    ) -> Result<Vec<EventEntry>, StoreError> {
+        self.run(move |db| {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(EVENTS_V1)?;
+            let end = match before {
+                Some((time_ms, seq)) => Bound::Excluded(EventKeyV1 { time_ms, seq }),
+                None => Bound::Unbounded,
+            };
+            let mut out = Vec::new();
+            for item in table.range((Bound::Unbounded, end))?.rev() {
+                if out.len() >= limit {
+                    break;
+                }
+                let (key, row) = item?;
+                let row = row.value();
+                let wanted = target_id.is_none_or(|id| row.target_id == Some(id))
+                    && kind.is_none_or(|k| EventKind::from_code(row.kind) == k);
+                if wanted {
+                    out.push(entry(key.value(), row));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Events of one target with `from_ms <= time <= to_ms`, newest first, at
     /// most `limit`.
     ///
@@ -154,7 +193,6 @@ impl Store {
     /// until `limit` matches are found. That is fine at this scale (a handful of
     /// targets, a few state changes a day); an index keyed by `(target, time)`
     /// would need a new table and a migration, and is not worth it yet.
-    #[allow(dead_code, reason = "used by the target timeline (milestone 5)")]
     pub async fn events_for_target(
         &self,
         target_id: u32,

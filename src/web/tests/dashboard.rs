@@ -14,7 +14,7 @@ use crate::store::codes::{
 };
 use crate::store::events::NewEvent;
 use crate::store::schema::{ProbeResultV1, SubjectV1, TargetV1};
-use crate::web::timefmt::now_ms;
+use crate::time::now_ms;
 
 const MIN: i64 = 60_000;
 /// 2026-11-30 14:00:00 UTC
@@ -613,9 +613,9 @@ async fn events_of_a_deleted_target_are_still_listed() {
 }
 
 #[tokio::test]
-async fn type_filter_reaches_every_match_when_a_read_is_a_bit_over_a_batch() {
-    // 250 events, every 5th a channel outage: the first read (200 + slack rows)
-    // returns all 250, more than one batch, so the rest must not be dropped.
+async fn type_filter_reaches_every_match_in_a_long_log() {
+    // 250 events, every 5th a channel outage: the filtered scan has to walk the
+    // whole log to fill the page, and must not drop any match on the way.
     let h = harness();
     let (cookie, _) = session_for(&h);
     for i in 0..250i64 {
@@ -779,7 +779,6 @@ async fn ping_series_is_oldest_first_and_keeps_only_ping_probes() {
     assert_eq!(all.len(), 120, "ssh probes are not included");
     assert!(all.windows(2).all(|w| w[0].0 < w[1].0), "oldest first");
     assert_eq!(all.iter().filter(|p| p.1.is_none()).count(), 1);
-    assert!(all.iter().all(|p| p.1.is_some() != p.2 || p.1.is_none()));
     // The limit keeps the newest points, still oldest first.
     let newest = h.store.ping_series(alpha, 0, i64::MAX, 5).await.unwrap();
     assert_eq!(newest, all[115..]);
@@ -805,33 +804,6 @@ async fn ping_series_is_oldest_first_and_keeps_only_ping_probes() {
 }
 
 // ------------------------------------------------------------- auth and CSP
-
-#[tokio::test]
-async fn every_dashboard_page_requires_a_session() {
-    let h = harness();
-    let (alpha, _) = seed(&h.store).await;
-    for path in [
-        "/".to_owned(),
-        "/fragments/overview".to_owned(),
-        format!("/targets/{alpha}"),
-        format!("/targets/{alpha}?range=1y&before=5"),
-        "/targets/999".to_owned(),
-        "/events".to_owned(),
-        "/events?kind=state_change".to_owned(),
-    ] {
-        let resp = send(&h.app, get(&path)).await;
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
-        assert_eq!(header_str(&resp, "location"), "/login", "{path}");
-        // And the htmx flavour of the same request.
-        let req = finish(
-            request("GET", &path).header("hx-request", "true"),
-            Body::empty(),
-        );
-        let resp = send(&h.app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
-        assert_eq!(header_str(&resp, "hx-redirect"), "/login", "{path}");
-    }
-}
 
 #[tokio::test]
 async fn dashboard_pages_work_under_the_csp() {

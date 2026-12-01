@@ -142,6 +142,7 @@ use crate::store::codes::{ChannelStatus, EventKind};
 use crate::store::events::NewEvent;
 use crate::store::schema::NotificationV1;
 use crate::store::{Store, StoreError};
+use crate::time::{Clock, SystemClock, duration_ms, elapsed};
 
 /// After this many email attempts (the first one included) a queued email is marked
 /// `Failed`.
@@ -167,19 +168,6 @@ const MERGE_SEPARATOR: &str = "\n\n";
 pub fn backoff(attempt: u32) -> Duration {
     let secs = 60u64.saturating_mul(1u64 << attempt.min(20));
     Duration::from_secs(secs).min(MAX_BACKOFF)
-}
-
-/// Source of "now", replaceable in tests.
-pub trait Clock: Send + Sync {
-    fn now_ms(&self) -> i64;
-}
-
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> i64 {
-        jiff::Timestamp::now().as_millisecond()
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -250,13 +238,12 @@ impl Health {
     /// Bound the stored times by what is plausible from `now_ms`, so a wall clock that
     /// was stepped backwards cannot stall retries.
     fn clamped(mut self, now_ms: i64) -> Self {
-        let pause_cap = i64::try_from(MAX_RATE_LIMIT_PAUSE.as_millis()).unwrap_or(i64::MAX);
+        let pause_cap = duration_ms(MAX_RATE_LIMIT_PAUSE);
         self.rate_limited_until_ms = self
             .rate_limited_until_ms
             .map(|t| t.min(now_ms.saturating_add(pause_cap)));
-        let backoff_ms = i64::try_from(backoff(self.retry_attempt).as_millis()).unwrap_or(i64::MAX);
         let cap = now_ms
-            .saturating_add(backoff_ms)
+            .saturating_add(duration_ms(backoff(self.retry_attempt)))
             .max(self.rate_limited_until_ms.unwrap_or(i64::MIN));
         self.next_retry_ms = self.next_retry_ms.map(|t| t.min(cap));
         self
@@ -303,14 +290,6 @@ pub struct NotifyStatus {
     pub email: ChannelView,
     /// No working channel is left although one is failing: show a warning.
     pub both_failing: bool,
-}
-
-/// One row of the queue / history list.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueueEntry {
-    pub id: u64,
-    pub row: NotificationV1,
 }
 
 /// A channel configuration to test; may be unsaved form values.
@@ -713,7 +692,7 @@ impl Notifier {
     /// Mark Telegram rows older than [`TELEGRAM_QUEUE_MAX_AGE`] as `Failed`.
     async fn expire_old_telegram_rows(&self) -> Result<(), NotifyError> {
         let now = self.now();
-        let max_age_ms = i64::try_from(TELEGRAM_QUEUE_MAX_AGE.as_millis()).unwrap_or(i64::MAX);
+        let max_age_ms = duration_ms(TELEGRAM_QUEUE_MAX_AGE);
         for (id, mut row) in self.store().open_notifications().await? {
             // Old enough AND attempted at least once (see the module docs on clock
             // jumps). `created_ms > now` gives a negative age, so it never expires.
@@ -971,18 +950,6 @@ impl Notifier {
     }
 
     // ------------------------------------------------------- queue operations
-
-    /// Newest notifications first, any status (the dashboard filters for open ones).
-    #[cfg(test)]
-    pub async fn queue(&self, limit: usize) -> Result<Vec<QueueEntry>, NotifyError> {
-        Ok(self
-            .store()
-            .recent_notifications(limit)
-            .await?
-            .into_iter()
-            .map(|(id, row)| QueueEntry { id, row })
-            .collect())
-    }
 
     /// Give up on a queued message: its pending channels become `Discarded`.
     /// Returns `false` if the id does not exist or nothing was pending.
@@ -1337,8 +1304,7 @@ impl Notifier {
         }
         h.last_error = Some(error.to_owned());
         h.last_error_ms = Some(now);
-        let wait = i64::try_from(backoff(h.retry_attempt).as_millis()).unwrap_or(i64::MAX);
-        h.next_retry_ms = Some(now.saturating_add(wait));
+        h.next_retry_ms = Some(now.saturating_add(duration_ms(backoff(h.retry_attempt))));
         if let Err(e) = self.save_health(channel, &h).await {
             tracing::error!(error = %e, channel = channel.label(), "could not save channel health");
             return;
@@ -1364,8 +1330,7 @@ impl Notifier {
     pub(super) async fn defer_telegram(&self, retry_after: Duration, error: &str) {
         let now = self.now();
         let mut h = self.health(Channel::Telegram).await;
-        let wait =
-            i64::try_from(retry_after.min(MAX_RATE_LIMIT_PAUSE).as_millis()).unwrap_or(i64::MAX);
+        let wait = duration_ms(retry_after.min(MAX_RATE_LIMIT_PAUSE));
         h.next_retry_ms = Some(now.saturating_add(wait));
         h.rate_limited_until_ms = h.next_retry_ms;
         h.last_error = Some(error.to_owned());
@@ -1486,10 +1451,6 @@ fn merge_groups(lengths: &[usize], limit: usize) -> Vec<Vec<usize>> {
         }
     }
     groups
-}
-
-fn elapsed(start_ms: i64, end_ms: i64) -> Duration {
-    Duration::from_millis(u64::try_from(end_ms.saturating_sub(start_ms)).unwrap_or(0))
 }
 
 #[cfg(test)]

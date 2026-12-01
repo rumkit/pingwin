@@ -5,7 +5,7 @@
 //! ping succeeded**, run its enabled service probes (SSH, HTTPS) concurrently. If
 //! the ping failed the services are reported as `skipped`: when the host does not
 //! answer ping at all, a failing SSH or HTTPS probe would tell us nothing new, and
-//! the state machine (milestone 3) must not change service states on such runs.
+//! the state machine must not change service states on such runs.
 //!
 //! Probes never return `Err`: every outcome, including local errors such as "cannot
 //! open a socket", is a [`ProbeResult`] with a [`FailureReason`], because *why* a
