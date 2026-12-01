@@ -107,7 +107,7 @@ pub(super) fn last_run_of(
     Ok(Some((check, results)))
 }
 
-fn check_entry(key: CheckKeyV1, row: CheckV1) -> CheckEntry {
+pub(super) fn check_entry(key: CheckKeyV1, row: CheckV1) -> CheckEntry {
     CheckEntry {
         started_ms: key.started_ms,
         trigger: Trigger::from_code(row.trigger),

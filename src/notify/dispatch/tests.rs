@@ -16,6 +16,10 @@ use crate::state::State;
 use crate::store::codes::{FailureReason, SubjectKind};
 
 const TOKEN: &str = "123456:SECRET-bot-token";
+/// The leak test's own token. The `log` capture is process-global, so lines of
+/// other tests running in parallel land in it; a token unique to the leak test
+/// means those lines can never be mistaken for a leak.
+const LEAK_TOKEN: &str = "987654:LEAKCHECK-only-in-secrets-test";
 const SMTP_PASSWORD: &str = "smtp-secret-pw";
 /// 2026-11-30 14:00:00 UTC
 const T0: i64 = 1_796_047_200_000;
@@ -48,9 +52,13 @@ fn key() -> Secret<[u8; 32]> {
 }
 
 fn tg_config(enabled: bool) -> TelegramConfig {
+    tg_config_with(enabled, TOKEN)
+}
+
+fn tg_config_with(enabled: bool, token: &str) -> TelegramConfig {
     TelegramConfig {
         enabled,
-        bot_token: Some(Secret::new(TOKEN.into())),
+        bot_token: Some(Secret::new(token.into())),
         chat_id: "42".into(),
         proxy_url: None,
     }
@@ -70,11 +78,15 @@ fn smtp_config(enabled: bool, port: u16) -> SmtpConfig {
 }
 
 async fn fixture(tg_enabled: bool, email_enabled: bool) -> Fx {
+    fixture_with_token(tg_enabled, email_enabled, TOKEN).await
+}
+
+async fn fixture_with_token(tg_enabled: bool, email_enabled: bool, token: &str) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
     let tg = MockServer::start().await;
     let smtp = FakeSmtp::start(Behavior::Accept).await;
-    save_telegram(&store, &key(), &tg_config(tg_enabled))
+    save_telegram(&store, &key(), &tg_config_with(tg_enabled, token))
         .await
         .unwrap();
     save_smtp(&store, &key(), &smtp_config(email_enabled, smtp.port()))
@@ -599,6 +611,12 @@ impl log::Log for LogCapture {
         true
     }
     fn log(&self, record: &log::Record) {
+        // wiremock logs "Got unexpected request ... /bot<TOKEN>/..." for requests that
+        // other tests' mock servers received. That is the mock servers' business, not
+        // the code under test.
+        if record.target().starts_with("wiremock") {
+            return;
+        }
         LOG_LINES
             .lock()
             .unwrap()
@@ -620,8 +638,10 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
     tracing::callsite::rebuild_interest_cache();
     let _ = log::set_logger(&LogCapture);
     log::set_max_level(log::LevelFilter::Trace);
+    // Drop what parallel tests logged before this test installed (or reused) the logger.
+    LOG_LINES.lock().unwrap().clear();
 
-    let fx = fixture(true, true).await;
+    let fx = fixture_with_token(true, true, LEAK_TOKEN).await;
     // Tracing decides per call site (and caches) whether anyone listens. Until the
     // first scoped subscriber exists, a call site first reached by a parallel test
     // thread is cached as "nobody listens". Once ours is registered, one more
@@ -634,10 +654,7 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
     fx.smtp.set_behavior(Behavior::RejectAuth);
     fx.notifier.handle(fx.change("ie-node")).await.unwrap();
     // 2. Connection refused: the URL (with the token) is in reqwest's error.
-    let refused = TelegramConfig {
-        enabled: true,
-        ..tg_config(true)
-    };
+    let refused = tg_config_with(true, LEAK_TOKEN);
     let dead = Notifier::with_clock(fx.store.clone(), key(), fx.clock.clone() as Arc<dyn Clock>)
         .with_telegram_base_url("http://127.0.0.1:1", Duration::ZERO);
     let outcome = dead.send_test(TestChannel::Telegram(refused)).await;
@@ -652,7 +669,7 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
         .await;
     let unauthorized = fx
         .notifier
-        .send_test(TestChannel::Telegram(tg_config(true)))
+        .send_test(TestChannel::Telegram(tg_config_with(true, LEAK_TOKEN)))
         .await
         .error
         .unwrap();
@@ -672,7 +689,7 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
         fx.tg_down().await;
         let _ = fx
             .notifier
-            .send_test(TestChannel::Telegram(tg_config(true)))
+            .send_test(TestChannel::Telegram(tg_config_with(true, LEAK_TOKEN)))
             .await;
     }
 
@@ -689,11 +706,15 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
     );
     observed.extend(fx.smtp.messages());
     observed.push(format!("{:?}", fx.notifier.status().await.unwrap()));
-    observed.push(format!("{:?} {:?}", tg_config(true), smtp_config(true, 25)));
+    observed.push(format!(
+        "{:?} {:?}",
+        tg_config_with(true, LEAK_TOKEN),
+        smtp_config(true, 25)
+    ));
     for text in &observed {
-        assert!(!text.contains(TOKEN), "token leaked in: {text}");
+        assert!(!text.contains(LEAK_TOKEN), "token leaked in: {text}");
         assert!(
-            !text.contains("SECRET-bot-token"),
+            !text.contains("LEAKCHECK-only-in-secrets-test"),
             "token leaked in: {text}"
         );
         assert!(!text.contains(SMTP_PASSWORD), "password leaked in: {text}");

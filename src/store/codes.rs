@@ -191,6 +191,62 @@ u8_codes! {
     }
 }
 
+impl Trigger {
+    /// Lowercase name for display and CSV, e.g. `scheduled`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Trigger::Scheduled => "scheduled",
+            Trigger::Retry => "retry",
+            Trigger::Manual => "manual",
+            Trigger::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl SubjectState {
+    /// Lowercase name for CSV.
+    pub fn label(self) -> &'static str {
+        match self {
+            SubjectState::Unchecked => "unchecked",
+            SubjectState::Online => "online",
+            SubjectState::Degraded => "degraded",
+            SubjectState::Offline => "offline",
+            SubjectState::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl EventKind {
+    /// snake_case name for CSV.
+    pub fn label(self) -> &'static str {
+        match self {
+            EventKind::StateChange => "state_change",
+            EventKind::NotificationSent => "notification_sent",
+            EventKind::NotificationFailed => "notification_failed",
+            EventKind::ChannelDown => "channel_down",
+            EventKind::ChannelRestored => "channel_restored",
+            EventKind::TestMessage => "test_message",
+            EventKind::TargetChanged => "target_changed",
+            EventKind::NotificationDiscarded => "notification_discarded",
+            EventKind::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl ChannelStatus {
+    /// Lowercase name for CSV.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChannelStatus::Pending => "pending",
+            ChannelStatus::Delivered => "delivered",
+            ChannelStatus::Failed => "failed",
+            ChannelStatus::Discarded => "discarded",
+            ChannelStatus::NotUsed => "not_used",
+            ChannelStatus::Unknown(_) => "unknown",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
