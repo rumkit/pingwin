@@ -91,11 +91,8 @@ Only the password is something you have to provide. The two keys are generated.
   hand. It is created with owner-only permissions (0600) on first start, and
   **back it up**: without it the stored secrets cannot be read.
 
-What `serve` does with the key file (`notify-config` and `notify-test` apply the
-same checks but **never create a key**: with a missing file they fail with "the
-encryption key file ... does not exist; start `pingwin serve` once". Run them with the
-same volumes and `PINGWIN_KEY_FILE` as `serve`, e.g. `docker compose run --rm pingwin
-notify-config ...`):
+What `serve` does with the key file (only `serve` ever creates a key; the Notifications
+page reuses the key `serve` loaded at startup):
 
 | Key file | Encrypted values in the database | Result |
 |---|---|---|
@@ -315,9 +312,9 @@ days, default 1 hour), plus a random jitter of up to 10% of the interval (at mos
 
 ## Notifications setup
 
-Quick pointers: [SMTP: 465 or 587?](#smtp-setup-465-or-587) for email, and
-[the command line](#notifications-from-the-command-line-temporary) to set up
-Telegram (bot token and chat id) until the dashboard forms exist.
+Quick pointers: set both channels up on the dashboard's Notifications page
+([see below](#the-notifications-page)), and read [SMTP: 465 or 587?](#smtp-setup-465-or-587)
+for email.
 
 pingwin alerts through two channels. **Telegram** is the primary one, **email
 (SMTP)** is the backup. Both are stored in the database (secrets encrypted, see
@@ -462,31 +459,49 @@ Use whatever your provider documents; 587 + `starttls` is the most common.
 Certificates are checked against the built-in Mozilla roots (no system store is
 needed). An empty username means no authentication.
 
-### Notifications from the command line (temporary)
+### The Notifications page
 
-```sh
+`/notifications` has one section per channel (Telegram, email) and the queue.
 
-# Telegram: --token - reads the token from a hidden prompt, or from stdin if piped
-echo "$BOT_TOKEN" | pingwin notify-config telegram --token - --chat-id 123456789 --enable
-pingwin notify-config telegram --proxy socks5h://127.0.0.1:1080   # or --no-proxy
+- **Status**: enabled / disabled, healthy or `unreachable since <time>`, the last
+  successful delivery, the last error and the number of queued messages. When both
+  channels are failing, the same prominent warning as on the overview is shown.
+- **Setup form** with the fields of the spec: Telegram bot token, chat ID and
+  optional proxy URL; SMTP host, port, connection security (implicit TLS, STARTTLS,
+  or `none`), username, password, from and to; an enabled checkbox per channel.
+  Every field is validated on the server (port range, email format, proxy scheme,
+  chat ID format) and a bad value re-renders the page (status 422) with the message
+  next to the field. A save takes effect at once, no restart.
+- **Secrets are write-only.** The bot token, the proxy URL (it may contain
+  `user:password@`) and the SMTP password are never put into the HTML, not even when
+  the form is shown again after an error: the page only says `set` or `not set`
+  (`set (with credentials)` for a proxy). A secret field left **empty keeps** the
+  stored value, a typed value **replaces** it, and the "Clear the stored ..."
+  checkbox **removes** it (a value and "clear" together is an error). They are stored
+  encrypted with the key file (see above) and are never logged.
+- **Send test** posts the values currently in the form, saved or not (an empty secret
+  field falls back to the stored secret), straight to that channel. It bypasses
+  failover and the queue and is logged as a "test message" event. The result appears
+  inline without a page reload: success with the time it took, or the exact error
+  (`401 Unauthorized`, `chat not found`, `connection timed out`, SMTP auth failure,
+  TLS handshake failure ...) and how long the attempt took. A form that is not
+  complete (for example no chat ID) is not sent; the result lists the missing fields.
+- **Detect chat ID** calls `getUpdates` with the token in the form (or the stored
+  one) and lists the recent chats that messaged the bot. Send `/start` to the bot
+  first; a button next to a chat copies its ID into the chat ID field. (Telegram only
+  keeps updates for 24 hours, and a bot that has a webhook set gets none.)
+- **Test failover** simulates a Telegram failure: it sends a sample alert through the
+  email channel (with the form's values) including the `Telegram unreachable since ...`
+  note, so you can see exactly what a real failover email looks like. Nothing is
+  queued and no channel state changes.
+- **Queue** lists the messages that are not yet delivered on every channel (oldest
+  first) with the status per channel, the attempt counts and the last error. "Discard"
+  gives up on one message. "Retry now" retries the **whole** queue at once, ignoring
+  the backoff (a Telegram rate-limit pause is still respected and reported).
+- The daily heartbeat is set on the Settings page, not here.
 
-# Email
-pingwin notify-config smtp --host smtp.example.org --tls starttls --user me \
-    --password - --from alerts@example.org --to me@example.org --enable
-
-pingwin notify-config show        # settings and status; secrets only as "set"/"not set"
-pingwin notify-test telegram      # or: email
-```
-
-- Options you leave out keep their saved value. Everything is validated first
-  (port range, email format, proxy scheme `socks5`, `socks5h`, `http`, `https`).
-- A secret given on the command line (`--token abc`) ends up in the shell history
-  and in `ps` output. Pass `-` instead to read it from a prompt or stdin.
-- The commands read `PINGWIN_DATA_DIR` and `PINGWIN_KEY_FILE` (same key file rules
-  as `serve`) and open the database directly. redb allows one process at a time, so they only work while
-  `pingwin serve` is **stopped**; otherwise they say so and exit.
-- `notify-test` exits 1 and prints the exact error (`401 Unauthorized`,
-  `chat not found`, `connection timed out`, `SMTP auth failed`, ...).
+All the actions are POSTs with the CSRF token. The test and queue buttons are htmx
+requests; without JavaScript they still work and return the whole page.
 
 ## Retention, CSV format and `pingwin dump`
 
@@ -596,8 +611,6 @@ compose, `docker compose run --rm pingwin <command>` has all of that.
 | `serve` | Run the monitor and dashboard (default) |
 | `healthcheck` | Exit 0 if the local server answers `/health` |
 | `probe <host>` | Run one check and print a report |
-| `target add / list / rm`, `history` | Manage targets, show recent checks (`serve` must be stopped) |
-| `notify-config`, `notify-test` | Configure and test Telegram / email (`serve` must be stopped) |
 | `reset-secrets` | Delete the stored bot token, SMTP password and proxy URL; use it when the key file is lost (`serve` must be stopped) |
 
 ### Healthcheck
@@ -646,43 +659,6 @@ must include pingwin's group (it also applies to IPv6), e.g.
 `--sysctl net.ipv4.ping_group_range="0 2147483647"` on `docker run`. If it does
 not, the ping fails with `socket_error` and a message saying so.
 
-### Managing targets from the command line (temporary)
-
-Until the dashboard (milestone 6) can do it, targets are managed with
-subcommands that read `PINGWIN_DATA_DIR` (default `/data`):
-
-```sh
-pingwin target add --name N --host H [--interval 1h] [--ssh [PORT]] [--https [PORT]] [--sni NAME] [--get]
-pingwin target list
-pingwin target rm <name>
-pingwin history <name> [--limit 20]
-```
-
-`--interval` takes `5m`, `1h`, `2d` ... (5 minutes to 7 days). `history` prints
-the recent checks, newest first, with every probe's outcome, failure reason and
-RTT:
-
-```text
-$ pingwin history local --limit 2
-local (127.0.0.1)
-2026-11-30 17:08:27 UTC  scheduled
-  ping   success                      1 ms
-  ssh    failure  refused
-  https  failure  refused
-2026-11-30 17:03:27 UTC  scheduled
-  ping   success                      1 ms
-  ssh    failure  refused
-  https  failure  refused
-```
-
-These commands open the database file directly, and redb allows only one process
-to have it open. **They only work while `pingwin serve` is stopped**; otherwise
-they fail with "the database is in use by another pingwin process". A target
-added this way is picked up the next time `serve` starts.
-
-The `notify-config` and `notify-test` commands are described in
-[Notifications from the command line](#notifications-from-the-command-line-temporary).
-
 ## Acceptance
 
 `scripts/acceptance.sh` (bash with GNU date: Linux, WSL or git bash, with Docker) builds
@@ -692,12 +668,13 @@ the image and checks the deliverables:
    `--cap-drop ALL`, a read-only root and `no-new-privileges` (no `cap_add`).
 2. Without the sysctl the same command fails with the `ping_group_range` message.
 3. The image is under 30 MB.
-4. `serve` with three targets turns healthy, uses under 50 MB after about two
+4. `serve` turns healthy, three targets are added through the dashboard (log in, then
+   POST the add-target form with the CSRF token), uses under 50 MB after about two
    minutes idle, and `docker stop` takes under 2 seconds.
 
 The script also asserts the image runs as `10001:10001`. It covers the
-image-level items of SOW §8 only. Still manual or pending: the UI items (M6/M7),
-the Degraded/Offline to Telegram flow, the email failover, and "Send test".
+image-level items of SOW §8 only. Still manual or pending: the Degraded/Offline to Telegram flow, the email failover, and the "Send test"
+errors against real providers (the tests cover them with mock servers).
 
 ```sh
 scripts/acceptance.sh                                # build and check
@@ -958,7 +935,7 @@ master are never cancelled.
 - **SMTP TLS mode `none` exists** (a deviation from the spec's two modes). It
   sends credentials and mail unencrypted and is documented as being for tests (the
   in-process test SMTP server speaks plain SMTP) and trusted LAN relays only.
-  `notify-config show` prints a warning when it is set.
+  The Notifications form offers it as "None (clear text; trusted LAN relay only)".
 - **Telegram uses `reqwest` 0.13 with `rustls-no-provider` plus a preconfigured
   rustls client config** (ring provider, `webpki-roots`), the same recipe as the
   HTTPS probe, so there is no OpenSSL, no aws-lc and no dependence on a system
@@ -1072,9 +1049,6 @@ master are never cancelled.
 - **A target's deletion is atomic with the save**: `save_run` writes nothing if the
   target is gone, so a check that was in flight when the target was deleted leaves
   no rows. Order for callers: change the database first, then tell the scheduler.
-- **The target CLI needs `serve` stopped** (redb's exclusive file lock); it
-  detects the lock and says so. Temporary, replaced by the dashboard in
-  milestone 6.
 - **Time**: wall-clock Unix ms (`Clock`) for everything stored, `tokio::time::Instant`
   for sleeping. Both are injected so tests run on paused virtual time.
 - **`PINGWIN_SESSION_DAYS` is an addition to the spec's variable list**: the spec
@@ -1124,3 +1098,23 @@ master are never cancelled.
   requests get the fragment.
 - **`tokio-stream` is a dependency of the CSV download**: it turns the channel that
   carries the CSV chunks into a response body. Pure Rust, no extra C code.
+- **Notifications UI (milestone 7) goes slightly beyond or differs from the SOW.**
+  The temporary `pingwin notify-config`, `notify-test`, `target ...` and `history`
+  commands are removed: the dashboard does all of it (`reset-secrets`, `dump`,
+  `probe` and `healthcheck` stay). The acceptance script now adds its targets through
+  the dashboard with `curl`.
+  - **"Retry now" is one button for the whole queue**, not one per message: the
+    notifier retries in order and ignores the backoff clock, so a single message
+    cannot be retried alone without a second code path. "Discard" is per message.
+  - **The proxy URL is write-only like the other secrets**, because it may contain
+    `user:password@`. A secret typed into a form that fails validation is not shown
+    again; the field comes back empty and has to be typed once more.
+  - **"Test failover" uses the values in the email form** (saved or not), like "Send
+    test", and its result is the SMTP delivery result. What the email looks like is
+    checked in the tests against a mock SMTP server; the dashboard shows only whether
+    delivery worked.
+  - **The email form offers `none` (no encryption)** next to implicit TLS and
+    STARTTLS (see the TLS mode `none` entry above).
+  - The Notifications page needs the notifier, which `serve` always provides. The
+    test helpers of the notifier (`with_*` builders, `queue`) are compiled for tests
+    only.
