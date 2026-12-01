@@ -149,7 +149,7 @@ pub struct TimelineRow {
 }
 
 /// Draw the rows as one SVG. Colours come from CSS classes (`st-online`, ...) in
-/// `assets/dashboard.css`; every bar also has a `<title>` with the state and times,
+/// `assets/pingwin.css`; every bar also has a `<title>` with the state and times,
 /// and the SVG has an accessible name. The page adds the legend and text summary.
 ///
 /// The SVG is inserted into the page unescaped, so every piece of text in it must be

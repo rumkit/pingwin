@@ -387,6 +387,9 @@
 - **Askama for templates** (`askama` 0.16, compile-time checked, no JS build
   step); htmx 2.0.11 is vendored rather than loaded from a CDN, so the dashboard
   works offline and the CSP can stay `default-src 'self'`.
+- **One stylesheet, `assets/pingwin.css`.** The base and dashboard styles were two
+  files loaded on every page anyway; one file means one request and one place to
+  look. The dashboard part follows the base part, so the cascade is unchanged.
 - **argon2 verification runs on `spawn_blocking`** because it is deliberately
   CPU- and memory-heavy and would otherwise stall the async worker thread.
 - **Login CSRF uses a signed double-submit cookie**, because no session exists yet
