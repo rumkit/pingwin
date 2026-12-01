@@ -108,6 +108,16 @@ async fn fixture_with_token(tg_enabled: bool, email_enabled: bool, token: &str) 
     fx
 }
 
+/// Telegram HTML back to plain text (bold tags dropped, entities decoded), so the
+/// older tests can keep comparing against the plain wording.
+fn unhtml(html: &str) -> String {
+    html.replace("<b>", "")
+        .replace("</b>", "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 impl Fx {
     async fn tg_up(&self) {
         self.tg.reset().await;
@@ -137,10 +147,11 @@ impl Fx {
         self.tg_raw_texts()
             .await
             .into_iter()
-            .map(|t| t.strip_prefix(PREFIX).unwrap_or(&t).to_owned())
+            .map(|t| unhtml(t.strip_prefix(PREFIX).unwrap_or(&t)))
             .collect()
     }
 
+    /// `sendMessage` bodies as the bot API received them (HTML, prefix included).
     async fn tg_raw_texts(&self) -> Vec<String> {
         self.tg
             .received_requests()
@@ -1480,4 +1491,188 @@ async fn expiry_needs_age_and_an_attempt_and_ignores_future_rows() {
     assert_eq!(status(old_tried).await, ChannelStatus::Failed);
     assert_eq!(status(old_untried).await, ChannelStatus::Pending);
     assert_eq!(status(future).await, ChannelStatus::Pending);
+}
+
+// ------------------------------------------------------- Telegram bold (HTML mode)
+
+#[tokio::test]
+async fn telegram_alert_is_html_with_bold_name_and_status_and_escaped_names() {
+    let fx = fixture(true, false).await;
+    fx.notifier.handle(fx.change("a<b&c")).await.unwrap();
+
+    assert_eq!(
+        fx.tg_raw_texts().await,
+        vec![
+            "🐧 <b>a&lt;b&amp;c: ping OK</b>, <b>https OFFLINE</b> (handshake_reset) since 14:00 UTC"
+        ]
+    );
+    // Telegram is told to parse HTML.
+    let requests = fx.tg.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["parse_mode"], "HTML");
+}
+
+#[tokio::test]
+async fn email_stays_plain_text() {
+    let fx = fixture(false, true).await;
+    fx.notifier.handle(fx.change("a<b&c")).await.unwrap();
+
+    let mails = fx.smtp.messages();
+    assert_eq!(mails.len(), 1);
+    let mail = &mails[0];
+    assert!(
+        mail.contains("a<b&c: ping OK, https OFFLINE (handshake_reset)"),
+        "{mail}"
+    );
+    for forbidden in ["<b>", "</b>", "&lt;", "&amp;", "\u{E000}", "\u{E001}"] {
+        assert!(!mail.contains(forbidden), "{forbidden:?} in {mail}");
+    }
+}
+
+#[tokio::test]
+async fn stored_message_keeps_bold_markers_and_the_queue_view_text_is_plain() {
+    let fx = fixture(true, false).await;
+    fx.notifier.handle(fx.change("web-1")).await.unwrap();
+    let message = fx.rows().await[0].1.message.clone();
+    assert!(message.contains(markup::BOLD_ON), "{message:?}");
+    assert_eq!(
+        markup::plain(&message),
+        "web-1: ping OK, https OFFLINE (handshake_reset) since 14:00 UTC"
+    );
+}
+
+#[tokio::test]
+async fn delayed_flush_escapes_old_plain_rows_and_bolds_new_ones() {
+    let fx = fixture(true, false).await;
+    // Stored before bold existed: plain text, with characters that need escaping.
+    fx.store
+        .insert_notification(pending_row("old<1>: ping OK & https OFFLINE", T0 - 60_000))
+        .await
+        .unwrap();
+    // Stored after: bold markers.
+    let marked = format!(
+        "{} (timeout) since 14:00 UTC",
+        markup::bold("db<1>: HOST OFFLINE")
+    );
+    fx.store
+        .insert_notification(pending_row(&marked, T0 - 30_000))
+        .await
+        .unwrap();
+    fx.notifier.tick().await.unwrap();
+
+    assert_eq!(
+        fx.tg_raw_texts().await,
+        vec![
+            "🐧 [delayed (originally 2026-11-30 13:59 UTC)] old&lt;1&gt;: ping OK &amp; https OFFLINE",
+            "🐧 [delayed (originally 2026-11-30 13:59 UTC)] <b>db&lt;1&gt;: HOST OFFLINE</b> (timeout) since 14:00 UTC",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn delayed_row_goes_out_by_email_as_plain_text() {
+    let fx = fixture(false, true).await;
+    let marked = format!("{} (timeout)", markup::bold("db<1>: HOST OFFLINE"));
+    fx.store
+        .insert_notification(NotificationV1 {
+            email_status: ChannelStatus::Pending.code(),
+            telegram_status: ChannelStatus::NotUsed.code(),
+            ..pending_row(&marked, T0 - 30_000)
+        })
+        .await
+        .unwrap();
+    fx.notifier.tick().await.unwrap();
+    let mails = fx.smtp.messages();
+    assert_eq!(mails.len(), 1);
+    assert!(
+        mails[0].contains("db<1>: HOST OFFLINE (timeout)"),
+        "{}",
+        mails[0]
+    );
+    assert!(!mails[0].contains("<b>") && !mails[0].contains('\u{E000}'));
+}
+
+#[test]
+fn restored_header_has_a_bold_headline_and_regular_details() {
+    let health = Health {
+        unreachable_since_ms: Some(T0 - 120_000),
+        ..Health::default()
+    };
+    let header = restored_header(&health, T0, &TimeZone::UTC).unwrap();
+    assert_eq!(
+        markup::html(&header),
+        "<b>Telegram restored after 2m</b> (unreachable since 2026-11-30 13:58 UTC)"
+    );
+    let limited = Health {
+        outage: Outage::RateLimited { retry_after_s: 5 },
+        ..health
+    };
+    let header = restored_header(&limited, T0, &TimeZone::UTC).unwrap();
+    assert_eq!(
+        markup::html(&header),
+        "<b>Telegram rate limit ended after 2m</b> (rate limited since 2026-11-30 13:58 UTC)"
+    );
+}
+
+#[tokio::test]
+async fn test_message_has_a_bold_title() {
+    let fx = fixture(false, false).await;
+    let outcome = fx
+        .notifier
+        .send_test(TestChannel::Telegram(tg_config(false)))
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    let raw = fx.tg_raw_texts().await;
+    assert!(
+        raw[0].starts_with("🐧 <b>pingwin test message</b> (2026-11-30 14:00 UTC)"),
+        "{raw:?}"
+    );
+}
+
+#[tokio::test]
+async fn very_long_messages_are_cut_before_the_html_is_built() {
+    let fx = fixture(true, false).await;
+    // A bold part that straddles the cut, full of characters that become entities.
+    let long = format!("{}{}", markup::bold(&"<&>".repeat(3000)), "tail");
+    fx.store
+        .insert_notification(pending_row(&long, T0 - 1000))
+        .await
+        .unwrap();
+    fx.notifier.tick().await.unwrap();
+    let raw = fx.tg_raw_texts().await;
+    assert_eq!(raw.len(), 1);
+    let html = &raw[0];
+    assert_eq!(html.matches("<b>").count(), 1, "bold opened once");
+    assert_eq!(html.matches("</b>").count(), 1, "and closed");
+    assert!(html.ends_with("</b>"));
+    // Every `&` starts a whole entity, so nothing was cut in the middle of one.
+    let body = html.trim_end_matches("</b>");
+    assert!(body.ends_with("&lt;") || body.ends_with("&amp;") || body.ends_with("&gt;"));
+    // The visible text, with entities decoded, is exactly the limit (prefix included).
+    assert_eq!(unhtml(html).chars().count(), 4000);
+}
+
+#[tokio::test]
+async fn heartbeat_title_is_bold() {
+    use crate::notify::config::keys;
+    let fx = fixture(true, false).await;
+    let source = FakeSource {
+        calls: Mutex::new(0),
+    };
+    fx.store
+        .set_setting(keys::HEARTBEAT_ENABLED, "true")
+        .await
+        .unwrap();
+    fx.store
+        .set_setting(keys::HEARTBEAT_TIME, "14:00")
+        .await
+        .unwrap();
+    fx.notifier.heartbeat_tick(&source).await.unwrap();
+    let raw = fx.tg_raw_texts().await;
+    assert!(
+        raw[0].starts_with(
+            "🐧 <b>pingwin daily summary, 2026-11-30 14:00 UTC</b>\n<b>ie-node: ping OK</b>\n"
+        ),
+        "{raw:?}"
+    );
 }

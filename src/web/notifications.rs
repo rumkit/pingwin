@@ -565,7 +565,7 @@ async fn queue_template(
             email: channel_text(r.email()),
             attempts: format!("{} / {}", r.telegram_attempts, r.email_attempts),
             last_error: r.last_error,
-            message: r.message,
+            message: crate::notify::markup::plain(&r.message),
         })
         .collect();
     Ok(QueueTemplate {

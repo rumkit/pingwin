@@ -57,6 +57,30 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
   queue messages, the heartbeat and test messages), and every **email subject** is
   `🐧 [pingwin] <first line of the message>`, cut at 150 characters. The email body
   has no prefix. The prefix counts towards Telegram's 4096-character limit.
+- **Bold in Telegram.** The target name and the status words are bold; reasons,
+  durations, times and notes are regular. In Telegram `db-1: ssh OFFLINE (refused)
+  since 14:02 UTC` looks like **db-1: ssh OFFLINE** (refused) since 14:02 UTC, sent
+  as `<b>db-1: ssh OFFLINE</b> (refused) since 14:02 UTC`. The first status shares
+  its bold run with the name (`<b>web-1: host RECOVERED</b> after 12m ...`), every
+  further status is bold on its own (`<b>web-1: ping OK</b>, <b>https OFFLINE</b>
+  (timeout) ...`). The headline of the "Telegram restored after X" / "rate limit
+  ended after X" line, the title line of the heartbeat and "pingwin test message"
+  are bold too.
+  - **How it works.** Telegram messages are sent with `parse_mode: "HTML"`. The
+    alert text is built once with invisible bold markers (private-use characters,
+    `message::render`, `notify::markup`) and stored like that in the queue. Only
+    when it is sent: Telegram gets everything **HTML-escaped** (`&`, `<`, `>`) with
+    the markers turned into `<b>...</b>`; email gets the markers removed. Names,
+    error texts and any other dynamic text can therefore never inject a tag, and
+    unbalanced bold is closed automatically. Telegram answers malformed HTML with a
+    400 "can't parse entities", so nothing unescaped may reach it.
+  - **Email stays plain text**: no `<b>`, no entities, also for delayed queue rows
+    and the failover test.
+  - **Queue rows from before this change** have no markers: they are sent escaped
+    and not bold.
+  - **Truncation** (4000 visible characters, plus the prefix, below Telegram's 4096
+    limit) happens on the marked text, before the HTML is built, so a cut never
+    splits a tag or an entity and an open bold part is closed.
 - "since" is the time of the first failed probe of the outage. Times are shown in
   the `display_tz` setting (default `UTC`); the date is added only when it differs
   from the message's own date.

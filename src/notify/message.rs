@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 
+use super::markup;
 use crate::state::{Effect, State, Transition};
 use crate::store::codes::{FailureReason, SubjectKind};
 use crate::time::zoned;
@@ -140,6 +141,10 @@ fn change_of(t: &Transition) -> Change {
 }
 
 /// Build the message text, or `None` if nothing notifiable changed.
+///
+/// The text carries bold markers (see [`markup`]): the target name and each status
+/// (`web-1: host RECOVERED`, `ssh OFFLINE`) are bold, reasons, durations and times are
+/// not. Use [`markup::plain`] for email and [`markup::html`] for Telegram.
 pub fn render(change: &TargetChange, tz: &TimeZone) -> Option<String> {
     if !change.is_notifiable() {
         return None;
@@ -156,8 +161,8 @@ pub fn render(change: &TargetChange, tz: &TimeZone) -> Option<String> {
             } = &s.change
         {
             return Some(format!(
-                "{}: HOST OFFLINE ({}) since {}",
-                change.target_name,
+                "{} ({}) since {}",
+                markup::bold(&format!("{}: HOST OFFLINE", change.target_name)),
                 reason.label(),
                 format_time(*failing_since_ms, at, tz),
             ));
@@ -167,11 +172,22 @@ pub fn render(change: &TargetChange, tz: &TimeZone) -> Option<String> {
     let parts: Vec<String> = change
         .subjects
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(i, s)| {
             let label = match s.kind {
                 // "host" reads better than "ping" next to RECOVERED.
                 SubjectKind::Ping if matches!(s.change, Change::Recovered { .. }) => "host",
                 kind => kind.label(),
+            };
+            // The first status shares its bold run with the target name:
+            // `web-1: host RECOVERED`.
+            let bold_status = |status: &str| {
+                let status = format!("{label} {status}");
+                if i == 0 {
+                    markup::bold(&format!("{}: {status}", change.target_name))
+                } else {
+                    markup::bold(&status)
+                }
             };
             match &s.change {
                 Change::Offline {
@@ -179,7 +195,8 @@ pub fn render(change: &TargetChange, tz: &TimeZone) -> Option<String> {
                     failing_since_ms,
                     ..
                 } => format!(
-                    "{label} OFFLINE ({}) since {}",
+                    "{} ({}) since {}",
+                    bold_status("OFFLINE"),
                     reason.label(),
                     format_time(*failing_since_ms, at, tz)
                 ),
@@ -187,18 +204,19 @@ pub fn render(change: &TargetChange, tz: &TimeZone) -> Option<String> {
                     outage,
                     failing_since_ms,
                 } => format!(
-                    "{label} RECOVERED after {} (down since {})",
+                    "{} after {} (down since {})",
+                    bold_status("RECOVERED"),
                     human_duration(*outage),
                     format_time(*failing_since_ms, at, tz)
                 ),
-                Change::Current(State::Online) => format!("{label} OK"),
-                Change::Current(State::Degraded) => format!("{label} degraded"),
-                Change::Current(State::Offline) => format!("{label} OFFLINE"),
-                Change::Current(State::Unchecked) => format!("{label} unchecked"),
+                Change::Current(State::Online) => bold_status("OK"),
+                Change::Current(State::Degraded) => bold_status("degraded"),
+                Change::Current(State::Offline) => bold_status("OFFLINE"),
+                Change::Current(State::Unchecked) => bold_status("unchecked"),
             }
         })
         .collect();
-    Some(format!("{}: {}", change.target_name, parts.join(", ")))
+    Some(parts.join(", "))
 }
 
 /// `14:02 UTC`, or `2026-11-29 23:40 UTC` when `ms` is on another local date than
@@ -245,6 +263,11 @@ pub fn human_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `render` without the bold markers, as the email shows it.
+    fn render_plain(c: &TargetChange, tz: &TimeZone) -> Option<String> {
+        render(c, tz).map(|t| markup::plain(&t))
+    }
     use crate::state::Status;
     use jiff::Timestamp;
 
@@ -283,7 +306,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            render(&c, &TimeZone::UTC).unwrap(),
+            render_plain(&c, &TimeZone::UTC).unwrap(),
             "ie-node: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC"
         );
     }
@@ -299,11 +322,11 @@ mod tests {
         ]);
         let tokyo = TimeZone::get("Asia/Tokyo").unwrap();
         assert_eq!(
-            render(&c, &tokyo).unwrap(),
+            render_plain(&c, &tokyo).unwrap(),
             "ie-node: ping OK, ssh OFFLINE (timeout) since 23:02 JST"
         );
         let ny = TimeZone::get("America/New_York").unwrap();
-        assert!(render(&c, &ny).unwrap().ends_with("since 09:02 EST"));
+        assert!(render_plain(&c, &ny).unwrap().ends_with("since 09:02 EST"));
     }
 
     #[test]
@@ -319,7 +342,7 @@ mod tests {
                 offline(FailureReason::HandshakeReset, "2026-11-30T14:02:00Z"),
             ),
         ]);
-        let text = render(&c, &TimeZone::UTC).unwrap();
+        let text = render_plain(&c, &TimeZone::UTC).unwrap();
         assert_eq!(text, "ie-node: HOST OFFLINE (timeout) since 14:02 UTC");
         assert!(!text.contains("ssh") && !text.contains("https"));
     }
@@ -337,7 +360,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            render(&c, &TimeZone::UTC).unwrap(),
+            render_plain(&c, &TimeZone::UTC).unwrap(),
             "ie-node: ping OK, https RECOVERED after 12m (down since 13:51 UTC)"
         );
     }
@@ -352,7 +375,7 @@ mod tests {
             },
         )]);
         assert_eq!(
-            render(&c, &TimeZone::UTC).unwrap(),
+            render_plain(&c, &TimeZone::UTC).unwrap(),
             "ie-node: host RECOVERED after 15h 23m (down since 2026-11-29 22:40 UTC)"
         );
     }
@@ -364,8 +387,8 @@ mod tests {
             (SubjectKind::Ssh, Change::Current(State::Degraded)),
         ]);
         assert!(!c.is_notifiable());
-        assert_eq!(render(&c, &TimeZone::UTC), None);
-        assert_eq!(render(&change(vec![]), &TimeZone::UTC), None);
+        assert_eq!(render_plain(&c, &TimeZone::UTC), None);
+        assert_eq!(render_plain(&change(vec![]), &TimeZone::UTC), None);
     }
 
     #[test]
@@ -466,5 +489,46 @@ mod tests {
         // Degraded alone is logged only.
         let c = TargetChange::from_transitions(9, "n", 3000, &[(SubjectKind::Ssh, t_deg)]);
         assert!(!c.is_notifiable());
+    }
+
+    #[test]
+    fn name_and_status_are_bold_details_are_not() {
+        let c = change(vec![
+            (SubjectKind::Ping, Change::Current(State::Online)),
+            (
+                SubjectKind::Ssh,
+                offline(FailureReason::Refused, "2026-11-30T14:02:00Z"),
+            ),
+        ]);
+        assert_eq!(
+            markup::html(&render(&c, &TimeZone::UTC).unwrap()),
+            "<b>ie-node: ping OK</b>, <b>ssh OFFLINE</b> (refused) since 14:02 UTC"
+        );
+        let host = change(vec![(
+            SubjectKind::Ping,
+            offline(FailureReason::Timeout, "2026-11-30T14:02:00Z"),
+        )]);
+        assert_eq!(
+            markup::html(&render(&host, &TimeZone::UTC).unwrap()),
+            "<b>ie-node: HOST OFFLINE</b> (timeout) since 14:02 UTC"
+        );
+    }
+
+    #[test]
+    fn hostile_target_name_is_escaped_in_html() {
+        let mut c = change(vec![(
+            SubjectKind::Ping,
+            offline(FailureReason::Timeout, "2026-11-30T14:02:00Z"),
+        )]);
+        c.target_name = "a<b&c>".into();
+        let text = render(&c, &TimeZone::UTC).unwrap();
+        assert_eq!(
+            markup::html(&text),
+            "<b>a&lt;b&amp;c&gt;: HOST OFFLINE</b> (timeout) since 14:02 UTC"
+        );
+        assert_eq!(
+            markup::plain(&text),
+            "a<b&c>: HOST OFFLINE (timeout) since 14:02 UTC"
+        );
     }
 }

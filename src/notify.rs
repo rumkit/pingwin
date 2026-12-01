@@ -23,6 +23,7 @@
 pub mod config;
 pub mod dispatch;
 pub mod heartbeat;
+pub mod markup;
 pub mod message;
 pub mod smtp;
 pub mod telegram;

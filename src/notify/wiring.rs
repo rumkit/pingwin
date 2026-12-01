@@ -362,7 +362,7 @@ mod tests {
         let texts = texts(&tg).await;
         assert_eq!(texts.len(), 3, "{texts:?}");
         for (text, name) in texts.iter().zip(["host-a", "host-b", "host-c"]) {
-            assert!(text.starts_with(&format!("🐧 {name}")), "{texts:?}");
+            assert!(text.starts_with(&format!("🐧 <b>{name}:")), "{texts:?}");
         }
         assert_eq!(store.notification_count().await.unwrap(), 3);
     }
