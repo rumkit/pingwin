@@ -20,7 +20,7 @@ const MIN: i64 = 60_000;
 /// 2026-11-30 14:00:00 UTC
 const T0: i64 = 1_796_047_200_000;
 
-fn target_row(name: &str) -> TargetV1 {
+pub(super) fn target_row(name: &str) -> TargetV1 {
     TargetV1 {
         name: name.into(),
         host: "192.0.2.1".into(),
@@ -198,7 +198,7 @@ async fn seed(store: &Store) -> (u32, u32) {
     (alpha, beta)
 }
 
-async fn html(h: &Harness, cookie: &str, uri: &str) -> (StatusCode, String) {
+pub(super) async fn html(h: &Harness, cookie: &str, uri: &str) -> (StatusCode, String) {
     let resp = send(&h.app, get_with_cookie(uri, cookie)).await;
     let status = resp.status();
     (status, body_text(resp).await)
@@ -349,9 +349,8 @@ async fn target_detail_renders_timeline_and_chart_for_every_range() {
         // Text alternatives: legend and per-subject percentages.
         assert!(page.contains("Unchecked / no data"));
         assert!(page.contains("class=\"st-offline pct\""), "{slug}");
-        // The CSV link is a disabled placeholder pointing at the future route.
+        // The export link carries the selected range.
         assert!(page.contains(&format!("/targets/{alpha}/export.csv?range={slug}")));
-        assert!(page.contains("aria-disabled=\"true\""));
     }
     // The range selector marks the active entry.
     let (_, week) = html(&h, &cookie, &format!("/targets/{alpha}?range=7d")).await;

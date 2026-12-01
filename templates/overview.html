@@ -1,7 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Overview - pingwin{% endblock %}
 {% block content %}
-<h1>Overview</h1>
+<div class="page-head">
+  <h1>Overview</h1>
+  <a class="button" href="/targets/new">Add target</a>
+</div>
 <div id="overview" hx-get="/fragments/overview" hx-trigger="load, every 10s" hx-swap="innerHTML">
   <p class="muted">Loading...</p>
 </div>

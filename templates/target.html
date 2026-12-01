@@ -4,6 +4,17 @@
 <p class="crumb"><a href="/">&larr; Overview</a></p>
 <h1>{{ name }} <span class="muted host">{{ host }}</span>{% if !enabled %} <span class="tag">paused</span>{% endif %}</h1>
 
+<div class="toolbar">
+  {% if enabled %}
+  <form method="post" action="/targets/{{ id }}/check-now" class="inline">
+    <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+    <button type="submit">Check now</button>
+  </form>
+  {% endif %}
+  <a class="button secondary" href="/targets/{{ id }}/edit">Edit</a>
+  <a class="button secondary danger-link" href="/targets/{{ id }}/delete">Delete</a>
+</div>
+
 <section aria-labelledby="now-h">
   <h2 id="now-h">Current state</h2>
   <ul class="subjects">
@@ -16,8 +27,7 @@
 
 <nav class="ranges" aria-label="Time range">
   {% for r in ranges %}<a href="{{ r.url }}" class="range{% if r.active %} active{% endif %}"{% if r.active %} aria-current="true"{% endif %}>{{ r.label }}</a>{% endfor %}
-  {# TODO(m6): the export route does not exist yet; the link stays disabled until it does. #}
-  <a class="range disabled" href="{{ export_href }}" aria-disabled="true" tabindex="-1" title="Available in a later release">Export CSV (soon)</a>
+  <a class="range export" href="{{ export_href }}" download>Export CSV</a>
 </nav>
 <p class="muted small">Showing the last {{ range_label }}. Times are in {{ zone }}.</p>
 

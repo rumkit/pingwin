@@ -5,9 +5,14 @@
   Messages are queued and sent when a channel recovers.
 </div>
 {% endif %}
+{% if let Some(n) = notice %}<p class="banner info" role="status">{{ n }}</p>{% endif %}
 {% if cards.is_empty() %}
 <p class="muted">No targets yet.</p>
 {% else %}
+<form method="post" action="/check-all" hx-post="/check-all" hx-target="#overview" hx-swap="innerHTML" class="inline check-all">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="secondary">Check all now</button>
+</form>
 <ul class="cards">
   {% for c in cards %}
   <li class="card target">
@@ -26,7 +31,12 @@
       <div><dt>Last RTT</dt><dd>{{ c.last_rtt }}</dd></div>
       <div><dt>Next check</dt><dd>{{ c.next.text }}{% if c.next.recheck %} <span class="tag">re-check</span>{% endif %}</dd></div>
     </dl>
-    {# M6: the "Check now" button goes here (inside .target, after .facts). #}
+    {% if c.enabled %}
+    <form method="post" action="/targets/{{ c.id }}/check-now" hx-post="/targets/{{ c.id }}/check-now" hx-target="#overview" hx-swap="innerHTML" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="small">Check now</button>
+    </form>
+    {% endif %}
   </li>
   {% endfor %}
 </ul>

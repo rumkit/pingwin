@@ -23,6 +23,7 @@ use crate::config::{self, Config, Secret};
 use crate::store::Store;
 
 mod dashboard;
+mod write;
 
 const PASSWORD: &str = "correct horse battery";
 const SESSION_SECRET: &str = "0123456789abcdef0123456789abcdef";
@@ -95,9 +96,22 @@ fn harness_build(
     slots: usize,
     tweak: impl FnOnce(&mut AppState),
 ) -> Harness {
-    let hash = cheap_hash(PASSWORD);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
+    harness_over(dir, store, cookie_secure, limiter, slots, tweak)
+}
+
+/// Like `harness_build`, over a store the caller already opened (so a scheduler
+/// can be started on the same store first).
+fn harness_over(
+    dir: tempfile::TempDir,
+    store: Store,
+    cookie_secure: bool,
+    limiter: Option<LoginLimiter>,
+    slots: usize,
+    tweak: impl FnOnce(&mut AppState),
+) -> Harness {
+    let hash = cheap_hash(PASSWORD);
     let auth = AuthSecrets {
         password_hash: Secret::new(hash.clone()),
         session_secret: Secret::new(SESSION_SECRET.to_string()),
@@ -247,6 +261,10 @@ async fn unauthenticated_requests_are_redirected_to_login() {
         "/",
         "/targets/1",
         "/targets/nope",
+        "/targets/new",
+        "/targets/1/edit",
+        "/targets/1/delete",
+        "/targets/1/export.csv",
         "/events",
         "/settings",
         "/notifications",
@@ -686,6 +704,12 @@ async fn post_to_every_route_is_never_a_success() {
         "/",
         "/targets/1",
         "/targets/nope",
+        "/targets/new",
+        "/targets/1/edit",
+        "/targets/1/delete",
+        "/targets/1/check-now",
+        "/targets/1/export.csv",
+        "/check-all",
         "/fragments/overview",
         "/events",
         "/settings",

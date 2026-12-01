@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Delete {{ name }} - pingwin{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Delete {{ name }}?</h1>
+  <p><span class="muted">{{ host }}</span></p>
+  <p>This deletes the target <strong>and all of its history</strong> (checks, probe results and current states). It cannot be undone. The event log keeps its entries.</p>
+  <p class="muted small">To stop checking without losing history, edit the target and untick "Enabled" instead.</p>
+  <form method="post" action="/targets/{{ id }}/delete" class="actions">
+    <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+    <button type="submit" class="danger">Delete target and history</button>
+    <a class="button secondary" href="/targets/{{ id }}">Cancel</a>
+  </form>
+</section>
+{% endblock %}

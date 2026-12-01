@@ -157,7 +157,6 @@ impl Store {
         .await
     }
 
-    #[allow(dead_code, reason = "used by the target edit form (milestone 6)")]
     /// Replace a target's configuration. `Ok(false)` if there is no such target.
     pub async fn update_target(&self, id: u32, row: TargetV1) -> Result<bool, StoreError> {
         let row = validate(row)?;

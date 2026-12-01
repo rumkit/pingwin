@@ -86,7 +86,7 @@ dl.facts dd { margin: 0; text-align: right; }
   background: var(--card);
 }
 .range.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
-.range.disabled { color: var(--muted); opacity: 0.6; pointer-events: none; margin-left: auto; }
+.range.export { margin-left: auto; }
 
 /* ---- charts (inline SVG, styled here because the CSP forbids style attributes) ---- */
 svg.timeline, svg.rtt-chart { width: 100%; height: auto; display: block; }
@@ -134,3 +134,51 @@ select {
   table.history tr { display: block; padding: 0.4rem 0; border-bottom: 1px solid var(--border); }
   table.history td { display: block; border: 0; padding: 0.1rem 0.25rem; }
 }
+
+/* ---- forms and buttons (add/edit target, settings, check now) ---- */
+.page-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; }
+.page-head h1 { margin: 0.5rem 0 1rem; }
+a.button, button.secondary {
+  display: inline-block;
+  margin-top: 0;
+  padding: 0.6rem 1rem;
+  font: inherit;
+  color: var(--accent-fg);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  text-decoration: none;
+  cursor: pointer;
+}
+a.button.secondary, button.secondary {
+  color: var(--fg);
+  background: var(--card);
+  border-color: var(--border);
+}
+a.button.danger-link { color: var(--bad); }
+button.danger { background: var(--bad); color: var(--card); }
+button.small { margin-top: 0.75rem; padding: 0.35rem 0.8rem; font-size: 0.9rem; }
+form.inline { display: inline; margin: 0; }
+form.check-all { display: block; margin: 0 0 0.75rem; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0 0 1rem; }
+.toolbar button { margin: 0; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 1rem; }
+.actions button { margin: 0; }
+form.form { max-width: 34rem; }
+form.form input[type="number"], form.form input[type="text"] {
+  width: 100%;
+  padding: 0.6rem;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+form.form fieldset { margin: 1rem 0 0; padding: 0.5rem 1rem 1rem; border: 1px solid var(--border); border-radius: 6px; }
+form.form legend { padding: 0 0.4rem; font-weight: 600; }
+label.check { display: flex; align-items: center; gap: 0.5rem; font-weight: normal; }
+label.check input { width: auto; margin: 0; }
+.hint { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.85rem; }
+.field-error { margin: 0.35rem 0 0; font-size: 0.9rem; }
+.banner.info, .banner.ok { color: var(--fg); background: var(--card); border-color: var(--accent); }
+.banner.ok { border-color: var(--ok); }
