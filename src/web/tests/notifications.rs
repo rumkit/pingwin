@@ -751,6 +751,33 @@ async fn both_channels_failing_shows_the_warning_and_the_outage() {
 }
 
 #[tokio::test]
+async fn a_telegram_rate_limit_is_named_on_the_status_page() {
+    let fx = fixture().await;
+    let fields = [
+        ("enabled", "on"),
+        ("bot_token", SAVED_TOKEN),
+        ("chat_id", "42"),
+    ];
+    let resp = fx.post("/notifications/telegram", &fields).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    fx.h.store
+        .set_setting(
+            "notify.telegram.health",
+            r#"{"unreachable_since_ms":1796047200000,"outage":{"RateLimited":{"retry_after_s":30}},"last_error":"Telegram rate limit hit (retry after 30 s)","last_error_ms":1796047200000}"#,
+        )
+        .await
+        .unwrap();
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(html.contains("Rate limited"), "{html}");
+    assert!(
+        html.contains(
+            "Telegram Bot API is rate limiting the bot since 2026-11-30 14:00:00 (asked to retry after 30 s)"
+        ),
+        "{html}"
+    );
+}
+
+#[tokio::test]
 async fn the_stored_smtp_password_is_not_used_for_an_edited_server() {
     let fx = fixture().await;
     let port = fx.smtp.port().to_string();

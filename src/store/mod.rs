@@ -12,7 +12,7 @@
 //!   [`settings`]: the operations on those tables, as methods of [`Store`]. Each
 //!   method is one read or one write transaction.
 //! - [`paging`]: oldest-first page reads for exports; [`prune`]: the retention
-//!   deletes and the compaction flag.
+//!   deletes.
 
 pub mod checks;
 pub mod codes;
@@ -106,8 +106,6 @@ impl From<redb::DatabaseError> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
-    /// Where the file lives (to report its size around a compaction).
-    path: PathBuf,
 }
 
 impl Store {
@@ -119,10 +117,7 @@ impl Store {
 
     fn open_with(path: &Path, migrations: &[migrations::Migration]) -> Result<Self, StoreError> {
         let db = migrations::open_and_migrate(path, migrations)?;
-        Ok(Self {
-            db: Arc::new(db),
-            path: path.to_owned(),
-        })
+        Ok(Self { db: Arc::new(db) })
     }
 
     /// Run blocking database code on tokio's blocking pool and await its result.

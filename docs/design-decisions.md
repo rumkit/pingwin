@@ -13,10 +13,18 @@
 - **Migrations are append-only from the first deployment.** Until then the `seed`
   migration may be edited freely, since no database exists that could break. After
   that, migrations are never edited, replaced, reordered or removed, `seed` included.
-- **Retention also prunes events (extends SOW §4.7), and compacts at startup.** See
-  [Retention](data.md#retention): events older than `retention_days` go except the latest state
-  change per subject, and compaction happens at the next `serve` start because redb
-  cannot compact while the database is shared.
+- **Retention also prunes events (extends SOW §4.7).** See
+  [Retention](data.md#retention): events older than `retention_days` go except the
+  latest state change per subject.
+- **The database file is not compacted (deviates from SOW §4.7, "then compacts the
+  database file").** redb reuses the pages a prune frees, so the file levels off at
+  about `retention_days` + 1 day of data plus overhead. It never shrinks, which
+  matters only after lowering `retention_days` or deleting a large target. redb can
+  compact only with exclusive access to the database, so an earlier version set a
+  flag after a big prune and compacted at the next `serve` start, with an attempt
+  counter so a failing compaction could not cause a crash loop. For a single user
+  with a handful of targets that restart dance was not worth its code, and it was
+  removed.
 - **Retention also prunes notifications that failed (deviates from SOW §4.7).**
   Notifications in `Failed`, `Discarded` or `NotUsed` states are deleted after
   `retention_days` like delivered ones; only notifications still waiting for
@@ -236,8 +244,10 @@
   output and checks events, queue rows and error strings.
 - **Channel health is stored as one JSON value per channel** in the settings table
   (`notify.telegram.health`, `notify.email.health`): unreachable since, last
-  success, last error, retry attempt, next retry. One write per update; no schema
-  change needed.
+  success, last error, outage kind (`Unreachable` or `RateLimited` with the
+  `retry_after`), retry attempt, next retry. One write per update; no schema
+  change needed (it is JSON, not a redb row, so the kind is a serde enum rather
+  than a `u8` code; a missing field reads as `Unreachable`).
 - **While Telegram is marked unreachable, new alerts do not try it again until its
   retry is due** (deviation from "try Telegram first, always"): it would delay every
   alert by up to 20 s. The background task probes Telegram with backoff (1, 2, 4, ... capped at
@@ -246,22 +256,30 @@
   queue exists to give the Telegram history; a queued message whose email was
   `pending` (both channels failed) is marked `not used` once Telegram delivers it.
   Email retries stop after 12 failures (status `failed`).
-- **One merged "restored" flush.** After an outage the "Telegram restored after ..."
-  line and the queued messages go out as one message where they fit (4000
-  characters), with a `[delayed (originally <time>)]` marker per row; the line comes
-  first. Whoever sends first (flush, probe alert or heartbeat) carries it, computed
-  before the send because a success clears the outage. This keeps the chat short and
-  stays within Telegram's rate limits.
+- **The backlog is flushed one message per queued alert** (simplified later). After
+  an outage the "Telegram restored after ..." line goes on top of the first message
+  that gets through; whoever sends first (flush, probe alert or heartbeat) carries
+  it, computed before the send because a success clears the outage. Each queued
+  alert follows as its own message with a `[delayed (originally <time>)]` marker,
+  one per second, at most 5 per 15 s tick. An earlier version merged the backlog
+  into as few 4000-character messages as possible; with one owner and a few alerts
+  a day a backlog is short, so the merging and its bookkeeping were removed. The
+  1 s pace keeps the flush under Telegram's per-chat rate limit, and the per-tick
+  cap keeps the notifier lock short.
 - **At-least-once delivery.** The alert is written to the queue before it is sent, so
   a crash can deliver one message twice (second time marked delayed), never lose it.
 - **Queued Telegram messages expire after 7 days** (if tried at least once; messages
   dated in the future never expire, which tolerates a wall clock stepped backwards).
   Retry times are clamped to `now + current backoff` on every read, for the same reason.
-- **A 429 is a pause, not an outage, and is never slept through.** The notifier stores
-  the pause and holds back every Telegram send (flush, probe, heartbeat, "retry now")
-  until it ends. **During a short pause a new alert is still emailed at once**, with a
-  note that Telegram is rate limiting, and is also queued for Telegram. This is
-  intended: the alert reaches the owner promptly.
+- **A Telegram 429 is an ordinary outage, only worded differently** (simplified
+  later). An earlier version treated it as a pause: it stored the end of the pause
+  and held back every Telegram send (flush, probe, heartbeat, "retry now") until
+  then, and the client waited out short pauses inline. With one owner and a few
+  alerts a day a 429 is rare, so that machinery was removed: a 429 now fails over
+  to email, is queued, writes a `ChannelDown` event and uses the normal backoff.
+  The reason is kept in the channel health, so the email note, the event and the
+  Notifications page say "Telegram Bot API is rate limiting the bot since ... (asked
+  to retry after N s)" and the recovery line says "rate limit ended after ...".
 - **Bounded work per tick.** One flush sends at most 5 Telegram messages and one email
   retry round at most 5 emails; the rest continues on the next 15 s tick. A new alert
   never flushes the backlog itself. So the notifier lock is held only for the channel
@@ -271,9 +289,9 @@
   credentials. Before the first deployment a plaintext value from earlier builds is
   not readable and must be entered again.
 - **The heartbeat has no failover or queue** and is only sent over Telegram; a
-  failed heartbeat is retried every 10 minutes the same day. It waits out a 429
-  pause, and if it is the first message after an outage it carries the "Telegram
-  restored" line and then triggers the backlog flush.
+  failed heartbeat is retried every 10 minutes the same day. If it is the first
+  message after an outage it carries the "Telegram restored" line and then
+  triggers the backlog flush.
 - **`since` in an alert is the first failed probe**, not the moment the retries ran
   out, consistent with how outage durations are measured.
 - **Scheduler: one task, one next-run time per target.** A single tokio task owns
@@ -304,11 +322,14 @@
 - **`NextRunInfo.at_ms` is optional:** `None` means a check is running and the next
   run is not known until it finishes. `running` carries the trigger of the
   in-flight check (for "re-check running" in the UI).
-- **Scheduler to notifier goes through a bounded channel with a queue fallback.**
-  A full channel never drops an alert and never blocks the scheduler: the alert is
-  written to the persistent queue directly (`Notifier::enqueue`) and delivered by the
-  background task, possibly after newer alerts. Chosen over an unbounded channel so
-  a stuck notifier cannot grow memory without limit.
+- **Scheduler to notifier goes through an unbounded channel** (simplified later).
+  The scheduler never blocks and never drops an alert because the channel is full.
+  An earlier version used a bounded channel (1024 changes) and wrote an overflowing
+  alert straight into the persistent queue (`Notifier::enqueue`) so it could not be
+  lost. With one owner, a handful of targets and a few alerts a day the channel
+  never comes near any limit (a change is a few hundred bytes, at most one per
+  target and run), so the fallback path was removed. If the consumer task has ended,
+  an alert is logged as an error and dropped; that only happens at shutdown.
 - **State-change events carry structured fields** (subject, from, to, reason) next
   to the readable message; per-target event reads are a filtered scan.
 - **`RunReport` is the seam to notifications.** The state machine's
@@ -366,6 +387,9 @@
 - **Askama for templates** (`askama` 0.16, compile-time checked, no JS build
   step); htmx 2.0.11 is vendored rather than loaded from a CDN, so the dashboard
   works offline and the CSP can stay `default-src 'self'`.
+- **One stylesheet, `assets/pingwin.css`.** The base and dashboard styles were two
+  files loaded on every page anyway; one file means one request and one place to
+  look. The dashboard part follows the base part, so the cascade is unchanged.
 - **argon2 verification runs on `spawn_blocking`** because it is deliberately
   CPU- and memory-heavy and would otherwise stall the async worker thread.
 - **Login CSRF uses a signed double-submit cookie**, because no session exists yet

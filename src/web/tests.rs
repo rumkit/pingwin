@@ -968,6 +968,11 @@ async fn assets_have_content_types_and_cache_headers() {
     }
     let resp = send(&h.app, get("/assets/nope.js")).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // One stylesheet: the dashboard styles are part of pingwin.css.
+    let css = body_text(send(&h.app, get("/assets/pingwin.css")).await).await;
+    assert!(css.contains("dl.facts"));
+    let resp = send(&h.app, get("/assets/dashboard.css")).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

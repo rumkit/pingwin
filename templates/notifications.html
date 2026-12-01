@@ -16,7 +16,7 @@
   <h2>Telegram</h2>
   <p>
     <span class="badge {{ tg_status.class }}">{{ tg_status.label }}</span>
-    {% if let Some(since) = tg_status.unreachable_since %}unreachable since {{ since }}{% endif %}
+    {% if let Some(o) = tg_status.outage %}{{ o }}{% endif %}
   </p>
   <ul class="summary">
     <li>Last successful delivery: {{ tg_status.last_success }}</li>
@@ -63,7 +63,7 @@
   <h2>Email (SMTP)</h2>
   <p>
     <span class="badge {{ smtp_status.class }}">{{ smtp_status.label }}</span>
-    {% if let Some(since) = smtp_status.unreachable_since %}unreachable since {{ since }}{% endif %}
+    {% if let Some(o) = smtp_status.outage %}{{ o }}{% endif %}
   </p>
   <ul class="summary">
     <li>Last successful delivery: {{ smtp_status.last_success }}</li>

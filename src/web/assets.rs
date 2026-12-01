@@ -24,11 +24,6 @@ const ASSETS: &[Asset] = &[
         body: include_bytes!("../../assets/pingwin.js"),
     },
     Asset {
-        name: "dashboard.css",
-        content_type: "text/css; charset=utf-8",
-        body: include_bytes!("../../assets/dashboard.css"),
-    },
-    Asset {
         name: "pingwin.css",
         content_type: "text/css; charset=utf-8",
         body: include_bytes!("../../assets/pingwin.css"),
