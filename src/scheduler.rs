@@ -256,10 +256,6 @@ pub(crate) struct Env {
 /// [`SchedulerHandle::check_now`] / [`SchedulerHandle::check_all`] wrappers
 /// instead of building these by hand.
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "sent by the web layer (milestone 6); only tests send them yet"
-)]
 pub enum Command {
     /// A target was created: check it within seconds.
     TargetAdded(u32),
@@ -283,7 +279,6 @@ pub enum Command {
 
 /// What happened to a "check now" for one target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "shown by the web layer (milestone 6)")]
 pub enum CheckNowResult {
     /// A manual check was started.
     Started,
@@ -299,7 +294,6 @@ pub enum CheckNowResult {
 /// What happened to a "check now" for all targets: how many enabled targets got a
 /// check and how many were skipped because one was already running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "shown by the web layer (milestone 6)")]
 pub struct CheckAllResult {
     pub started: usize,
     pub busy: usize,
@@ -333,10 +327,6 @@ pub struct SchedulerHandle {
     next_rx: watch::Receiver<NextRunMap>,
 }
 
-#[allow(
-    dead_code,
-    reason = "used by the web layer (milestone 6); only tests call them yet"
-)]
 impl SchedulerHandle {
     pub async fn send(&self, command: Command) {
         if self.tx.send(command).await.is_err() {

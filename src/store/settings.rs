@@ -123,6 +123,25 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Save several settings in **one** write transaction, so a failure never
+    /// leaves the settings page half saved.
+    pub async fn set_settings(&self, pairs: Vec<(&'static str, String)>) -> Result<(), StoreError> {
+        self.run(move |db| {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(SETTINGS_V1)?;
+                for (key, value) in &pairs {
+                    table.insert(*key, value.as_str())?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +182,32 @@ mod tests {
             assert_eq!(s.retention_days, 365, "{bad}");
             assert!(s.retention_days_ignored, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn set_settings_saves_all_keys_and_load_reads_them_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
+        store
+            .set_settings(vec![
+                (RETRY_DELAY_SECS, "45".into()),
+                (RETRY_COUNT, "2".into()),
+                (SERVICE_TIMEOUT_SECS, "9".into()),
+                (RETENTION_DAYS, "90".into()),
+            ])
+            .await
+            .unwrap();
+        let s = store.load_settings().await.unwrap();
+        assert_eq!(s.retry_delay, Duration::from_secs(45));
+        assert_eq!(s.retry_count, 2);
+        assert_eq!(s.service_timeout.get(), Duration::from_secs(9));
+        assert_eq!(s.retention_days, 90);
+        // A second call overwrites.
+        store
+            .set_settings(vec![(RETRY_COUNT, "0".into())])
+            .await
+            .unwrap();
+        assert_eq!(store.load_settings().await.unwrap().retry_count, 0);
     }
 
     #[test]

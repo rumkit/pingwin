@@ -138,10 +138,6 @@ impl Store {
         self.run(migrations::schema_version).await
     }
 
-    #[allow(
-        dead_code,
-        reason = "used by the settings page (milestone 6) and tests"
-    )]
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         let key = key.to_owned();
         self.run(move |db| {
@@ -152,10 +148,6 @@ impl Store {
         .await
     }
 
-    #[allow(
-        dead_code,
-        reason = "used by the settings page (milestone 6) and tests"
-    )]
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
         let (key, value) = (key.to_owned(), value.to_owned());
         self.run(move |db| {
