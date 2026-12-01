@@ -231,7 +231,7 @@ async fn after_check(
     notice: String,
     back_to: String,
 ) -> Response {
-    if !headers.contains_key("hx-request") {
+    if !super::auth::is_htmx(headers) {
         return Redirect::to(&back_to).into_response();
     }
     match fragment_data(state, session, Some(notice)).await {

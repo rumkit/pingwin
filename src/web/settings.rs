@@ -27,8 +27,10 @@ use crate::store::settings::{
     RETENTION_DAYS, RETENTION_DAYS_RANGE, RETRY_COUNT, RETRY_DELAY_SECS, SERVICE_TIMEOUT_SECS,
 };
 
-const RETRY_DELAY_RANGE: RangeInclusive<u32> = 10..=86_400;
-const RETRY_COUNT_RANGE: RangeInclusive<u32> = 0..=10;
+/// Allowed retry delay in seconds (global setting and per-target override).
+pub(super) const RETRY_DELAY_RANGE: RangeInclusive<u32> = 10..=86_400;
+/// Allowed retry count (global setting and per-target override).
+pub(super) const RETRY_COUNT_RANGE: RangeInclusive<u32> = 0..=10;
 const TIMEOUT_RANGE: RangeInclusive<u32> = 1..=60;
 const DEFAULT_HEARTBEAT_TIME: &str = "08:00";
 
@@ -68,7 +70,8 @@ impl SettingsErrors {
     }
 }
 
-fn number(text: &str, range: &RangeInclusive<u32>, what: &str) -> Result<u32, String> {
+/// A whole number in `range`, or a message naming the field.
+pub(super) fn number(text: &str, range: &RangeInclusive<u32>, what: &str) -> Result<u32, String> {
     let n: u32 = text
         .trim()
         .parse()

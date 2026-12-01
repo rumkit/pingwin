@@ -187,34 +187,18 @@ impl Store {
             let existed = txn.open_table(TARGETS_V1)?.remove(id)?.is_some();
             if existed {
                 // Keys start with the target id, so each table's rows for this
-                // target form one contiguous range. Collect the keys first
-                // (a range borrows the table), then remove them.
-                let mut subjects = txn.open_table(SUBJECTS_V1)?;
-                let keys = subjects
-                    .range(subject_range(id))?
-                    .map(|e| e.map(|(k, _)| k.value()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                for key in keys {
-                    subjects.remove(key)?;
-                }
-
-                let mut checks = txn.open_table(CHECKS_V1)?;
-                let keys = checks
-                    .range(super::checks::check_range(id, i64::MIN, i64::MAX))?
-                    .map(|e| e.map(|(k, _)| k.value()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                for key in keys {
-                    checks.remove(key)?;
-                }
-
-                let mut probes = txn.open_table(PROBE_RESULTS_V1)?;
-                let keys = probes
-                    .range(super::checks::probe_range(id, i64::MIN, i64::MAX))?
-                    .map(|e| e.map(|(k, _)| k.value()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                for key in keys {
-                    probes.remove(key)?;
-                }
+                // target form one contiguous range. `retain_in` with a predicate
+                // that keeps nothing removes that whole range.
+                txn.open_table(SUBJECTS_V1)?
+                    .retain_in(subject_range(id), |_, _| false)?;
+                txn.open_table(CHECKS_V1)?.retain_in(
+                    super::checks::check_range(id, i64::MIN, i64::MAX),
+                    |_, _| false,
+                )?;
+                txn.open_table(PROBE_RESULTS_V1)?.retain_in(
+                    super::checks::probe_range(id, i64::MIN, i64::MAX),
+                    |_, _| false,
+                )?;
             }
             txn.commit()?;
             Ok(existed)

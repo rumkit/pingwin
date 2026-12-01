@@ -1001,7 +1001,7 @@ impl Loop {
             // Interval edited: recompute from the last check, unless a re-check is
             // pending (that has priority and does not depend on the interval).
             Some(old) if old != interval => {
-                if matches!(self.queue.get(id), Some(slot) if !slot.retry) {
+                if regular_pending {
                     self.replan_after_interval_change(id, interval).await;
                 }
             }

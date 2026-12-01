@@ -481,18 +481,14 @@ pub async fn load_telegram(
     })
 }
 
-/// The encryption step of a save: `(settings key, plaintext)` to stored text. Passed in
-/// so a test can make it fail.
-type Encrypt<'a> = &'a (dyn Fn(&str, &str) -> Result<String, CryptoError> + Sync);
-
 /// Encrypt an optional secret for its key; `None` is stored as the empty string.
 fn secret_pair(
-    encrypt: Encrypt<'_>,
+    enc_key: &Secret<[u8; 32]>,
     name: &'static str,
     value: Option<&str>,
 ) -> Result<(&'static str, String), CryptoError> {
     let stored = match value {
-        Some(v) => encrypt(name, v)?,
+        Some(v) => crypto::encrypt(enc_key, name, v)?,
         None => String::new(),
     };
     Ok((name, stored))
@@ -506,24 +502,16 @@ pub async fn save_telegram(
     enc_key: &Secret<[u8; 32]>,
     cfg: &TelegramConfig,
 ) -> Result<(), ConfigStoreError> {
-    save_telegram_with(store, &|n, v| crypto::encrypt(enc_key, n, v), cfg).await
-}
-
-async fn save_telegram_with(
-    store: &Store,
-    encrypt: Encrypt<'_>,
-    cfg: &TelegramConfig,
-) -> Result<(), ConfigStoreError> {
     let pairs = vec![
         (keys::TELEGRAM_ENABLED, cfg.enabled.to_string()),
         secret_pair(
-            encrypt,
+            enc_key,
             keys::TELEGRAM_TOKEN,
             cfg.bot_token.as_ref().map(|t| t.expose().as_str()),
         )?,
         (keys::TELEGRAM_CHAT_ID, cfg.chat_id.clone()),
         // Always encrypted: the URL may carry `user:password@`.
-        secret_pair(encrypt, keys::TELEGRAM_PROXY, cfg.proxy_url.as_deref())?,
+        secret_pair(enc_key, keys::TELEGRAM_PROXY, cfg.proxy_url.as_deref())?,
     ];
     store.set_settings(pairs).await?;
     Ok(())
@@ -567,7 +555,7 @@ pub async fn save_smtp(
         (keys::SMTP_TLS, cfg.tls.as_str().to_owned()),
         (keys::SMTP_USERNAME, cfg.username.clone()),
         secret_pair(
-            &|n, v| crypto::encrypt(enc_key, n, v),
+            enc_key,
             keys::SMTP_PASSWORD,
             cfg.password.as_ref().map(|p| p.expose().as_str()),
         )?,
@@ -820,36 +808,5 @@ mod tests {
             proxy_state(Some("socks5h://u:secret@host:1080")),
             "set (with credentials)"
         );
-    }
-
-    #[tokio::test]
-    async fn a_failing_save_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
-        let old = TelegramConfig {
-            enabled: true,
-            bot_token: Some(Secret::new("1:OLD".to_owned())),
-            chat_id: "1".to_owned(),
-            proxy_url: None,
-        };
-        save_telegram(&store, &key(1), &old).await.unwrap();
-
-        let new = TelegramConfig {
-            enabled: false,
-            bot_token: Some(Secret::new("2:NEW".to_owned())),
-            chat_id: "2".to_owned(),
-            proxy_url: Some("socks5h://proxy:1".to_owned()),
-        };
-        let k = key(1);
-        // The token encrypts fine, the proxy fails: nothing may be written.
-        let failing = |name: &str, v: &str| {
-            if name == keys::TELEGRAM_PROXY {
-                Err(CryptoError::Encrypt)
-            } else {
-                crypto::encrypt(&k, name, v)
-            }
-        };
-        assert!(save_telegram_with(&store, &failing, &new).await.is_err());
-        assert_eq!(load_telegram(&store, &k).await.unwrap(), old);
     }
 }

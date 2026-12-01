@@ -248,7 +248,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
         // Unchecked / Online, success → Online, no side effect.
         (State::Unchecked | State::Online, Observation::Success) => {
             if status.state == State::Unchecked {
-                new_status = settled(State::Online, now_ms);
+                new_status = online(now_ms);
             }
         }
 
@@ -277,7 +277,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
 
         // Degraded, re-check succeeds → Online, logged, no notification.
         (State::Degraded, Observation::Success) => {
-            new_status = settled(State::Online, now_ms);
+            new_status = online(now_ms);
             effects.push(log(State::Degraded, State::Online, None));
         }
 
@@ -316,7 +316,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
         // Offline, success → Online, logged, notify recovery with outage duration.
         (State::Offline, Observation::Success) => {
             let failing_since_ms = status.failing_since_ms.unwrap_or(status.since_ms);
-            new_status = settled(State::Online, now_ms);
+            new_status = online(now_ms);
             effects.push(log(State::Offline, State::Online, None));
             effects.push(Effect::NotifyRecovery {
                 outage: elapsed(failing_since_ms, now_ms),
@@ -353,9 +353,9 @@ pub fn recheck_at<'a>(transitions: impl IntoIterator<Item = &'a Transition>) -> 
 }
 
 /// A healthy status (Online) entered at `now_ms`.
-fn settled(state: State, now_ms: i64) -> Status {
+fn online(now_ms: i64) -> Status {
     Status {
-        state,
+        state: State::Online,
         since_ms: now_ms,
         retries_left: 0,
         last_reason: None,

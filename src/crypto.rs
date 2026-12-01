@@ -65,15 +65,6 @@ pub enum CryptoError {
 pub fn encrypt(key: &Secret<[u8; 32]>, name: &str, plaintext: &str) -> Result<String, CryptoError> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
-    encrypt_with_nonce(key, name, plaintext, nonce)
-}
-
-fn encrypt_with_nonce(
-    key: &Secret<[u8; 32]>,
-    name: &str,
-    plaintext: &str,
-    nonce: [u8; NONCE_LEN],
-) -> Result<String, CryptoError> {
     let cipher = XChaCha20Poly1305::new(&(*key.expose()).into());
     let ciphertext = cipher
         .encrypt(

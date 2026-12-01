@@ -32,7 +32,7 @@ pub(super) fn now_unix() -> u64 {
 }
 
 /// htmx marks its requests with `HX-Request: true`.
-fn is_htmx(headers: &HeaderMap) -> bool {
+pub(super) fn is_htmx(headers: &HeaderMap) -> bool {
     headers.contains_key("hx-request")
 }
 

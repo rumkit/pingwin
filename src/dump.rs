@@ -41,7 +41,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use crate::admin;
-use crate::export::{self, RunsCsv, csv_text, csv_writer, format_local, format_utc};
+use crate::export::{self, RunsCsv, csv_text, csv_writer, format_local, format_utc, opt};
 use crate::notify::config::load_display_tz;
 use crate::store::{Store, Target};
 
@@ -362,10 +362,6 @@ async fn write_files(
     }
 
     Ok(summary)
-}
-
-fn opt<T: ToString>(value: Option<T>) -> String {
-    value.map(|v| v.to_string()).unwrap_or_default()
 }
 
 #[cfg(test)]

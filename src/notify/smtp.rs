@@ -47,16 +47,11 @@ pub enum SmtpError {
     Other(String),
 }
 
-/// Send one plain-text email using `cfg`. The `enabled` flag is ignored: the caller
-/// decides whether the channel should be used (a "Send test" works while disabled).
-#[cfg(test)]
-pub async fn send_email(cfg: &SmtpConfig, subject: &str, body: &str) -> Result<(), SmtpError> {
-    send_email_with_timeout(cfg, subject, body, SMTP_OVERALL_TIMEOUT).await
-}
-
-/// Like [`send_email`] with an explicit overall time limit (tests use a short one).
-/// When it runs out, the send future is dropped (which closes the connection) and
-/// [`SmtpError::Timeout`] is returned.
+/// Send one plain-text email using `cfg`, within the overall time limit `overall`
+/// (normally [`SMTP_OVERALL_TIMEOUT`]). When it runs out, the send future is dropped
+/// (which closes the connection) and [`SmtpError::Timeout`] is returned. The
+/// `enabled` flag is ignored: the caller decides whether the channel should be used
+/// (a "Send test" works while disabled).
 pub async fn send_email_with_timeout(
     cfg: &SmtpConfig,
     subject: &str,
@@ -189,6 +184,10 @@ mod tests {
     use super::*;
     use crate::config::Secret;
     use crate::notify::test_support::{Behavior, FakeSmtp};
+
+    async fn send_email(cfg: &SmtpConfig, subject: &str, body: &str) -> Result<(), SmtpError> {
+        send_email_with_timeout(cfg, subject, body, SMTP_OVERALL_TIMEOUT).await
+    }
 
     pub(crate) fn cfg_for(port: u16) -> SmtpConfig {
         SmtpConfig {

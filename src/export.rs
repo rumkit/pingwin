@@ -145,7 +145,8 @@ pub fn run_records(target_name: &str, run: &RunEntry, tz: &TimeZone) -> Vec<[Str
         .collect()
 }
 
-fn opt<T: ToString>(value: Option<T>) -> String {
+/// An optional value as a CSV cell; `None` is an empty cell.
+pub fn opt<T: ToString>(value: Option<T>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
