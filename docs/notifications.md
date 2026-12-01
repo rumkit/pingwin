@@ -193,8 +193,9 @@ needed). An empty username means no authentication.
   queued and no channel state changes.
 - **Queue** lists the messages that are not yet delivered on every channel (oldest
   first) with the status per channel, the attempt counts and the last error. "Discard"
-  gives up on one message. "Retry now" retries the **whole** queue at once, ignoring
-  the backoff.
+  gives up on one message. "Retry now" retries the queue at once, ignoring the
+  backoff. Each press sends up to 5 Telegram messages and 5 emails (the same caps as
+  a background retry round); press again for the rest.
 - The daily heartbeat is set on the Settings page, not here.
 
 All the actions are POSTs with the CSRF token. The test and queue buttons are htmx

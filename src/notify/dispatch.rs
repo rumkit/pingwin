@@ -208,6 +208,8 @@ pub struct Health {
     pub last_error: Option<String>,
     pub last_error_ms: Option<i64>,
     /// Kind of the latest failure; only meaningful while `unreachable_since_ms` is set.
+    /// The wording (rate limited or unreachable) follows the latest failure, while
+    /// "since" stays at the start of the outage.
     pub outage: Outage,
     /// Failed retries since the outage began; selects the backoff step.
     pub retry_attempt: u32,
