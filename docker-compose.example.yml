@@ -5,13 +5,18 @@ services:
     container_name: pingwin
     restart: unless-stopped
     env_file: .env
+    environment:
+      PINGWIN_KEY_FILE: /keys/encryption.key
     ports:
       # LAN access: publish on all interfaces. Behind a reverse proxy on this host,
       # prefer the loopback-only mapping below so only the proxy can reach pingwin.
       - "8080:8080"
       # - "127.0.0.1:8080:8080"
     volumes:
-      - pingwin-data:/data       # the database; the only writable path
+      - pingwin-data:/data       # the database
+      # The encryption key file lives in its own volume, so a backup of the data
+      # volume does not contain the key that protects the secrets inside it.
+      - pingwin-keys:/keys
     # Unprivileged ICMP (DGRAM) sockets: no NET_RAW needed, only this sysctl.
     sysctls:
       net.ipv4.ping_group_range: "0 2147483647"
@@ -25,3 +30,4 @@ services:
 
 volumes:
   pingwin-data:
+  pingwin-keys:

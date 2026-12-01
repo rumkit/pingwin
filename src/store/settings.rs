@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use base64::prelude::*;
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::schema::{SETTINGS_V1, TargetV1};
 use super::{Store, StoreError};
+use crate::config::Secret;
 use crate::probe::{MAX_SERVICE_TIMEOUT, ServiceTimeout};
 use crate::state::Policy;
 
@@ -14,6 +16,9 @@ pub const RETRY_DELAY_SECS: &str = "retry_delay_secs";
 pub const RETRY_COUNT: &str = "retry_count";
 pub const SERVICE_TIMEOUT_SECS: &str = "service_timeout_secs";
 pub const RETENTION_DAYS: &str = "retention_days";
+/// Key of the session signing secret (base64 text). Not a user setting: it is created
+/// on first start and never shown anywhere.
+pub const SESSION_SECRET: &str = "session_secret";
 
 /// Default and allowed range of `retention_days` (SOW §4.7: default 365).
 pub const DEFAULT_RETENTION_DAYS: u32 = 365;
@@ -99,6 +104,38 @@ impl Settings {
 }
 
 impl Store {
+    /// The key that signs session cookies: read from the settings table, or, on the
+    /// very first start, generated and stored. Read and insert happen in one write
+    /// transaction, so two callers can never end up with different keys.
+    ///
+    /// Why in the database and not in the environment: the operator never has to
+    /// invent it, and it survives restarts so sessions stay valid. Why it is fine
+    /// next to the data: forging a session needs the database file, and whoever has
+    /// it can read the data anyway.
+    pub async fn session_secret(&self) -> Result<Secret<String>, StoreError> {
+        self.run(|db| {
+            let txn = db.begin_write()?;
+            let secret = {
+                let mut table = txn.open_table(SETTINGS_V1)?;
+                let existing = table
+                    .get(SESSION_SECRET)?
+                    .map(|v| v.value().to_owned())
+                    .filter(|v| !v.is_empty());
+                match existing {
+                    Some(secret) => secret,
+                    None => {
+                        let secret = new_session_secret()?;
+                        table.insert(SESSION_SECRET, secret.as_str())?;
+                        secret
+                    }
+                }
+            };
+            txn.commit()?;
+            Ok(Secret::new(secret))
+        })
+        .await
+    }
+
     /// Read the typed settings (defaults for anything not set).
     pub async fn load_settings(&self) -> Result<Settings, StoreError> {
         // One read transaction for all keys, so a concurrent settings change can
@@ -123,9 +160,36 @@ impl Store {
     }
 }
 
+/// 32 random bytes from the OS random number generator, as base64 text.
+fn new_session_secret() -> Result<String, StoreError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| StoreError::Random(e.to_string()))?;
+    Ok(BASE64_STANDARD.encode(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn session_secret_is_generated_once_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pingwin.redb");
+        let first = {
+            let store = Store::open(&path).unwrap();
+            let first = store.session_secret().await.unwrap();
+            // Asking again gives the same value.
+            assert_eq!(store.session_secret().await.unwrap(), first);
+            first
+        };
+        // Still the same after a restart (reopening the file).
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session_secret().await.unwrap(), first);
+        // Base64 of 32 bytes is 44 characters, and it differs between databases.
+        assert_eq!(first.expose().len(), 44);
+        let other = Store::open(&dir.path().join("other.redb")).unwrap();
+        assert_ne!(other.session_secret().await.unwrap(), first);
+    }
 
     fn settings(pairs: &[(&'static str, &str)]) -> Settings {
         let raw = pairs.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();

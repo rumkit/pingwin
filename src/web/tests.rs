@@ -18,15 +18,14 @@ use tower::ServiceExt;
 
 use super::rate_limit::LoginLimiter;
 use super::session::{self, LOGIN_COOKIE, SESSION_COOKIE};
-use super::{AppState, Clock, SharedState, router};
-use crate::config::{self, Config};
+use super::{AppState, AuthSecrets, Clock, SharedState, router};
+use crate::config::{self, Config, Secret};
 use crate::store::Store;
 
 mod dashboard;
 
 const PASSWORD: &str = "correct horse battery";
 const SESSION_SECRET: &str = "0123456789abcdef0123456789abcdef";
-const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
 /// An argon2id hash with tiny cost parameters so tests stay fast. Verification
 /// reads the parameters from the hash, so the production code path is unchanged.
@@ -38,12 +37,10 @@ fn cheap_hash(password: &str) -> String {
         .to_string()
 }
 
-fn config(cookie_secure: bool, hash: &str) -> Config {
+fn config(cookie_secure: bool) -> Config {
     let env: HashMap<&str, String> = HashMap::from([
-        (config::PASSWORD_HASH, hash.to_string()),
-        (config::SESSION_SECRET, SESSION_SECRET.to_string()),
-        (config::ENCRYPTION_KEY, KEY.to_string()),
-        (config::COOKIE_SECURE, cookie_secure.to_string()),
+        (config::PASSWORD, PASSWORD.to_string()),
+        (config::ALLOW_HTTP, (!cookie_secure).to_string()),
     ]);
     Config::from_lookup(|n| env.get(n).cloned()).unwrap()
 }
@@ -101,7 +98,11 @@ fn harness_build(
     let hash = cheap_hash(PASSWORD);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("pingwin.redb")).unwrap();
-    let mut state = AppState::new(&config(cookie_secure, &hash), store.clone(), None, None);
+    let auth = AuthSecrets {
+        password_hash: Secret::new(hash.clone()),
+        session_secret: Secret::new(SESSION_SECRET.to_string()),
+    };
+    let mut state = AppState::new(&config(cookie_secure), auth, store.clone(), None, None);
     tweak(&mut state);
     state.argon2_slots = Arc::new(tokio::sync::Semaphore::new(slots));
     if let Some(l) = limiter {
@@ -383,7 +384,7 @@ async fn expired_and_tampered_cookies_are_rejected() {
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
-    // Signed with another secret (e.g. after rotating PINGWIN_SESSION_SECRET).
+    // Signed with another secret (e.g. after replacing the session secret).
     let (_, foreign) = session::issue_session(
         b"another-secret-another-secret-xx",
         super::auth::now_unix(),
@@ -830,7 +831,7 @@ async fn secrets_never_appear_in_rendered_html() {
 
     for html in pages {
         assert!(!html.is_empty());
-        for secret in [h.hash.as_str(), SESSION_SECRET, KEY, PASSWORD] {
+        for secret in [h.hash.as_str(), SESSION_SECRET, PASSWORD] {
             assert!(!html.contains(secret), "secret leaked into HTML");
         }
     }
@@ -904,7 +905,7 @@ async fn secrets_and_passwords_never_appear_in_logs() {
         "test did not capture logs: {out}"
     );
     assert!(out.contains("rate limited"));
-    for secret in [wrong, PASSWORD, h.hash.as_str(), SESSION_SECRET, KEY] {
+    for secret in [wrong, PASSWORD, h.hash.as_str(), SESSION_SECRET] {
         assert!(!out.contains(secret), "secret leaked into logs");
     }
     // Nor any cookie value or CSRF token.

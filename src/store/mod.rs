@@ -65,6 +65,9 @@ pub enum StoreError {
     NameTaken(String),
     #[error("invalid target: {0}")]
     InvalidTarget(String),
+    /// The OS random number generator failed (generating the session key).
+    #[error("the OS random number generator failed: {0}")]
+    Random(String),
     /// Used by migrations that find data they cannot convert.
     #[allow(dead_code)]
     #[error("migration failed: {0}")]

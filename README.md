@@ -37,46 +37,79 @@ database.
 |---|---|---|---|
 | `PINGWIN_LISTEN` | no | `0.0.0.0:8080` | Web server address (`IP:port`) |
 | `PINGWIN_DATA_DIR` | no | `/data` | Directory of the database file `pingwin.redb` |
-| `PINGWIN_PASSWORD_HASH` | yes | | argon2 hash of the dashboard password (`pingwin hash-password`) |
-| `PINGWIN_SESSION_SECRET` | yes | | Key for signing session cookies, at least 32 characters (`pingwin gen-key` output works) |
-| `PINGWIN_COOKIE_SECURE` | no | `true` | Set `false` to serve the dashboard over plain HTTP |
+| `PINGWIN_PASSWORD` | yes | | Dashboard password in plain text (hashed with argon2 in memory at startup) |
+| `PINGWIN_ALLOW_HTTP` | no | `false` | `true` serves the dashboard over plain HTTP: the session cookie loses its `Secure` flag |
 | `PINGWIN_SESSION_DAYS` | no | `7` | Dashboard session lifetime in days, 1 to 365 |
-| `PINGWIN_ENCRYPTION_KEY` | yes | | Base64 of exactly 32 bytes, encrypts stored secrets (`pingwin gen-key`) |
+| `PINGWIN_KEY_FILE` | no | `<PINGWIN_DATA_DIR>/encryption.key` | File with the key that encrypts stored secrets; created on first start |
 | `PINGWIN_LOG_FORMAT` | no | `text` | `text` or `json` |
 | `RUST_LOG` | no | `info` | Log level filter, e.g. `debug` or `pingwin=debug,info` |
 
-pingwin refuses to start if a required variable is missing or invalid, and names
-the variable in the error. Secret values are never logged.
+pingwin refuses to start if the password is missing or a variable is invalid, and
+names the variable in the error. Secret values are never logged. The minimal setup
+is `PINGWIN_PASSWORD` alone.
 
-### Generating the password hash and keys
+### Password, session key and encryption key
 
-```sh
-docker run --rm -it pingwin hash-password   # asks twice, prints $argon2id$v=19$...
-docker run --rm pingwin gen-key             # for PINGWIN_ENCRYPTION_KEY
-docker run --rm pingwin gen-key             # again, for PINGWIN_SESSION_SECRET
-```
+Only the password is something you have to provide. The two keys are generated.
 
-`hash-password` also reads a single line from stdin when it is not a terminal
-(`echo 'my password' | pingwin hash-password`).
+- **Password.** `PINGWIN_PASSWORD` is the plain dashboard password. It is hashed
+  with argon2id once at startup and only the hash is kept in memory. In a compose
+  `.env` file `$` starts a variable, so a password containing `$` must be
+  single-quoted (`PINGWIN_PASSWORD='pa$word'` is taken literally) or have each `$`
+  written as `$$`. With `docker run --env-file` nothing is interpolated. The password
+  stays visible in the container environment (`docker inspect`,
+  `/proc/<pid>/environ`), just as the old hash was; whoever can read that can
+  administer the host anyway.
+- **Session key.** Generated (32 random bytes) on the first start and stored in the
+  database (settings key `session_secret`); later starts reuse it, so logins survive
+  restarts. It is never shown or logged.
+- **Encryption key.** Encrypts the stored secrets (Telegram bot token, SMTP
+  password, proxy URL). It lives in the file `PINGWIN_KEY_FILE` (default
+  `<PINGWIN_DATA_DIR>/encryption.key`; the compose example uses its own `/keys`
+  volume, so a backup of the data volume does not contain it). The file is one
+  line of base64 that decodes to 32 bytes, so it can be copied or restored by
+  hand. It is created with owner-only permissions (0600) on first start, and
+  **back it up**: without it the stored secrets cannot be read.
 
-The hash contains `$` characters. In a docker-compose file (`environment:` or
-`env_file:`), compose treats `$` as variable interpolation, so write every `$`
-as `$$`. In a shell, put the value in single quotes.
+What `serve` does with the key file (`notify-config` and `notify-test` apply the
+same checks but **never create a key**: with a missing file they fail with "the
+encryption key file ... does not exist; start `pingwin serve` once". Run them with the
+same volumes and `PINGWIN_KEY_FILE` as `serve`, e.g. `docker compose run --rm pingwin
+notify-config ...`):
+
+| Key file | Encrypted values in the database | Result |
+|---|---|---|
+| exists | none, or all decrypt | used |
+| exists | some do not decrypt (different key) | **refuses to start** |
+| missing | none | a new key is generated and written (atomically, via a temporary file), and logged (never the key) |
+| missing | some | **refuses to start** |
+
+A refusal names the key file path and both ways out:
+
+1. Restore the original key file and start again.
+2. Run `pingwin reset-secrets` (in compose: `docker compose run --rm pingwin
+   reset-secrets`) and enter the secrets again. It deletes only the encrypted
+   values (bot token, SMTP password, proxy URL) and prints which ones it cleared.
+   Chat id, SMTP host, user, from, to and the enabled flags stay. It never
+   decrypts, so it works without a valid key, and it needs `serve` to be stopped.
+   The next start generates a new key file if none exists, and the channels show
+   "not set" until the secrets are entered.
 
 ### Dashboard login, sessions and CSRF
 
-The dashboard is protected by one password (the argon2 hash in
-`PINGWIN_PASSWORD_HASH`). Only `/health`, `/login` and `/assets/*` are reachable
+The dashboard is protected by one password (`PINGWIN_PASSWORD`, hashed in memory
+at startup). Only `/health`, `/login` and `/assets/*` are reachable
 without logging in.
 
 - **Session.** A successful login sets a signed cookie
   (`pingwin_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure`
-  unless `PINGWIN_COOKIE_SECURE=false`). The cookie holds the expiry time and a
+  unless `PINGWIN_ALLOW_HTTP=true`). The cookie holds the expiry time and a
   random per-session CSRF token, signed with HMAC-SHA256 using
-  `PINGWIN_SESSION_SECRET`. The server stores nothing, so **logout only clears
-  the cookie** in the browser: a copied cookie stays valid until it expires.
-  **Rotating `PINGWIN_SESSION_SECRET` logs everyone out** (and is the way to
-  revoke sessions). The lifetime is `PINGWIN_SESSION_DAYS`.
+  the session key stored in the database. The server stores no sessions, so
+  **logout only clears the cookie** in the browser: a copied cookie stays valid
+  until it expires (`PINGWIN_SESSION_DAYS`). Changing the password does not
+  invalidate existing sessions, and there is no command to rotate the session key
+  yet.
 - **Expired sessions.** A normal request is redirected to `/login` (303). An htmx
   request (the 10 s polling fragments) gets `401` with `HX-Redirect: /login`.
 - **CSRF.** Every state-changing request is a POST and must carry the session's
@@ -238,17 +271,15 @@ file:
 docker build -t pingwin .
 cp docker-compose.example.yml docker-compose.yml
 cp .env.example .env
-docker run --rm -it pingwin hash-password   # PINGWIN_PASSWORD_HASH, write every $ as $$
-docker run --rm pingwin gen-key             # PINGWIN_SESSION_SECRET
-docker run --rm pingwin gen-key             # PINGWIN_ENCRYPTION_KEY
+# edit .env: set PINGWIN_PASSWORD (the only required setting)
 docker compose up -d
 ```
 
-Then open <http://localhost:8080> (set `PINGWIN_COOKIE_SECURE=false` in `.env` if
+Then open <http://localhost:8080> (set `PINGWIN_ALLOW_HTTP=true` in `.env` if
 there is no HTTPS in front). The example file sets the `ping_group_range` sysctl,
-drops all capabilities, makes the root filesystem read-only (only the `/data`
-volume is writable) and sets `no-new-privileges`. See [Generating the password
-hash and key](#generating-the-password-hash-and-key) and [How ICMP permissions
+drops all capabilities, makes the root filesystem read-only (only the `/data` and
+`/keys` volumes are writable) and sets `no-new-privileges`. See [Password, session
+key and encryption key](#password-session-key-and-encryption-key) and [How ICMP permissions
 work](#how-icmp-permissions-work).
 
 ## Configuration
@@ -261,31 +292,63 @@ database.
 |---|---|---|---|
 | `PINGWIN_LISTEN` | no | `0.0.0.0:8080` | Web server address (`IP:port`) |
 | `PINGWIN_DATA_DIR` | no | `/data` | Directory of the database file `pingwin.redb` |
-| `PINGWIN_PASSWORD_HASH` | yes | | argon2 hash of the dashboard password (`pingwin hash-password`) |
-| `PINGWIN_SESSION_SECRET` | yes | | Key for signing session cookies, at least 32 characters (`pingwin gen-key` output works) |
-| `PINGWIN_COOKIE_SECURE` | no | `true` | Set `false` to serve the dashboard over plain HTTP |
+| `PINGWIN_PASSWORD` | yes | | Dashboard password in plain text (hashed with argon2 in memory at startup) |
+| `PINGWIN_ALLOW_HTTP` | no | `false` | `true` serves the dashboard over plain HTTP: the session cookie loses its `Secure` flag |
 | `PINGWIN_SESSION_DAYS` | no | `7` | Dashboard session lifetime in days, 1 to 365 |
-| `PINGWIN_ENCRYPTION_KEY` | yes | | Base64 of exactly 32 bytes, encrypts stored secrets (`pingwin gen-key`) |
+| `PINGWIN_KEY_FILE` | no | `<PINGWIN_DATA_DIR>/encryption.key` | File with the key that encrypts stored secrets; created on first start |
 | `PINGWIN_LOG_FORMAT` | no | `text` | `text` or `json` |
 | `RUST_LOG` | no | `info` | Log level filter, e.g. `debug` or `pingwin=debug,info` |
 
-pingwin refuses to start if a required variable is missing or invalid, and names
-the variable in the error. Secret values are never logged.
+pingwin refuses to start if the password is missing or a variable is invalid, and
+names the variable in the error. Secret values are never logged. The minimal setup
+is `PINGWIN_PASSWORD` alone.
 
-## Generating the password hash and key
+## Password, session key and encryption key
 
-```sh
-docker run --rm -it pingwin hash-password   # asks twice, prints $argon2id$v=19$...
-docker run --rm pingwin gen-key             # for PINGWIN_ENCRYPTION_KEY
-docker run --rm pingwin gen-key             # again, for PINGWIN_SESSION_SECRET
-```
+Only the password is something you have to provide. The two keys are generated.
 
-`hash-password` also reads a single line from stdin when it is not a terminal
-(`echo 'my password' | pingwin hash-password`).
+- **Password.** `PINGWIN_PASSWORD` is the plain dashboard password. It is hashed
+  with argon2id once at startup and only the hash is kept in memory. In a compose
+  `.env` file `$` starts a variable, so a password containing `$` must be
+  single-quoted (`PINGWIN_PASSWORD='pa$word'` is taken literally) or have each `$`
+  written as `$$`. With `docker run --env-file` nothing is interpolated. The password
+  stays visible in the container environment (`docker inspect`,
+  `/proc/<pid>/environ`), just as the old hash was; whoever can read that can
+  administer the host anyway.
+- **Session key.** Generated (32 random bytes) on the first start and stored in the
+  database (settings key `session_secret`); later starts reuse it, so logins survive
+  restarts. It is never shown or logged.
+- **Encryption key.** Encrypts the stored secrets (Telegram bot token, SMTP
+  password, proxy URL). It lives in the file `PINGWIN_KEY_FILE` (default
+  `<PINGWIN_DATA_DIR>/encryption.key`; the compose example uses its own `/keys`
+  volume, so a backup of the data volume does not contain it). The file is one
+  line of base64 that decodes to 32 bytes, so it can be copied or restored by
+  hand. It is created with owner-only permissions (0600) on first start, and
+  **back it up**: without it the stored secrets cannot be read.
 
-The hash contains `$` characters. In a docker-compose file (`environment:` or
-`env_file:`), compose treats `$` as variable interpolation, so write every `$`
-as `$$`. In a shell, put the value in single quotes.
+What `serve` does with the key file (`notify-config` and `notify-test` apply the
+same checks but **never create a key**: with a missing file they fail with "the
+encryption key file ... does not exist; start `pingwin serve` once". Run them with the
+same volumes and `PINGWIN_KEY_FILE` as `serve`, e.g. `docker compose run --rm pingwin
+notify-config ...`):
+
+| Key file | Encrypted values in the database | Result |
+|---|---|---|
+| exists | none, or all decrypt | used |
+| exists | some do not decrypt (different key) | **refuses to start** |
+| missing | none | a new key is generated and written (atomically, via a temporary file), and logged (never the key) |
+| missing | some | **refuses to start** |
+
+A refusal names the key file path and both ways out:
+
+1. Restore the original key file and start again.
+2. Run `pingwin reset-secrets` (in compose: `docker compose run --rm pingwin
+   reset-secrets`) and enter the secrets again. It deletes only the encrypted
+   values (bot token, SMTP password, proxy URL) and prints which ones it cleared.
+   Chat id, SMTP host, user, from, to and the enabled flags stay. It never
+   decrypts, so it works without a valid key, and it needs `serve` to be stopped.
+   The next start generates a new key file if none exists, and the channels show
+   "not set" until the secrets are entered.
 
 ## How ICMP permissions work
 
@@ -419,9 +482,12 @@ and no second "restored" message is sent.
 **Expiry:** a message still waiting for Telegram after 7 days (and tried at least
 once) is marked `failed` (with an event) and not resent, so the queue stays bounded.
 
-**Wrong `PINGWIN_ENCRYPTION_KEY`:** a channel whose stored secrets cannot be
-decrypted shows `config_error` in the status, counts as failing for `both_failing`,
-and a warning is logged at startup.
+**Wrong or missing encryption key:** `serve` refuses to start if stored secrets do
+not decrypt with the key file, and the error names the key file and both fixes
+(restore the key file, or `pingwin reset-secrets`); see [Password, session key and
+encryption key](#password-session-key-and-encryption-key). As a backstop for other
+code paths, a channel whose stored secrets cannot be decrypted shows `config_error`
+in the status, counts as failing for `both_failing`, and a warning is logged.
 
 **Proxy:** a proxy is used only if one is configured explicitly. The Telegram client
 ignores `HTTPS_PROXY` / `ALL_PROXY` from the environment. The proxy URL is stored
@@ -486,8 +552,8 @@ pingwin notify-test telegram      # or: email
   (port range, email format, proxy scheme `socks5`, `socks5h`, `http`, `https`).
 - A secret given on the command line (`--token abc`) ends up in the shell history
   and in `ps` output. Pass `-` instead to read it from a prompt or stdin.
-- The commands read `PINGWIN_DATA_DIR` and `PINGWIN_ENCRYPTION_KEY` and open the
-  database directly. redb allows one process at a time, so they only work while
+- The commands read `PINGWIN_DATA_DIR` and `PINGWIN_KEY_FILE` (same key file rules
+  as `serve`) and open the database directly. redb allows one process at a time, so they only work while
   `pingwin serve` is **stopped**; otherwise they say so and exit.
 - `notify-test` exits 1 and prints the exact error (`401 Unauthorized`,
   `chat not found`, `connection timed out`, `SMTP auth failed`, ...).
@@ -590,22 +656,23 @@ names in the output directory are replaced.**
 
 A password-protected htmx dashboard served on `PINGWIN_LISTEN` (default port
 8080). Behind a reverse proxy, terminate TLS there and keep
-`PINGWIN_COOKIE_SECURE=true`.
+`PINGWIN_ALLOW_HTTP` unset (the default).
 
 ### Dashboard login, sessions and CSRF
 
-The dashboard is protected by one password (the argon2 hash in
-`PINGWIN_PASSWORD_HASH`). Only `/health`, `/login` and `/assets/*` are reachable
+The dashboard is protected by one password (`PINGWIN_PASSWORD`, hashed in memory
+at startup). Only `/health`, `/login` and `/assets/*` are reachable
 without logging in.
 
 - **Session.** A successful login sets a signed cookie
   (`pingwin_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure`
-  unless `PINGWIN_COOKIE_SECURE=false`). The cookie holds the expiry time and a
+  unless `PINGWIN_ALLOW_HTTP=true`). The cookie holds the expiry time and a
   random per-session CSRF token, signed with HMAC-SHA256 using
-  `PINGWIN_SESSION_SECRET`. The server stores nothing, so **logout only clears
-  the cookie** in the browser: a copied cookie stays valid until it expires.
-  **Rotating `PINGWIN_SESSION_SECRET` logs everyone out** (and is the way to
-  revoke sessions). The lifetime is `PINGWIN_SESSION_DAYS`.
+  the session key stored in the database. The server stores no sessions, so
+  **logout only clears the cookie** in the browser: a copied cookie stays valid
+  until it expires (`PINGWIN_SESSION_DAYS`). Changing the password does not
+  invalidate existing sessions, and there is no command to rotate the session key
+  yet.
 - **Expired sessions.** A normal request is redirected to `/login` (303). An htmx
   request (the 10 s polling fragments) gets `401` with `HX-Redirect: /login`.
 - **CSRF.** Every state-changing request is a POST and must carry the session's
@@ -649,17 +716,18 @@ _To be documented with the retention and export work._
 
 `pingwin` with no subcommand runs `serve`. Everything is in the one binary, so
 with Docker a command is `docker run --rm pingwin <command>`; the ones that open
-the database also need `-v pingwin-data:/data`.
+the database also need `-v pingwin-data:/data`, and the ones that use the encryption
+key also `-v pingwin-keys:/keys -e PINGWIN_KEY_FILE=/keys/encryption.key`. With
+compose, `docker compose run --rm pingwin <command>` has all of that.
 
 | Command | What it does |
 |---|---|
 | `serve` | Run the monitor and dashboard (default) |
-| `hash-password` | Print the argon2 hash for `PINGWIN_PASSWORD_HASH` |
-| `gen-key` | Print a random 32-byte base64 key |
 | `healthcheck` | Exit 0 if the local server answers `/health` |
 | `probe <host>` | Run one check and print a report |
 | `target add / list / rm`, `history` | Manage targets, show recent checks (`serve` must be stopped) |
 | `notify-config`, `notify-test` | Configure and test Telegram / email (`serve` must be stopped) |
+| `reset-secrets` | Delete the stored bot token, SMTP password and proxy URL; use it when the key file is lost (`serve` must be stopped) |
 
 ### Healthcheck
 
@@ -951,8 +1019,9 @@ master are never cancelled.
   `accept`): Linux then silently drops new SYNs, like a firewall. That is local
   and deterministic, unlike connecting to an unroutable address, which depending
   on the machine's routes times out or fails at once with `unreachable`.
-- **`gen-key` uses `getrandom`** (the OS RNG) directly; `hash-password` uses the
-  `argon2` crate's defaults (argon2id, random salt from the OS RNG).
+- **Random bytes come from `getrandom`** (the OS RNG): the session key, the
+  encryption key and the AEAD nonces. The password hash uses the `argon2` crate's
+  defaults (argon2id, random salt from the OS RNG).
 - **The state machine (`state`) is pure and clock-injected**: `step(status,
   observation, policy, now)` returns the new status plus a list of effects (log
   event, schedule re-check, notify offline, notify recovery) that the scheduler
@@ -975,14 +1044,46 @@ master are never cancelled.
   on the dev machine, in CI and in the image. Times are stored as UTC
   milliseconds and converted only for display. Version: `jiff` 1.0.
 - **Secrets are encrypted with XChaCha20-Poly1305** (`chacha20poly1305` 0.11, pure
-  Rust) using `PINGWIN_ENCRYPTION_KEY`. Each value gets a random 24-byte nonce and
+  Rust) using the key from the key file. Each value gets a random 24-byte nonce and
   is stored as `v1:base64(nonce || ciphertext)` in the settings table; the `v1:`
   prefix names the format so the key or scheme can be rotated later. The settings
   key it is stored under is authenticated as associated data, so a ciphertext
-  copied to another row does not decrypt. A wrong key gives a clear error naming
-  `PINGWIN_ENCRYPTION_KEY`. Why encrypt: the database file ends up in backups,
-  `.bak-vN` copies and dumps, while the key lives only in the environment.
+  copied to another row does not decrypt. A wrong key gives a clear error. Why encrypt:
+  the database file ends up in backups and `.bak-vN` copies, while the key lives in
+  a separate file (see "Simplified configuration" below).
   Decrypted values are `Secret<String>` and print as `[redacted]`.
+- **Simplified configuration (deviation from the original spec).** The spec had
+  five required secrets/settings in the environment; now only `PINGWIN_PASSWORD` is
+  required. Each change and why:
+  - *Plain `PINGWIN_PASSWORD` instead of `PINGWIN_PASSWORD_HASH`.* An argon2 hash is
+    full of `$`, which compose interpolates, so it had to be written `$$` and was easy
+    to get wrong. A hash in the environment also protected little: whoever can read the
+    environment can read the session key next to it and forge a session without
+    knowing the password at all. The password is hashed in memory at startup and the
+    plain text is dropped right after; the login path is unchanged. The `hash-password`
+    subcommand is gone.
+  - *Session key generated and stored in the database* instead of
+    `PINGWIN_SESSION_SECRET`. Nobody has to invent a 32-character secret, and it
+    survives restarts. Anyone who can read the database already has the data, so
+    keeping the key there adds no new exposure. Trade-off: there is no env var to
+    rotate it any more (a rotation command can be added later).
+  - *`PINGWIN_ALLOW_HTTP` (default `false`) instead of `PINGWIN_COOKIE_SECURE`
+    (default `true`).* The same switch with the safe state as the default and a name
+    that says what is being allowed; setting it to `true` drops the cookie `Secure`
+    flag.
+  - *Encryption key in a file (`PINGWIN_KEY_FILE`) instead of
+    `PINGWIN_ENCRYPTION_KEY`.* The key is generated on first start, and the compose
+    example puts it on a separate volume so backups of the data volume do not carry
+    the key next to the secrets it protects. A key is only ever generated when the
+    database holds no encrypted values, so losing the file can never silently turn
+    into a new key. The file is base64 text (not raw bytes) so it is easy to restore
+    by hand. The `gen-key` subcommand is gone.
+  - *Refuse to start, plus `pingwin reset-secrets`.* If stored secrets do not decrypt,
+    `serve` stops with an error naming the key file and both fixes, instead of
+    running with channels that quietly cannot send. The escape hatch is a command and
+    not an environment flag on purpose: a flag stays set in the compose file and
+    would wipe the secrets again on the next start. `reset-secrets` deletes only the
+    encrypted values and never decrypts, so it works when the key is lost.
 - **SMTP TLS mode `none` exists** (a deviation from the spec's two modes). It
   sends credentials and mail unencrypted and is documented as being for tests (the
   in-process test SMTP server speaks plain SMTP) and trusted LAN relays only.
