@@ -8,6 +8,9 @@
   --accent-fg: #ffffff;
   --error: #b42318;
   --error-bg: #fdecea;
+  --logo-body: #26364a;
+  --logo-belly: #ffffff;
+  --logo-eye: #1c2126;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -21,6 +24,8 @@
     --accent-fg: #0b1220;
     --error: #ff8a80;
     --error-bg: #3a1c1a;
+    --logo-body: #7fa6d6;
+    --logo-belly: #eef3f9;
   }
 }
 * { box-sizing: border-box; }
@@ -40,12 +45,18 @@ a { color: var(--accent); }
   background: var(--card);
   border-bottom: 1px solid var(--border);
 }
-.brand { font-weight: 700; color: var(--fg); text-decoration: none; }
+.brand { display: inline-flex; align-items: center; gap: 0.5rem; font-weight: 700; color: var(--fg); text-decoration: none; }
+.logo { width: 1.5rem; height: 1.5rem; flex: none; }
+.logo-lg { display: block; width: 3.5rem; height: 3.5rem; margin: 0 auto 0.5rem; }
+.logo .lg-b { fill: var(--logo-body); }
+.logo .lg-w { fill: var(--logo-belly); }
+.logo .lg-o { fill: #f5a623; }
+.logo .lg-e { fill: var(--logo-eye); }
 nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; flex: 1; }
 nav a { color: var(--muted); text-decoration: none; padding: 0.25rem 0; }
 nav a.active { color: var(--fg); border-bottom: 2px solid var(--accent); }
 .logout { margin: 0; }
-main { max-width: 60rem; margin: 0 auto; padding: 1rem; }
+main { max-width: 72rem; margin: 0 auto; padding: 1rem; }
 h1 { font-size: 1.5rem; margin: 0.5rem 0 1rem; }
 .muted { color: var(--muted); }
 .card {
@@ -248,6 +259,7 @@ a.button.secondary, button.secondary {
 }
 a.button.danger-link { color: var(--bad); }
 button.danger { background: var(--bad); color: var(--card); }
+.icon { width: 1em; height: 1em; vertical-align: -0.125em; margin-right: 0.4em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 button.small { margin-top: 0.75rem; padding: 0.35rem 0.8rem; font-size: 0.9rem; }
 form.inline { display: inline; margin: 0; }
 form.check-all { display: block; margin: 0 0 0.75rem; }
@@ -255,7 +267,18 @@ form.check-all { display: block; margin: 0 0 0.75rem; }
 .toolbar button { margin: 0; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 1rem; }
 .actions button { margin: 0; }
-form.form { max-width: 34rem; }
+form.form:not(.form-grid) { max-width: 34rem; }
+/* Wide forms: columns appear when there is room (20rem each), one column on phones. */
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr)); gap: 0 1.5rem; align-items: start; }
+/* The target form is always two columns on wide screens (no empty third track). */
+@media (min-width: 52rem) { .form-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.form-wide { grid-column: 1 / -1; }
+.form-col { min-width: 0; }
+.form-grid fieldset { min-width: 0; }
+.notify-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); gap: 1rem; align-items: start; margin-bottom: 1rem; }
+.secret-state { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin: 0.35rem 0 0; color: var(--muted); font-size: 0.9rem; }
+.secret-state button { margin: 0; }
+.notify-grid > .card { margin: 0; min-width: 0; }
 form.form input[type="number"], form.form input[type="text"] {
   width: 100%;
   padding: 0.6rem;

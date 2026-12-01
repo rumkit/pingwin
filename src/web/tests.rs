@@ -731,6 +731,7 @@ async fn post_to_every_route_is_never_a_success() {
         "/notifications/queue/retry",
         "/notifications/queue/1/discard",
         "/logout",
+        "/favicon.ico",
         "/health",
         "/assets/pingwin.js",
         "/assets/nope.js",
@@ -967,12 +968,16 @@ async fn assets_have_content_types_and_cache_headers() {
         ("htmx.min.js", "text/javascript; charset=utf-8"),
         ("pingwin.js", "text/javascript; charset=utf-8"),
         ("pingwin.css", "text/css; charset=utf-8"),
+        ("logo.svg", "image/svg+xml"),
+        ("favicon-32.png", "image/png"),
     ] {
         let resp = send(&h.app, get(&format!("/assets/{name}"))).await;
         assert_eq!(resp.status(), StatusCode::OK, "{name}");
         assert_eq!(header_str(&resp, "content-type"), ctype);
         assert!(header_str(&resp, "cache-control").contains("max-age"));
-        assert!(!body_text(resp).await.is_empty());
+        // Raw bytes: favicon-32.png is not UTF-8 text.
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(!bytes.is_empty());
     }
     let resp = send(&h.app, get("/assets/nope.js")).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -981,6 +986,28 @@ async fn assets_have_content_types_and_cache_headers() {
     assert!(css.contains("dl.facts"));
     let resp = send(&h.app, get("/assets/dashboard.css")).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn favicon_ico_is_public_and_a_png() {
+    let h = harness();
+    let resp = send(&h.app, get("/favicon.ico")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(header_str(&resp, "content-type"), "image/png");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.starts_with(b"\x89PNG"));
+    // The SVG icon needs its own `<style>`, so it gets a narrower CSP than pages.
+    let svg = send(&h.app, get("/assets/logo.svg")).await;
+    assert_eq!(
+        header_str(&svg, "content-security-policy"),
+        "default-src 'none'; style-src 'unsafe-inline'"
+    );
+    assert_eq!(header_str(&svg, "x-content-type-options"), "nosniff");
+    let css = send(&h.app, get("/assets/pingwin.css")).await;
+    assert!(header_str(&css, "content-security-policy").starts_with("default-src 'self'"));
+    // The login page links the SVG icon.
+    let page = body_text(send(&h.app, get("/login")).await).await;
+    assert!(page.contains(r#"href="/assets/logo.svg""#));
 }
 
 #[tokio::test]

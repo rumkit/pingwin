@@ -7,13 +7,15 @@
   {% if layout.authed %}<meta name="csrf-token" content="{{ layout.csrf_token }}">{% endif %}
   <meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
   <title>{% block title %}pingwin{% endblock %}</title>
+  <link rel="icon" href="/assets/logo.svg" type="image/svg+xml">
+  <link rel="icon" href="/assets/favicon-32.png" type="image/png" sizes="32x32">
   <link rel="stylesheet" href="/assets/pingwin.css">
   <script src="/assets/htmx.min.js" defer></script>
   <script src="/assets/pingwin.js" defer></script>
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="/">pingwin</a>
+    <a class="brand" href="/"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true">{% include "logo_shapes.html" %}</svg><span>pingwin</span></a>
     {% if layout.authed %}
     <nav>
       <a href="/"{% if layout.active == "overview" %} class="active" aria-current="page"{% endif %}>Overview</a>
