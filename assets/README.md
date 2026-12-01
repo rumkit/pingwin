@@ -11,3 +11,7 @@ Everything here is compiled into the binary (`src/web/assets.rs`) and served und
 - `pingwin.css`: all styles in one file (light and dark via `prefers-color-scheme`):
   base styles first, then the dashboard part (state colours, cards, the SVG chart
   styles, tables, forms).
+- `logo.svg`: the penguin logo, used as the SVG favicon. The header and login page inline
+  the same shapes and style them from `pingwin.css`.
+- `favicon-32.png`: 32 px render of `logo.svg` (light colours), the fallback favicon, also
+  served at `/favicon.ico`.

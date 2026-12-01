@@ -11,7 +11,7 @@
 //!   queue; `csv_export`: the CSV download
 //! - `assets`: CSS/JS embedded in the binary
 //!
-//! Only `/health`, `/login` and `/assets/*` are reachable without a session.
+//! Only `/health`, `/login`, `/favicon.ico` and `/assets/*` are reachable without a session.
 
 mod assets;
 mod auth;
@@ -237,6 +237,7 @@ pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/login", get(auth::login_page).post(auth::login_submit))
         .route("/assets/{name}", get(assets::serve))
+        .route("/favicon.ico", get(assets::favicon))
         .merge(protected)
         .fallback(pages::not_found)
         .with_state(state)

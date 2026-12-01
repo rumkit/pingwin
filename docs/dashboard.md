@@ -9,7 +9,7 @@ A password-protected htmx dashboard served on `PINGWIN_LISTEN` (default port
 ## Dashboard login, sessions and CSRF
 
 The dashboard is protected by one password (`PINGWIN_PASSWORD`, hashed in memory
-at startup). Only `/health`, `/login` and `/assets/*` are reachable
+at startup). Only `/health`, `/login`, `/favicon.ico` and `/assets/*` are reachable
 without logging in.
 
 - **Session.** A successful login sets a signed cookie
@@ -148,3 +148,17 @@ described in [Notifications](notifications.md#the-notifications-page).
 CSS and JavaScript are compiled into the binary and served under `/assets/`
 (see [`assets/README.md`](../assets/README.md)). The dashboard uses **htmx 2.0.11** (`htmx.min.js`,
 downloaded unchanged from unpkg, license Zero-Clause BSD).
+
+## Look and layout
+
+- **Logo:** a small penguin, inline SVG in the header brand and above the login form. Its colours
+  are CSS classes (`lg-*`) in `pingwin.css`, so it follows light/dark mode (inline `<style>` and
+  `style=` attributes are blocked by the CSP).
+- **Favicon:** `/assets/logo.svg` (same penguin; it carries its own `prefers-color-scheme` rules so
+  it reads on light and dark tabs) plus `/assets/favicon-32.png` as a fallback for browsers that
+  ignore SVG icons. `GET /favicon.ico` serves the PNG without a session, so the browser's default
+  request does not get redirected to the login page.
+- **Refresh icon:** inline SVG (`currentColor`, `aria-hidden`) on the "Check now" buttons.
+- **Forms:** one column on phones. On wide screens `.form-grid` lays fieldsets out side by side
+  (target form: two fixed columns; settings and notifications: as many 20 rem / 24 rem columns as
+  fit). `main` is at most 72 rem wide.

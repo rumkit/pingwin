@@ -12,6 +12,7 @@
 {% if let Some(f) = flash %}<p class="banner ok" role="status">{{ f }}</p>{% endif %}
 <p class="muted small">Telegram is the primary channel; email is the backup when Telegram fails. Secrets (bot token, proxy URL, SMTP password) are stored encrypted and are never shown again: leave a field empty to keep the stored value, or use its Clear button to remove it.</p>
 
+<div class="notify-grid">
 <section class="card" id="telegram">
   <h2>Telegram</h2>
   <p>
@@ -133,6 +134,8 @@
   </form>
   {% let sc = smtp.password %}{% include "notify_clear_form.html" %}
 </section>
+
+</div>
 
 {{ queue_html|safe }}
 
