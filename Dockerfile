@@ -34,18 +34,19 @@ RUN touch src/main.rs \
     && cargo build --release --target x86_64-unknown-linux-musl \
     && cp target/x86_64-unknown-linux-musl/release/pingwin /pingwin
 
-# --- Data directory stage. scratch has no mkdir/chown, so prepare /data here and
-# copy it with COPY --chown. A new named volume mounted on /data copies this
-# ownership; otherwise Docker would create it as root and the non-root user
-# could not write the database.
+# --- Data directory stage. scratch has no mkdir/chown, so prepare /data and /keys here
+# and copy them with COPY --chown. A new named volume mounted on /data (database) or
+# /keys (encryption key file) copies this ownership; otherwise Docker would create
+# it as root and the non-root user could not write there.
 FROM alpine:3.24 AS data
-RUN mkdir /data && chown 10001:10001 /data
+RUN mkdir /data /keys && chown 10001:10001 /data /keys
 
 # --- Shared final layout: labels, data dir, user, port, volume, healthcheck and
 # entrypoint. Both image targets build on this, so they cannot drift apart.
 FROM scratch AS runtime-base
 LABEL org.opencontainers.image.title="pingwin"       org.opencontainers.image.description="Self-hosted reachability monitor: ICMP, SSH and HTTPS probes, Telegram and email alerts, htmx dashboard"       org.opencontainers.image.source="https://github.com/rumkit/pingwin"
 COPY --from=data --chown=10001:10001 /data /data
+COPY --from=data --chown=10001:10001 /keys /keys
 USER 10001:10001
 EXPOSE 8080
 VOLUME /data

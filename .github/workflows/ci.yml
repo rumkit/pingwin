@@ -86,7 +86,6 @@ jobs:
       - name: Smoke test and image size
         run: |
           docker run --rm pingwin:ci --version
-          docker run --rm pingwin:ci gen-key
           docker image ls pingwin:ci
 
   # Decides whether a pull request touches anything that affects the Dockerfile's
@@ -137,5 +136,4 @@ jobs:
       - name: Smoke test and image size
         run: |
           docker run --rm pingwin:ci --version
-          docker run --rm pingwin:ci gen-key
           docker image ls pingwin:ci

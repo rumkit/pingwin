@@ -12,13 +12,14 @@ IDLE_SECS=${IDLE_SECS:-120}
 SYSCTL='net.ipv4.ping_group_range=0 2147483647'
 NAME=pingwin-acceptance
 VOL=pingwin-acceptance-data
+KEYVOL=pingwin-acceptance-keys
 # MSYS_NO_PATHCONV stops git bash on Windows from rewriting /data style paths.
 export MSYS_NO_PATHCONV=1
 fails=0
 
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1; docker volume rm "$VOL" >/dev/null 2>&1; }
+cleanup() { docker rm -f "$NAME" >/dev/null 2>&1; docker volume rm "$VOL" "$KEYVOL" >/dev/null 2>&1; }
 trap cleanup EXIT INT TERM
 cleanup
 
@@ -48,19 +49,17 @@ if [ "$bytes" -lt $((30 * 1000 * 1000)) ]; then pass "size $bytes bytes"; else f
 
 echo "== 4. serve: healthy, idle memory under 50 MB, fast stop"
 docker volume create "$VOL" >/dev/null
-KEY1=$(docker run --rm "$IMAGE" gen-key)
-KEY2=$(docker run --rm "$IMAGE" gen-key)
-HASH=$(echo 'acceptance-password' | docker run --rm -i "$IMAGE" hash-password | tail -n 1)
+docker volume create "$KEYVOL" >/dev/null
 i=1
 for ip in "$PROBE_IP" 8.8.8.8 9.9.9.9; do
   docker run --rm -v "$VOL:/data" "${hardened[@]}" "$IMAGE" target add --name "t$i" --host "$ip" >/dev/null || fail "target add $ip"
   i=$((i + 1))
 done
 docker run --rm -v "$VOL:/data" "${hardened[@]}" "$IMAGE" target list
-docker run -d --name "$NAME" -v "$VOL:/data" -p 127.0.0.1:18080:8080 "${hardened[@]}" \
+docker run -d --name "$NAME" -v "$VOL:/data" -v "$KEYVOL:/keys" -p 127.0.0.1:18080:8080 "${hardened[@]}" \
   --sysctl "$SYSCTL" --health-interval 5s --health-start-period 5s \
-  -e PINGWIN_PASSWORD_HASH="$HASH" -e PINGWIN_SESSION_SECRET="$KEY1" \
-  -e PINGWIN_ENCRYPTION_KEY="$KEY2" -e PINGWIN_COOKIE_SECURE=false "$IMAGE" >/dev/null
+  -e PINGWIN_PASSWORD=acceptance-password -e PINGWIN_KEY_FILE=/keys/encryption.key \
+  -e PINGWIN_ALLOW_HTTP=true "$IMAGE" >/dev/null
 
 health=starting
 for _ in $(seq 1 30); do
@@ -69,6 +68,10 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 if [ "$health" = healthy ]; then pass "healthcheck is healthy"; else fail "healthcheck is $health"; docker logs "$NAME" 2>&1 | tail -20; fi
+
+# First start: the key file is generated in the /keys volume, which must be writable
+# for the non-root user (the image pre-creates /keys owned by 10001).
+if docker logs "$NAME" 2>&1 | grep -q 'created a new encryption key file'; then pass "key file created in /keys"; else fail "no key file creation in the log"; docker logs "$NAME" 2>&1 | tail -20; fi
 
 echo "letting it run for ${IDLE_SECS}s ..."
 sleep "$IDLE_SECS"
