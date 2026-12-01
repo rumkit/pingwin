@@ -493,7 +493,11 @@ mod tests {
     }
 
     #[test]
-    fn cert_error_special_cases() {
+    fn cert_error_descriptions() {
+        let e = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
+        assert!(describe_cert_error(&e).starts_with("unknown issuer"));
+        let e = rustls::Error::InvalidCertificate(CertificateError::Expired);
+        assert!(describe_cert_error(&e).starts_with("expired ("));
         let ca = rustls::OtherError(Arc::new(io::Error::other("CaUsedAsEndEntity")));
         let e = rustls::Error::InvalidCertificate(CertificateError::Other(ca));
         assert!(describe_cert_error(&e).starts_with("self-signed CA certificate used as server"));
@@ -522,14 +526,6 @@ mod tests {
         assert_eq!(c(K::ConnectionReset), FailureReason::HandshakeReset);
         assert_eq!(c(K::TimedOut), FailureReason::HandshakeTimeout);
         assert_eq!(c(K::InvalidData), FailureReason::HandshakeError);
-    }
-
-    #[test]
-    fn cert_error_descriptions() {
-        let e = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
-        assert!(describe_cert_error(&e).starts_with("unknown issuer"));
-        let e = rustls::Error::InvalidCertificate(CertificateError::Expired);
-        assert!(describe_cert_error(&e).starts_with("expired ("));
     }
 
     /// A TLS server with a fresh self-signed certificate for `localhost` that

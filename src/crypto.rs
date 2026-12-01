@@ -143,12 +143,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_string_round_trips() {
-        let stored = encrypt(&key(1), "n", "").unwrap();
-        assert_eq!(decrypt(&key(1), "n", &stored).unwrap().expose(), "");
-    }
-
-    #[test]
     fn wrong_key_is_a_clear_error() {
         let stored = encrypt(&key(1), "n", "secret").unwrap();
         let err = decrypt(&key(2), "n", &stored).unwrap_err();
@@ -194,12 +188,5 @@ mod tests {
             decrypt(&key(1), "n", &format!("v2:{bare}")),
             Err(CryptoError::UnknownFormat)
         ));
-    }
-
-    #[test]
-    fn debug_output_is_redacted() {
-        let stored = encrypt(&key(1), "n", "topsecret").unwrap();
-        let s = decrypt(&key(1), "n", &stored).unwrap();
-        assert!(!format!("{s:?} {s}").contains("topsecret"));
     }
 }

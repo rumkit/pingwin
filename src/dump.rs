@@ -455,7 +455,8 @@ mod tests {
             out.path(),
             NOW_MS - DAY_MS - 1,
             NOW_MS - 1,
-            Some("WEB"),
+            // Looked up like names are made unique: trimmed, case-insensitive.
+            Some("  Web "),
             &TimeZone::UTC,
         )
         .await
@@ -534,24 +535,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read(out.path(), "targets.csv").len(), 3);
-    }
-
-    #[tokio::test]
-    async fn target_name_is_looked_up_like_uniqueness() {
-        let (_dir, store) = seeded().await;
-        let out = tempfile::tempdir().unwrap();
-        // Trimmed and case-insensitive.
-        let summary = dump_to(
-            &store,
-            out.path(),
-            i64::MIN,
-            i64::MAX,
-            Some("  Web "),
-            &TimeZone::UTC,
-        )
-        .await
-        .unwrap();
-        assert_eq!(summary.targets, 1);
     }
 
     #[tokio::test]

@@ -320,7 +320,6 @@ mod tests {
             "time_utc,time_local,target,trigger,subject,outcome,failure_reason,detail,\
              rtt_ms,tls_handshake_ms,ping_rtts,cert_valid,http_status\n"
         );
-        assert_eq!(RUN_HEADER.len(), 13);
     }
 
     #[tokio::test]

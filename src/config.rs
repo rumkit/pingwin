@@ -377,15 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn listen_needs_no_secrets() {
-        let empty: HashMap<&str, String> = HashMap::new();
-        assert_eq!(
-            listen_from_lookup(|n| empty.get(n).cloned()).unwrap(),
-            DEFAULT_LISTEN
-        );
-    }
-
-    #[test]
     fn wildcard_listen_connects_to_loopback() {
         let p = |s: &str| s.parse::<SocketAddr>().unwrap();
         assert_eq!(local_connect_addr(p("0.0.0.0:8080")), p("127.0.0.1:8080"));

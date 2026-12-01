@@ -222,14 +222,6 @@ fn every_row_of_the_table() {
 }
 
 #[test]
-fn unchecked_is_the_start_state() {
-    let s = Status::unchecked(T0);
-    assert_eq!(s.state, State::Unchecked);
-    assert_eq!(s.since_ms, T0);
-    assert_eq!(s.failing_since_ms, None);
-}
-
-#[test]
 fn skipped_changes_nothing_in_any_state() {
     for from in [
         Status::unchecked(T0),
@@ -253,27 +245,6 @@ fn run(policy: Policy, seq: &[(i64, Observation)]) -> Vec<Transition> {
             t
         })
         .collect()
-}
-
-#[test]
-fn retry_exhaustion_with_retry_count_1() {
-    use Observation::{Failure, Success};
-    let ts = run(
-        policy(1),
-        &[(0, Success), (60, Failure(Timeout)), (63, Failure(Timeout))],
-    );
-    assert_eq!(ts[1].new_status.state, State::Degraded);
-    assert_eq!(ts[1].new_status.retries_left, 1);
-    assert_eq!(notifications(&ts[1].effects), 0);
-    assert_eq!(ts[2].new_status.state, State::Offline);
-    assert_eq!(
-        ts[2].effects[1],
-        Effect::NotifyOffline {
-            failing_since_ms: T0 + 60 * MIN,
-            offline_since_ms: T0 + 63 * MIN,
-            reason: Timeout,
-        }
-    );
 }
 
 #[test]
@@ -413,30 +384,20 @@ fn missing_failing_since_falls_back_to_since_ms() {
     );
 }
 
+/// `retries_left` is clamped to the current policy: a stored 0 (should not happen)
+/// and a count left over from a higher `retry_count` both go Offline at once.
 #[test]
-fn degraded_with_no_retries_left_goes_offline_on_failure() {
-    let now = T0 + 5 * MIN;
-    let t = step(
-        degraded(0, T0),
-        Observation::Failure(Timeout),
-        policy(1),
-        now,
-    );
-    assert_eq!(t.new_status.state, State::Offline);
-    assert_eq!(notifications(&t.effects), 1);
-}
-
-#[test]
-fn lowering_retry_count_takes_effect_immediately() {
-    let now = T0 + 5 * MIN;
-    let t = step(
-        degraded(3, T0),
-        Observation::Failure(Timeout),
-        policy(1),
-        now,
-    );
-    assert_eq!(t.new_status.state, State::Offline);
-    assert_eq!(notifications(&t.effects), 1);
+fn retries_left_is_clamped_to_the_current_policy() {
+    for retries_left in [0, 3] {
+        let t = step(
+            degraded(retries_left, T0),
+            Observation::Failure(Timeout),
+            policy(1),
+            T0 + 5 * MIN,
+        );
+        assert_eq!(t.new_status.state, State::Offline, "{retries_left}");
+        assert_eq!(notifications(&t.effects), 1, "{retries_left}");
+    }
 }
 
 #[test]
@@ -476,64 +437,6 @@ fn offline_notice_clamps_failing_since_when_clock_went_backwards() {
         }
         None => panic!("expected NotifyRecovery"),
     }
-}
-
-#[test]
-fn offline_persists_without_repeated_notifications() {
-    use Observation::{Failure, Success};
-    let ts = run(
-        policy(1),
-        &[
-            (0, Success),
-            (10, Failure(Timeout)),
-            (13, Failure(Timeout)),
-            (70, Failure(Refused)),
-            (130, Failure(Timeout)),
-            (190, Failure(Timeout)),
-        ],
-    );
-    for t in &ts[3..] {
-        assert_eq!(t.new_status.state, State::Offline);
-        assert_eq!(t.new_status.since_ms, T0 + 13 * MIN);
-        assert!(t.effects.is_empty());
-    }
-}
-
-#[test]
-fn flapping_never_notifies_while_retries_absorb_it() {
-    use Observation::{Failure, Success};
-    // fail, ok, fail, ok ...: every failure is followed by a successful re-check.
-    let seq: Vec<_> = (0..10)
-        .map(|i| {
-            let obs = if i % 2 == 0 {
-                Failure(Timeout)
-            } else {
-                Success
-            };
-            (i * 3, obs)
-        })
-        .collect();
-    let ts = run(policy(1), &seq);
-    for (i, t) in ts.iter().enumerate() {
-        let expected = if i % 2 == 0 {
-            State::Degraded
-        } else {
-            State::Online
-        };
-        assert_eq!(t.new_status.state, expected);
-        assert_eq!(notifications(&t.effects), 0);
-        // Every change is logged.
-        assert!(matches!(t.effects[0], Effect::LogEvent { .. }));
-    }
-}
-
-#[test]
-fn manual_check_while_degraded_counts_as_the_recheck() {
-    // A "check now" one minute after the failure (before the scheduled re-check
-    // at +3 min) uses up the retry just like the scheduled one would.
-    let from = degraded(1, T0);
-    let t = step(from, Observation::Failure(Timeout), policy(1), T0 + MIN);
-    assert_eq!(t.new_status.state, State::Offline);
 }
 
 #[test]

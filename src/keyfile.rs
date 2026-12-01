@@ -283,19 +283,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_length_key_file_is_a_clear_error() {
-        let (_dir, store, path) = open();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "").unwrap();
-        let err = load_or_create(&store, &path).await.unwrap_err();
-        assert!(matches!(err, KeyError::Invalid { .. }), "{err}");
-        assert!(
-            err.to_string().contains("deleting the file is safe"),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
     async fn stale_tmp_file_does_not_block_creation() {
         let (_dir, store, path) = open();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -324,6 +311,10 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             let err = load_or_create(&store, &path).await.unwrap_err();
             assert!(matches!(err, KeyError::Invalid { .. }), "{bad}: {err}");
+            assert!(
+                err.to_string().contains("deleting the file is safe"),
+                "{err}"
+            );
         }
     }
 

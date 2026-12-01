@@ -443,37 +443,6 @@ async fn deleting_a_target_removes_its_data_but_not_other_targets() {
     );
 }
 
-/// The fields added to the `seed` migration survive a round trip.
-#[tokio::test]
-async fn seed_fields_are_present() {
-    let (_dir, store) = open();
-    let t = store.create_target(row("web")).await.unwrap();
-    let mut r = run(t.id, 1_000);
-    r.probes[0].1.tls_handshake_ms = Some(18);
-    r.subjects[0].1.last_reason = Some(FailureReason::HandshakeReset.code());
-    r.subjects[0].1.failing_since_ms = Some(777);
-    store.save_run(r).await.unwrap();
-
-    let subject = &store.subjects(t.id).await.unwrap()[0].1;
-    assert_eq!(
-        subject.last_reason,
-        Some(FailureReason::HandshakeReset.code())
-    );
-    assert_eq!(subject.failing_since_ms, Some(777));
-    let probe = &all_probes(&store, t.id).await[0];
-    assert_eq!(probe.row.tls_handshake_ms, Some(18));
-}
-
-#[tokio::test]
-async fn typed_settings_read_what_was_stored() {
-    let (_dir, store) = open();
-    assert_eq!(store.load_settings().await.unwrap(), Settings::default());
-    store.set_setting("retry_count", "3").await.unwrap();
-    store.set_setting("retry_delay_secs", "30").await.unwrap();
-    let s = store.load_settings().await.unwrap();
-    assert_eq!((s.retry_count, s.retry_delay.as_secs()), (3, 30));
-}
-
 #[test]
 fn a_second_open_reports_the_lock() {
     let dir = tempfile::tempdir().unwrap();

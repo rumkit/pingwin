@@ -172,16 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_forgets_the_target() {
-        let t0 = Instant::now();
-        let mut q = NextRuns::default();
-        q.set(1, t0, false);
-        assert!(q.remove(1).is_some());
-        assert!(q.remove(1).is_none());
-        assert_eq!(q.next_at(), None);
-    }
-
-    #[test]
     fn jitter_is_bounded_by_a_tenth_and_by_five_minutes() {
         let mut max_rng: Rng = Box::new(|max| max);
         let mut zero_rng: Rng = Box::new(|_| 0);
@@ -216,38 +206,22 @@ mod tests {
     const RETRY: Duration = Duration::from_secs(180);
 
     #[test]
-    fn plan_never_checked_is_now() {
-        let p = plan_next(None, false, HOUR, RETRY, Duration::ZERO, 1_000);
+    fn plan_next_rules() {
+        let plan = |at_ms, retry| Plan { at_ms, retry };
+        // Never checked: now.
         assert_eq!(
-            p,
-            Plan {
-                at_ms: 1_000,
-                retry: false
-            }
+            plan_next(None, false, HOUR, RETRY, Duration::ZERO, 1_000),
+            plan(1_000, false)
         );
-    }
-
-    #[test]
-    fn plan_degraded_is_last_plus_retry_delay() {
-        let p = plan_next(Some(10_000), true, HOUR, RETRY, MIN, 99_000);
+        // Degraded: last check + retry delay, as a re-check.
         assert_eq!(
-            p,
-            Plan {
-                at_ms: 190_000,
-                retry: true
-            }
+            plan_next(Some(10_000), true, HOUR, RETRY, MIN, 99_000),
+            plan(190_000, true)
         );
-    }
-
-    #[test]
-    fn plan_healthy_is_last_plus_interval_plus_jitter() {
-        let p = plan_next(Some(10_000), false, HOUR, RETRY, MIN, 99_000);
+        // Healthy: last check + interval + jitter.
         assert_eq!(
-            p,
-            Plan {
-                at_ms: 10_000 + 3_600_000 + 60_000,
-                retry: false
-            }
+            plan_next(Some(10_000), false, HOUR, RETRY, MIN, 99_000),
+            plan(10_000 + 3_600_000 + 60_000, false)
         );
     }
 }

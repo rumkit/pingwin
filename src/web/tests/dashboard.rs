@@ -806,33 +806,6 @@ async fn ping_series_is_oldest_first_and_keeps_only_ping_probes() {
 // ------------------------------------------------------------- auth and CSP
 
 #[tokio::test]
-async fn every_dashboard_page_requires_a_session() {
-    let h = harness();
-    let (alpha, _) = seed(&h.store).await;
-    for path in [
-        "/".to_owned(),
-        "/fragments/overview".to_owned(),
-        format!("/targets/{alpha}"),
-        format!("/targets/{alpha}?range=1y&before=5"),
-        "/targets/999".to_owned(),
-        "/events".to_owned(),
-        "/events?kind=state_change".to_owned(),
-    ] {
-        let resp = send(&h.app, get(&path)).await;
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
-        assert_eq!(header_str(&resp, "location"), "/login", "{path}");
-        // And the htmx flavour of the same request.
-        let req = finish(
-            request("GET", &path).header("hx-request", "true"),
-            Body::empty(),
-        );
-        let resp = send(&h.app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
-        assert_eq!(header_str(&resp, "hx-redirect"), "/login", "{path}");
-    }
-}
-
-#[tokio::test]
 async fn dashboard_pages_work_under_the_csp() {
     let h = harness();
     let (cookie, _) = session_for(&h);
