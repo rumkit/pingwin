@@ -197,36 +197,6 @@ impl Store {
         .await
     }
 
-    /// Checks of a target with `from_ms <= started <= to_ms`, **newest first**, at
-    /// most `limit`.
-    #[allow(
-        dead_code,
-        reason = "used by the events and history pages (milestone 5) and tests"
-    )]
-    pub async fn checks_between(
-        &self,
-        target_id: u32,
-        from_ms: i64,
-        to_ms: i64,
-        limit: usize,
-    ) -> Result<Vec<CheckEntry>, StoreError> {
-        self.run(move |db| {
-            let txn = db.begin_read()?;
-            let table = txn.open_table(CHECKS_V1)?;
-            let mut out = Vec::new();
-            for entry in table
-                .range(check_range(target_id, from_ms, to_ms))?
-                .rev()
-                .take(limit)
-            {
-                let (key, row) = entry?;
-                out.push(check_entry(key.value(), row.value()));
-            }
-            Ok(out)
-        })
-        .await
-    }
-
     /// Runs of a target (a check plus its probe results) with
     /// `from_ms <= started <= to_ms`, **newest first**, at most `limit` **runs**
     /// (not probe rows). Probes of a run are ordered by subject kind.
@@ -260,15 +230,12 @@ impl Store {
         .await
     }
 
-    /// The ping series of a target for charting: `(started_ms, rtt, lost_any)` for
-    /// every run with `from_ms <= started <= to_ms` that has a decided ping probe,
-    /// **oldest first**, at most the newest `limit` runs.
+    /// The ping series of a target for charting: `(started_ms, rtt)` for every run
+    /// with `from_ms <= started <= to_ms` that has a decided ping probe, **oldest
+    /// first**, at most the newest `limit` runs. `rtt` is the ping RTT of a
+    /// successful probe, `None` for a failed one.
     ///
-    /// - `rtt` is the ping RTT of a successful probe, `None` for a failed one.
-    /// - `lost_any` is true when the probe failed or any single reply of its burst
-    ///   was lost.
-    ///
-    /// Unlike [`Store::runs_between`] this keeps three small fields per run instead
+    /// Unlike [`Store::runs_between`] this keeps two small fields per run instead
     /// of whole check and probe rows, so a year of 5-minute checks (~105 000 runs)
     /// stays a couple of megabytes. One read transaction, one range scan over the
     /// probe table (keys are `(target, time, kind)`, so a target's probes of any
@@ -279,7 +246,7 @@ impl Store {
         from_ms: i64,
         to_ms: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, Option<u16>, bool)>, StoreError> {
+    ) -> Result<Vec<(i64, Option<u16>)>, StoreError> {
         self.run(move |db| {
             let txn = db.begin_read()?;
             let probes = txn.open_table(PROBE_RESULTS_V1)?;
@@ -295,31 +262,15 @@ impl Store {
                 }
                 let row = row.value();
                 match ProbeOutcome::from_code(row.outcome) {
-                    ProbeOutcome::Success => {
-                        if let Some(rtt) = row.rtt_ms {
-                            let partial = row.ping_rtts_ms.iter().any(Option::is_none);
-                            out.push((key.started_ms, Some(rtt), partial));
-                        }
+                    ProbeOutcome::Success if row.rtt_ms.is_some() => {
+                        out.push((key.started_ms, row.rtt_ms));
                     }
-                    ProbeOutcome::Failure => out.push((key.started_ms, None, true)),
+                    ProbeOutcome::Failure => out.push((key.started_ms, None)),
                     _ => {}
                 }
             }
             out.reverse();
             Ok(out)
-        })
-        .await
-    }
-
-    /// The most recent run of a target with its probe results (`None` if it was
-    /// never checked). One read transaction.
-    #[allow(dead_code, reason = "used by the dashboard (milestone 5)")]
-    pub async fn last_run(&self, target_id: u32) -> Result<Option<RunEntry>, StoreError> {
-        self.run(move |db| {
-            let txn = db.begin_read()?;
-            let checks = txn.open_table(CHECKS_V1)?;
-            let probes = txn.open_table(PROBE_RESULTS_V1)?;
-            last_run_of(&checks, &probes, target_id)
         })
         .await
     }

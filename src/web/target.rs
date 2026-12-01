@@ -38,7 +38,7 @@ use crate::store::{Store, StoreError};
 /// Rows per history page.
 pub const PAGE_SIZE: usize = 50;
 /// Most points read for the RTT chart. A year of 5-minute checks is ~105 000 runs.
-/// The chart read ([`Store::ping_series`]) keeps only three small fields per run
+/// The chart read ([`Store::ping_series`]) keeps only two small fields per run
 /// (about 2 MB for this many points), so a year at 5 minutes fits. Beyond it the
 /// chart covers the newest `CHART_RUN_LIMIT` points and says so.
 pub const CHART_RUN_LIMIT: usize = 120_000;
@@ -326,8 +326,8 @@ struct Loaded {
     subjects: Vec<(SubjectKind, SubjectV1)>,
     range_events: Vec<EventEntry>,
     prior_events: Vec<EventEntry>,
-    /// `(started_ms, rtt, lost_any)`, oldest first, see `Store::ping_series`.
-    chart_points: Vec<(i64, Option<u16>, bool)>,
+    /// `(started_ms, rtt)`, oldest first, see `Store::ping_series`.
+    chart_points: Vec<(i64, Option<u16>)>,
     page_runs: Vec<RunEntry>,
 }
 
@@ -429,11 +429,7 @@ pub async fn page(
     let timeline_svg = timeline::render_svg(&rows, tl_start, now, &fmt);
 
     // ---- RTT chart
-    let points: Vec<(i64, Option<u16>)> = loaded
-        .chart_points
-        .iter()
-        .map(|&(t, rtt, _lost_any)| (t, rtt))
-        .collect();
+    let points = loaded.chart_points;
     let mut rtt_note = None;
     let mut chart_start = start;
     if points.len() >= CHART_RUN_LIMIT

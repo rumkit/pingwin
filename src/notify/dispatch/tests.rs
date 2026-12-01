@@ -432,7 +432,7 @@ async fn discard_removes_message_from_queue() {
     let rows = fx.rows().await;
     assert_eq!(rows[0].1.telegram(), ChannelStatus::Discarded);
     assert_eq!(fx.notifier.status().await.unwrap().telegram.queued, 0);
-    assert_eq!(fx.notifier.queue(10).await.unwrap().len(), 1);
+    assert_eq!(rows.len(), 1, "a discarded message stays in the history");
 
     // Recovery now sends only the "restored" message.
     fx.tg_up().await;

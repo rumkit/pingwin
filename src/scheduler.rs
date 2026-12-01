@@ -301,7 +301,6 @@ pub struct CheckAllResult {
 
 /// When a target runs next, as published for the dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "read by the dashboard (milestone 5)")]
 pub struct NextRunInfo {
     /// Wall-clock time (Unix ms) of the next run. `None` means a check is running
     /// right now and the next run is not known yet (it is decided when the check
@@ -309,8 +308,6 @@ pub struct NextRunInfo {
     pub at_ms: Option<i64>,
     /// The next run is a re-check of a Degraded subject, not a regular run.
     pub retry: bool,
-    /// A check of this target is running right now.
-    pub in_flight: bool,
     /// What started the check that is running right now (`None` when none is),
     /// so the dashboard can say "re-check running".
     pub running: Option<Trigger>,
@@ -611,7 +608,6 @@ impl Loop {
                     NextRunInfo {
                         at_ms,
                         retry,
-                        in_flight: running.is_some(),
                         running,
                     },
                 )

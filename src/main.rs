@@ -8,7 +8,6 @@ mod commands;
 mod config;
 mod crypto;
 mod dump;
-#[allow(dead_code, reason = "the web route wraps it in the web milestone")]
 mod export;
 mod keyfile;
 mod logging;
@@ -169,8 +168,7 @@ async fn run_server() -> anyhow::Result<()> {
     let (sink, consumer) = NotifySink::start(notifier);
 
     // The scheduler runs checks in the background. Its handle is how the web layer
-    // will add targets and press "check now" (milestone 6); for now it only supplies
-    // the next-check times shown on the overview.
+    // reports target changes, presses "check now" and reads the next-check times.
     let scheduler = scheduler::start(scheduler::Deps {
         sink: Arc::new(sink),
         ..scheduler::Deps::production(store.clone())

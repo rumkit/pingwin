@@ -281,13 +281,14 @@ impl Harness {
     }
 
     async fn checks(&self, id: u32) -> Vec<(i64, Trigger)> {
-        let mut checks = self
+        let runs = self
             .store
-            .checks_between(id, i64::MIN, i64::MAX, 1000)
+            .runs_page(id, i64::MIN, i64::MAX, 1000)
             .await
             .unwrap();
-        checks.reverse();
-        checks.iter().map(|c| (c.started_ms, c.trigger)).collect()
+        runs.iter()
+            .map(|(c, _)| (c.started_ms, c.trigger))
+            .collect()
     }
 
     async fn ping_state(&self, id: u32) -> State {
@@ -952,7 +953,7 @@ async fn a_panicking_check_does_not_leave_the_target_stuck() {
     assert_eq!(h.probes.calls().len(), 1);
     // Nothing was saved, and the target is not "in flight" any more.
     assert!(h.checks(id).await.is_empty());
-    assert!(!h.handle.next_runs().borrow()[&id].in_flight);
+    assert!(h.handle.next_runs().borrow()[&id].running.is_none());
 
     h.probes.set_panicking(false);
     assert_eq!(h.handle.check_now(id).await, Some(CheckNowResult::Started));
@@ -1047,24 +1048,21 @@ async fn next_runs_are_published_for_the_dashboard() {
     let id = h.add(target_row("web", "10.0.0.1", HOUR_SECS)).await;
     sleep(secs(1)).await;
     let info = next.borrow()[&id];
-    assert_eq!((info.retry, info.in_flight), (false, false));
-    assert_eq!(info.running, None);
+    assert_eq!((info.retry, info.running), (false, None));
     approx(info.at_ms.unwrap(), T0_MS + 3_000);
 
     // While the first check runs it is marked in flight.
     h.probes.set_delay(secs(20));
     sleep(secs(5)).await; // 6 s: running until 23 s
     let info = next.borrow()[&id];
-    assert!(info.in_flight);
     // A check is running and nothing else is planned: the next run is unknown.
     assert_eq!((info.running, info.at_ms), (Some(Trigger::Scheduled), None));
 
     // After a failure the re-check is published, flagged as a re-check.
     sleep(secs(30)).await;
     let info = next.borrow()[&id];
-    assert_eq!((info.retry, info.in_flight), (true, false));
+    assert_eq!((info.retry, info.running), (true, None));
     // Finished at 23 s, plus the 180 s retry delay.
-    assert_eq!(info.running, None);
     approx(info.at_ms.unwrap(), T0_MS + 23_000 + 180_000);
 
     // A watcher is woken by changes.

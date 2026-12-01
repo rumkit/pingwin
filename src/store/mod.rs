@@ -8,11 +8,11 @@
 //! - [`schema`]: table definitions and row/key structs.
 //! - [`codes`]: enums stored as `u8` codes.
 //! - [`migrations`]: the append-only migration list and its runner.
-//! - [`targets`], [`checks`], [`events`], [`overview`], [`settings`]: the operations on those
-//!   tables, as methods of [`Store`]. Each method is one read or one write
-//!   transaction.
-//!
-//! Notification rows (`notifications_v1`) are handled elsewhere (milestone 4).
+//! - [`targets`], [`checks`], [`events`], [`notifications`], [`overview`],
+//!   [`settings`]: the operations on those tables, as methods of [`Store`]. Each
+//!   method is one read or one write transaction.
+//! - [`paging`]: oldest-first page reads for exports; [`prune`]: the retention
+//!   deletes and the compaction flag.
 
 pub mod checks;
 pub mod codes;

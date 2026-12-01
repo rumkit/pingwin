@@ -25,8 +25,8 @@ pub struct Target {
     pub row: TargetV1,
 }
 
-/// Check a target row before it is stored. The dashboard and the CLI show the
-/// message to the user as it is.
+/// Check a target row before it is stored. The dashboard shows the message to the
+/// user as it is.
 ///
 /// Returns the row to store: name and host are **trimmed**, so "web" and " web"
 /// are the same name (and a host pasted with a trailing space still resolves).

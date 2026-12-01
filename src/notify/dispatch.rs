@@ -305,14 +305,6 @@ pub struct NotifyStatus {
     pub both_failing: bool,
 }
 
-/// One row of the queue / history list.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueueEntry {
-    pub id: u64,
-    pub row: NotificationV1,
-}
-
 /// A channel configuration to test; may be unsaved form values.
 #[derive(Debug, Clone)]
 pub enum TestChannel {
@@ -971,18 +963,6 @@ impl Notifier {
     }
 
     // ------------------------------------------------------- queue operations
-
-    /// Newest notifications first, any status (the dashboard filters for open ones).
-    #[cfg(test)]
-    pub async fn queue(&self, limit: usize) -> Result<Vec<QueueEntry>, NotifyError> {
-        Ok(self
-            .store()
-            .recent_notifications(limit)
-            .await?
-            .into_iter()
-            .map(|(id, row)| QueueEntry { id, row })
-            .collect())
-    }
 
     /// Give up on a queued message: its pending channels become `Discarded`.
     /// Returns `false` if the id does not exist or nothing was pending.

@@ -56,16 +56,11 @@ pub enum KeyError {
     )]
     Mismatch { path: PathBuf },
     #[error(
-        "the key file {} is not valid: {reason}. If the database holds no notification          secrets, deleting the file is safe and a new key is created at the next start",
+        "the key file {} is not valid: {reason}. If the database holds no notification \
+         secrets, deleting the file is safe and a new key is created at the next start",
         .path.display()
     )]
     Invalid { path: PathBuf, reason: String },
-    /// Only for commands that must not create keys (everything except `serve`).
-    #[error(
-        "the encryption key file {} does not exist; start `pingwin serve` once (with the          same volumes and PINGWIN_KEY_FILE) to create it",
-        .path.display()
-    )]
-    NotCreated { path: PathBuf },
     #[error("cannot access the key file {}: {source}", .path.display())]
     Io {
         path: PathBuf,
@@ -81,22 +76,6 @@ pub enum KeyError {
 /// Find the encryption key as described in the module docs, creating the key file if
 /// that is safe. Logs (never the key itself) when a new key was created.
 pub async fn load_or_create(store: &Store, path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
-    resolve(store, path, true).await
-}
-
-/// Like [`load_or_create`] but never creates a key: a missing file (with no secrets in
-/// the database) is [`KeyError::NotCreated`]. Only `serve` creates keys; this is the
-/// check that nothing else does.
-#[cfg(test)]
-pub async fn load_existing(store: &Store, path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
-    resolve(store, path, false).await
-}
-
-async fn resolve(
-    store: &Store,
-    path: &Path,
-    may_create: bool,
-) -> Result<Secret<[u8; 32]>, KeyError> {
     let stored = stored_secrets(store).await?;
     let owned = path.to_owned();
     let existing = tokio::task::spawn_blocking(move || read(&owned))
@@ -120,9 +99,6 @@ async fn resolve(
             Ok(key)
         }
         None if !stored.is_empty() => Err(KeyError::Missing {
-            path: path.to_owned(),
-        }),
-        None if !may_create => Err(KeyError::NotCreated {
             path: path.to_owned(),
         }),
         None => {
@@ -202,15 +178,8 @@ fn create(path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
         options.mode(0o600);
     }
     let mut file = options.open(&tmp).map_err(io)?;
-    file.write_all(
-        format!(
-            "{}
-",
-            BASE64_STANDARD.encode(key)
-        )
-        .as_bytes(),
-    )
-    .map_err(io)?;
+    file.write_all(format!("{}\n", BASE64_STANDARD.encode(key)).as_bytes())
+        .map_err(io)?;
     file.sync_all().map_err(io)?;
     drop(file);
     let linked = std::fs::hard_link(&tmp, path);
@@ -345,19 +314,6 @@ mod tests {
         std::fs::write(&path, "original").unwrap();
         assert!(create(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
-    }
-
-    #[tokio::test]
-    async fn load_existing_never_creates_a_key() {
-        let (_dir, store, path) = open();
-        let err = load_existing(&store, &path).await.unwrap_err();
-        assert!(matches!(err, KeyError::NotCreated { .. }), "{err}");
-        assert!(err.to_string().contains("pingwin serve"), "{err}");
-        assert!(!path.exists());
-        // Once serve has created it, the CLI path reads it.
-        let key = load_or_create(&store, &path).await.unwrap();
-        let loaded = load_existing(&store, &path).await.unwrap();
-        assert_eq!(loaded.expose(), key.expose());
     }
 
     #[tokio::test]

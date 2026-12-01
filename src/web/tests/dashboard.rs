@@ -779,7 +779,6 @@ async fn ping_series_is_oldest_first_and_keeps_only_ping_probes() {
     assert_eq!(all.len(), 120, "ssh probes are not included");
     assert!(all.windows(2).all(|w| w[0].0 < w[1].0), "oldest first");
     assert_eq!(all.iter().filter(|p| p.1.is_none()).count(), 1);
-    assert!(all.iter().all(|p| p.1.is_some() != p.2 || p.1.is_none()));
     // The limit keeps the newest points, still oldest first.
     let newest = h.store.ping_series(alpha, 0, i64::MAX, 5).await.unwrap();
     assert_eq!(newest, all[115..]);

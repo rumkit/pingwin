@@ -1,8 +1,8 @@
-//! The event log (`events_v1`): state changes and, later, notification events.
+//! The event log (`events_v1`): state changes, notification and target events.
 //!
 //! State-change events carry both a readable `message` and the structured fields
-//! (`subject`, `from_state`, `to_state`, `reason`), so the timeline of milestone 5
-//! can filter and colour them without parsing text.
+//! (`subject`, `from_state`, `to_state`, `reason`), so the timeline can filter and
+//! colour them without parsing text.
 
 use redb::{ReadableDatabase, ReadableTable, Table};
 
@@ -47,7 +47,6 @@ impl NewEvent {
 }
 
 /// A stored event.
-#[allow(dead_code, reason = "read by the events page (milestone 5)")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventEntry {
     pub time_ms: i64,
@@ -125,7 +124,6 @@ impl Store {
         .await
     }
 
-    #[allow(dead_code, reason = "used by the events page (milestone 5)")]
     /// Events with `from_ms <= time <= to_ms`, newest first, at most `limit`.
     pub async fn events_between(
         &self,
@@ -154,7 +152,6 @@ impl Store {
     /// until `limit` matches are found. That is fine at this scale (a handful of
     /// targets, a few state changes a day); an index keyed by `(target, time)`
     /// would need a new table and a migration, and is not worth it yet.
-    #[allow(dead_code, reason = "used by the target timeline (milestone 5)")]
     pub async fn events_for_target(
         &self,
         target_id: u32,

@@ -144,11 +144,11 @@ async fn save_run_writes_everything_in_one_go() {
     let t = store.create_target(row("web")).await.unwrap();
     assert!(store.save_run(run(t.id, 1_000)).await.unwrap());
 
-    let checks = store.checks_between(t.id, 0, i64::MAX, 10).await.unwrap();
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].trigger, Trigger::Scheduled);
-    assert_eq!(checks[0].finished_ms, 1_010);
-    let probes = all_probes(&store, t.id).await;
+    let runs = store.runs_between(t.id, 0, i64::MAX, 10).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    let (check, probes) = &runs[0];
+    assert_eq!(check.trigger, Trigger::Scheduled);
+    assert_eq!(check.finished_ms, 1_010);
     assert_eq!(probes.len(), 1);
     assert_eq!(probes[0].kind, SubjectKind::Ping);
     let subjects = store.subjects(t.id).await.unwrap();
@@ -229,29 +229,6 @@ async fn last_check_is_per_target_and_the_newest() {
         store.last_check(b.id).await.unwrap().unwrap().started_ms,
         9_000
     );
-}
-
-#[tokio::test]
-async fn range_reads_respect_bounds_limit_and_order() {
-    let (_dir, store) = open();
-    let a = store.create_target(row("a")).await.unwrap();
-    let b = store.create_target(row("b")).await.unwrap();
-    for t in [1_000, 2_000, 3_000, 4_000, 5_000] {
-        store.save_run(run(a.id, t)).await.unwrap();
-    }
-    store.save_run(run(b.id, 3_500)).await.unwrap();
-
-    let starts = |checks: Vec<CheckEntry>| -> Vec<i64> {
-        checks.into_iter().map(|c| c.started_ms).collect()
-    };
-    // Bounds are inclusive, only this target's rows, newest first.
-    let got = store.checks_between(a.id, 2_000, 4_000, 10).await.unwrap();
-    assert_eq!(starts(got), [4_000, 3_000, 2_000]);
-    // The limit keeps the newest rows.
-    let got = store.checks_between(a.id, 0, i64::MAX, 2).await.unwrap();
-    assert_eq!(starts(got), [5_000, 4_000]);
-    let got = store.checks_between(a.id, 6_000, 7_000, 10).await.unwrap();
-    assert!(got.is_empty());
 }
 
 /// A run with probes of the given kinds.
@@ -336,13 +313,11 @@ async fn runs_between_pages_without_gaps_or_repeats() {
 }
 
 #[tokio::test]
-async fn last_run_and_overview_read_in_one_go() {
+async fn overview_reads_every_target_with_its_last_run() {
     let (_dir, store) = open();
     let a = store.create_target(row("a")).await.unwrap();
     let b = store.create_target(row("b")).await.unwrap();
     let c = store.create_target(row("c")).await.unwrap();
-    assert!(store.last_run(a.id).await.unwrap().is_none());
-    assert!(store.last_run(99).await.unwrap().is_none());
 
     store
         .save_run(run_with(a.id, 1_000, &[SubjectKind::Ping]))
@@ -360,9 +335,6 @@ async fn last_run_and_overview_read_in_one_go() {
         .save_run(run_with(b.id, 1_500, &[SubjectKind::Ping]))
         .await
         .unwrap();
-
-    let (check, probes) = store.last_run(a.id).await.unwrap().unwrap();
-    assert_eq!((check.started_ms, probes.len()), (2_000, 2));
 
     let overview = store.overview().await.unwrap();
     let ids: Vec<u32> = overview.iter().map(|o| o.target.id).collect();
@@ -464,14 +436,6 @@ async fn deleting_a_target_removes_its_data_but_not_other_targets() {
 
     // Target b is untouched; the event log is kept.
     assert_eq!(store.subjects(b.id).await.unwrap().len(), 1);
-    assert_eq!(
-        store
-            .checks_between(b.id, 0, i64::MAX, 10)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
     assert_eq!(all_probes(&store, b.id).await.len(), 2);
     assert_eq!(
         store.events_between(0, i64::MAX, 10).await.unwrap().len(),

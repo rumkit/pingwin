@@ -9,7 +9,6 @@ use super::targets::{Target, subjects_of};
 use super::{Store, StoreError};
 
 /// One target with its current subject states and its most recent run.
-#[allow(dead_code, reason = "used by the dashboard (milestone 5)")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetOverview {
     pub target: Target,
@@ -20,10 +19,9 @@ pub struct TargetOverview {
 
 impl Store {
     /// Every target (ordered by id) with its subjects and last run, read in ONE
-    /// read transaction. Calling `list_targets`, `subjects` and `last_run` per
+    /// read transaction. Calling `list_targets`, `subjects` and `last_check` per
     /// target instead would be many transactions and could show a target's state
     /// from one moment next to another target's from a later one.
-    #[allow(dead_code, reason = "used by the dashboard (milestone 5)")]
     pub async fn overview(&self) -> Result<Vec<TargetOverview>, StoreError> {
         self.run(|db| {
             let txn = db.begin_read()?;

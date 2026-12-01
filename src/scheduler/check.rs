@@ -203,7 +203,7 @@ fn events_of(
                     message.push_str(&format!(" ({})", reason.label()));
                 }
                 // The readable message and the structured fields say the same
-                // thing; the timeline (milestone 5) reads the fields.
+                // thing; the timeline reads the fields.
                 Some(NewEvent {
                     subject: Some(kind),
                     from_state: Some(from.to_stored()),

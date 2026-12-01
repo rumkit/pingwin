@@ -21,8 +21,7 @@
 //! # Validation
 //!
 //! The `validate_*` functions are plain functions from text to `Result`, so the
-//! settings forms (milestone 7) can call the very same checks for inline
-//! validation as the CLI and the notifier use.
+//! settings forms use the very same checks for inline validation as the notifier.
 
 use jiff::tz::TimeZone;
 
