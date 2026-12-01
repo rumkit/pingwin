@@ -184,6 +184,7 @@ pub fn router(state: SharedState) -> Router {
             "/targets/{id}/delete",
             get(target_form::delete_page).post(target_form::delete),
         )
+        .route("/targets/{id}/fragments/state", get(target::state_fragment))
         .route("/targets/{id}/check-now", post(overview::check_now))
         .route("/targets/{id}/export.csv", get(csv_export::export))
         .route("/events", get(events::page))

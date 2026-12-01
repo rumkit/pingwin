@@ -112,6 +112,19 @@ pub fn target_not_found(layout: Layout) -> Response {
     )
 }
 
+/// Like [`target_not_found`], but an htmx request also gets `HX-Redirect: /`.
+/// htmx does not swap error responses, so without it a page polling a deleted
+/// target (deleted in another tab) would fail silently every 10 s; with it the
+/// browser navigates to the overview.
+pub fn target_gone(layout: Layout, htmx: bool) -> Response {
+    let mut resp = target_not_found(layout);
+    if htmx {
+        resp.headers_mut()
+            .insert("hx-redirect", axum::http::HeaderValue::from_static("/"));
+    }
+    resp
+}
+
 pub async fn not_found() -> Response {
     error_page(
         StatusCode::NOT_FOUND,

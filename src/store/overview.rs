@@ -18,6 +18,27 @@ pub struct TargetOverview {
 }
 
 impl Store {
+    /// One target with its subjects and last run (one read transaction), or
+    /// `None` if there is no such target. Same data as one entry of `overview`.
+    pub async fn target_overview(&self, id: u32) -> Result<Option<TargetOverview>, StoreError> {
+        self.run(move |db| {
+            let txn = db.begin_read()?;
+            let targets = txn.open_table(TARGETS_V1)?;
+            let Some(row) = targets.get(id)?.map(|v| v.value()) else {
+                return Ok(None);
+            };
+            let subjects = txn.open_table(SUBJECTS_V1)?;
+            let checks = txn.open_table(CHECKS_V1)?;
+            let probes = txn.open_table(PROBE_RESULTS_V1)?;
+            Ok(Some(TargetOverview {
+                target: Target { id, row },
+                subjects: subjects_of(&subjects, id)?,
+                last_run: last_run_of(&checks, &probes, id)?,
+            }))
+        })
+        .await
+    }
+
     /// Every target (ordered by id) with its subjects and last run, read in ONE
     /// read transaction. Calling `list_targets`, `subjects` and `last_check` per
     /// target instead would be many transactions and could show a target's state

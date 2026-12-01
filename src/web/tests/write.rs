@@ -562,6 +562,61 @@ async fn plain_check_now_posts_redirect_back() {
 }
 
 #[tokio::test]
+async fn check_now_from_the_target_page_returns_the_state_fragment() {
+    let (h, _scheduler) = with_scheduler().await;
+    let (cookie, token) = session_for(&h);
+    let fields = valid_fields("web", "192.0.2.7");
+    send(&h.app, post(&cookie, &token, "/targets/new", &fields)).await;
+    let id = target_named(&h, "web").await.unwrap().id;
+
+    let uri = format!("/targets/{id}/check-now?from=target");
+    let resp = send(&h.app, htmx_post(&cookie, &token, &uri)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp).await;
+    // The state block with the notice, not the overview cards.
+    assert!(!page.contains("<html"));
+    assert!(page.contains("Check started."), "{page}");
+    assert!(page.contains("Current state") && page.contains("Next check"));
+    assert!(!page.contains("class=\"cards\""));
+
+    let check = wait_for_check(&h.store, id).await;
+    assert_eq!(check.trigger, Trigger::Manual);
+}
+
+#[tokio::test]
+async fn htmx_check_now_from_the_target_page_of_a_deleted_target_redirects() {
+    let (h, _scheduler) = with_scheduler().await;
+    let (cookie, token) = session_for(&h);
+    let uri = "/targets/999/check-now?from=target";
+    let resp = send(&h.app, htmx_post(&cookie, &token, uri)).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(header_str(&resp, "hx-redirect"), "/");
+}
+
+#[tokio::test]
+async fn unknown_check_now_origin_is_rejected() {
+    let (h, _scheduler) = with_scheduler().await;
+    let (cookie, token) = session_for(&h);
+    let uri = "/targets/1/check-now?from=elsewhere";
+    let resp = send(&h.app, htmx_post(&cookie, &token, uri)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn plain_check_now_from_the_target_page_still_redirects() {
+    let (h, _scheduler) = with_scheduler().await;
+    let (cookie, token) = session_for(&h);
+    let fields = valid_fields("web", "192.0.2.7");
+    send(&h.app, post(&cookie, &token, "/targets/new", &fields)).await;
+    let id = target_named(&h, "web").await.unwrap().id;
+    let uri = format!("/targets/{id}/check-now?from=target");
+    let resp = send(&h.app, post(&cookie, &token, &uri, &[])).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&resp), format!("/targets/{id}"));
+    wait_for_check(&h.store, id).await;
+}
+
+#[tokio::test]
 async fn check_all_starts_every_enabled_target() {
     let (h, _scheduler) = with_scheduler().await;
     let (cookie, token) = session_for(&h);

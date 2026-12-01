@@ -1,0 +1,15 @@
+{% if let Some(n) = state.notice %}<p class="banner info" role="status">{{ n }}</p>{% endif %}
+<section aria-labelledby="now-h">
+  <h2 id="now-h">Current state{% if !state.card.enabled %} <span class="tag">paused</span>{% endif %}</h2>
+  <ul class="subjects">
+    {% for s in state.current %}
+    <li class="badge {{ s.class }}"><span class="subject">{{ s.name }}</span> <strong>{{ s.text }}</strong>{% if let Some(r) = s.reason %} <span class="reason">({{ r }})</span>{% endif %} <span class="muted small">since {{ s.since }}</span></li>
+    {% endfor %}
+    {% if state.current.is_empty() %}<li class="muted">Not checked yet.</li>{% endif %}
+  </ul>
+  <dl class="facts">
+    <div><dt>Last check</dt><dd>{% if let Some(t) = state.card.last_check %}{{ t }}{% else %}never{% endif %}</dd></div>
+    <div><dt>Last RTT</dt><dd>{{ state.card.last_rtt }}</dd></div>
+    <div><dt>Next check</dt><dd>{{ state.card.next.text }}{% if state.card.next.recheck %} <span class="tag">re-check</span>{% endif %}</dd></div>
+  </dl>
+</section>

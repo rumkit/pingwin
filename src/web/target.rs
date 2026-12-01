@@ -19,19 +19,22 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::Deserialize;
 
 use super::SharedState;
 use super::chart::{self, Bucket};
 use super::labels::{rtt_text, state_class, state_label, trigger_label};
-use super::pages::{Layout, render, store_error, target_not_found};
+use super::overview::{TargetCard, card};
+use super::pages::{Layout, render, store_error, target_gone, target_not_found};
 use super::session::Session;
 use super::timefmt::TimeFmt;
 use super::timeline::{self, StateChange, TimelineRow};
 use crate::store::checks::RunEntry;
 use crate::store::codes::{EventKind, FailureReason, ProbeOutcome, SubjectKind, SubjectState};
 use crate::store::events::EventEntry;
+use crate::store::overview::TargetOverview;
 use crate::store::schema::SubjectV1;
 use crate::store::{Store, StoreError};
 use crate::time::now_ms;
@@ -291,6 +294,91 @@ fn run_row(run: &RunEntry, fmt: &TimeFmt) -> RunRow {
     }
 }
 
+/// The part of the target page that refreshes itself every 10 s (and after
+/// "Check now"): current states, last/next check, the "paused" tag.
+pub struct StateView {
+    pub card: TargetCard,
+    pub current: Vec<CurrentState>,
+    /// Result of the last "Check now", shown once above the states.
+    pub notice: Option<String>,
+}
+
+fn current_states(subjects: &[(SubjectKind, SubjectV1)], fmt: &TimeFmt) -> Vec<CurrentState> {
+    subjects
+        .iter()
+        .map(|(kind, s)| {
+            let state = SubjectState::from_code(s.state);
+            CurrentState {
+                name: kind.label(),
+                text: state_label(state),
+                class: state_class(state),
+                since: fmt.datetime(s.state_since_ms),
+                reason: s.last_reason.map(|c| FailureReason::from_code(c).label()),
+            }
+        })
+        .collect()
+}
+
+/// Build the state block from one target read (shared by the page and the fragment).
+async fn state_view(
+    state: &SharedState,
+    t: &TargetOverview,
+    fmt: &TimeFmt,
+    notice: Option<String>,
+) -> StateView {
+    let next_runs = state
+        .scheduler
+        .as_ref()
+        .map(|s| s.next_runs().borrow().clone());
+    StateView {
+        current: current_states(&t.subjects, fmt),
+        card: card(t, next_runs.as_ref(), fmt),
+        notice,
+    }
+}
+
+#[derive(Template)]
+#[template(path = "target_state.html")]
+struct StateTemplate {
+    state: StateView,
+}
+
+/// `GET /targets/{id}/fragments/state`: only the state block. One read
+/// transaction for the target, plus the time zone and the scheduler's in-memory
+/// next-run map; it does not touch the history, the timeline or the chart.
+pub async fn state_fragment(
+    State(state): State<SharedState>,
+    Extension(session): Extension<Session>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let htmx = super::auth::is_htmx(&headers);
+    let Ok(id) = id.parse::<u32>() else {
+        return target_gone(Layout::logged_in(&session, "overview"), htmx);
+    };
+    state_fragment_response(&state, &session, id, htmx, None).await
+}
+
+/// The state fragment for `id` (404 page if it does not exist), with an optional
+/// notice. Also the answer to "Check now" on the target page.
+pub async fn state_fragment_response(
+    state: &SharedState,
+    session: &Session,
+    id: u32,
+    htmx: bool,
+    notice: Option<String>,
+) -> Response {
+    let t = match state.store.target_overview(id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return target_gone(Layout::logged_in(session, "overview"), htmx),
+        Err(e) => return store_error(&e),
+    };
+    let fmt = TimeFmt::load(&state.store).await;
+    render(&StateTemplate {
+        state: state_view(state, &t, &fmt, notice).await,
+    })
+}
+
 #[derive(Template)]
 #[template(path = "target.html")]
 struct TargetTemplate {
@@ -298,12 +386,11 @@ struct TargetTemplate {
     id: u32,
     name: String,
     host: String,
-    enabled: bool,
+    state: StateView,
     zone: String,
     ranges: Vec<RangeLink>,
     range_label: &'static str,
     export_href: String,
-    current: Vec<CurrentState>,
     timeline_svg: String,
     timeline_summary: Vec<TimelineSummary>,
     timeline_note: Option<String>,
@@ -374,7 +461,7 @@ pub async fn page(
     let Ok(id) = id.parse::<u32>() else {
         return target_not_found(layout);
     };
-    let target = match state.store.get_target(id).await {
+    let overview = match state.store.target_overview(id).await {
         Ok(Some(t)) => t,
         Ok(None) => return target_not_found(layout),
         Err(e) => return store_error(&e),
@@ -456,27 +543,14 @@ pub async fn page(
         .flatten()
         .map(|(check, _)| target_url(id, range, Some(check.started_ms)));
 
-    let current = loaded
-        .subjects
-        .iter()
-        .map(|(kind, s)| {
-            let state = SubjectState::from_code(s.state);
-            CurrentState {
-                name: kind.label(),
-                text: state_label(state),
-                class: state_class(state),
-                since: fmt.datetime(s.state_since_ms),
-                reason: s.last_reason.map(|c| FailureReason::from_code(c).label()),
-            }
-        })
-        .collect();
+    let state_view = state_view(&state, &overview, &fmt, None).await;
 
     render(&TargetTemplate {
         layout,
         id,
-        name: target.row.name,
-        host: target.row.host,
-        enabled: target.row.enabled,
+        name: overview.target.row.name,
+        host: overview.target.row.host,
+        state: state_view,
         zone: fmt.zone_name(),
         ranges: Range::ALL
             .into_iter()
@@ -488,7 +562,6 @@ pub async fn page(
             .collect(),
         range_label: range.label(),
         export_href: format!("/targets/{id}/export.csv?range={}", range.slug()),
-        current,
         timeline_svg,
         timeline_summary: summaries,
         timeline_note,

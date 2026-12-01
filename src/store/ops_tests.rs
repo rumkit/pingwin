@@ -313,6 +313,23 @@ async fn runs_between_pages_without_gaps_or_repeats() {
 }
 
 #[tokio::test]
+async fn target_overview_matches_the_entry_of_overview() {
+    let (_dir, store) = open();
+    let a = store.create_target(row("a")).await.unwrap();
+    let b = store.create_target(row("b")).await.unwrap();
+    store
+        .save_run(run_with(a.id, 1_000, &[SubjectKind::Ping]))
+        .await
+        .unwrap();
+    let all = store.overview().await.unwrap();
+    for t in [&a, &b] {
+        let one = store.target_overview(t.id).await.unwrap();
+        assert_eq!(one.as_ref(), all.iter().find(|o| o.target.id == t.id));
+    }
+    assert_eq!(store.target_overview(999).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn overview_reads_every_target_with_its_last_run() {
     let (_dir, store) = open();
     let a = store.create_target(row("a")).await.unwrap();

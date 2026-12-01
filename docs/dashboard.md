@@ -62,7 +62,10 @@ notifier uses). Every page says which zone it uses.
   (no alert can be delivered). One refresh reads the display time zone, one store
   read transaction for all targets, the scheduler's in-memory next-run map and the
   notifier status (a few small settings reads); nothing grows with the history.
-- **Target detail** (`/targets/{id}?range=24h|7d|30d|1y`): the current states, a
+- **Target detail** (`/targets/{id}?range=24h|7d|30d|1y`): the current states
+  with the last check, last RTT and next check (this block refreshes every 10 s
+  through `/targets/{id}/fragments/state`; the timeline, chart, history and range
+  links do not, so the range and page you are viewing never jump), a
   **status timeline** per subject (server-side SVG with a legend and a text
   summary of the share of time in each state), an **RTT chart** of the ping
   round-trip time (lost pings are red ticks, missing data is a gap), and the
@@ -100,7 +103,9 @@ CSRF](#dashboard-login-sessions-and-csrf)); a missing or wrong token gives 403 a
   and on the target page. On the overview it is an htmx request: the card list is
   replaced by the refreshed fragment with a one-line notice ("Check started", "a
   check is already running", "this target is paused"), no page reload. The button
-  on the target page is a plain form post that redirects back. A manual check does
+  on the target page is an htmx request too: it refreshes the state block with
+  the same notice (`?from=target`). Without JavaScript both are plain form posts
+  that redirect back. A manual check does
   not shift the regular schedule.
 - **Settings** (`/settings`): retry delay (10 to 86400 s, default 180), retry count
   (0 to 10, default 1), service timeout (1 to 60 s, default 5), retention (1 to

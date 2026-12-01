@@ -387,6 +387,86 @@ async fn unknown_target_is_a_404_page() {
 }
 
 #[tokio::test]
+async fn state_fragment_shows_states_and_last_and_next_check() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let (alpha, _) = seed(&h.store).await;
+    let (status, frag) = html(&h, &cookie, &format!("/targets/{alpha}/fragments/state")).await;
+    assert_eq!(status, StatusCode::OK);
+    // A fragment, not a page; it has the states and the facts, not the history.
+    assert!(!frag.contains("<html"));
+    assert!(frag.contains("Current state") && frag.contains("since"));
+    assert!(frag.contains("Last check") && frag.contains("Last RTT"));
+    assert!(frag.contains("Next check"));
+    assert!(!frag.contains("Check history"));
+}
+
+#[tokio::test]
+async fn state_fragment_marks_a_paused_target() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let mut row = target_row("idle");
+    row.enabled = false;
+    let id = h.store.create_target(row).await.unwrap().id;
+    let (_, frag) = html(&h, &cookie, &format!("/targets/{id}/fragments/state")).await;
+    assert!(frag.contains("paused"));
+    assert!(frag.contains("Not checked yet"));
+}
+
+#[tokio::test]
+async fn target_page_polls_the_state_fragment_only() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let (alpha, _) = seed(&h.store).await;
+    let (_, page) = html(&h, &cookie, &format!("/targets/{alpha}?range=7d")).await;
+    assert!(page.contains(&format!("hx-get=\"/targets/{alpha}/fragments/state\"")));
+    assert!(page.contains("every 10s"));
+    assert_eq!(
+        page.matches("hx-trigger").count(),
+        1,
+        "only the state polls"
+    );
+    // The initial render already contains the state block.
+    assert!(page.contains("Current state") && page.contains("Next check"));
+    assert!(page.contains(&format!(
+        "hx-post=\"/targets/{alpha}/check-now?from=target\""
+    )));
+}
+
+#[tokio::test]
+async fn htmx_state_poll_of_a_deleted_target_redirects_to_the_overview() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let mut req = get_with_cookie("/targets/999/fragments/state", &cookie);
+    req.headers_mut()
+        .insert("hx-request", "true".parse().unwrap());
+    let resp = send(&h.app, req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(header_str(&resp, "hx-redirect"), "/");
+    // A plain request gets no such header.
+    let resp = send(
+        &h.app,
+        get_with_cookie("/targets/999/fragments/state", &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(resp.headers().get("hx-redirect").is_none());
+}
+
+#[tokio::test]
+async fn state_fragment_of_an_unknown_target_is_404() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    for uri in [
+        "/targets/999/fragments/state",
+        "/targets/abc/fragments/state",
+    ] {
+        let (status, _) = html(&h, &cookie, uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn history_cursor_pages_are_complete_disjoint_and_stable() {
     let h = harness();
     let (cookie, _) = session_for(&h);
