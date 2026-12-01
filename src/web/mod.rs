@@ -202,6 +202,10 @@ pub fn router(state: SharedState) -> Router {
             "/notifications/telegram/chats",
             post(notifications::detect_chats),
         )
+        .route(
+            "/notifications/{channel}/clear/{field}",
+            post(notifications::clear_secret),
+        )
         .route("/notifications/smtp/test", post(notifications::test_smtp))
         .route(
             "/notifications/smtp/failover-test",

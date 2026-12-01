@@ -129,7 +129,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::config::{
-    self, ConfigStoreError, SmtpConfig, TelegramConfig, keys, load_display_tz, load_telegram,
+    self, ConfigStoreError, SecretField, SmtpConfig, TelegramConfig, keys, load_display_tz,
+    load_telegram,
 };
 use super::message::{self, TargetChange, format_time_full, human_duration};
 use super::smtp::{self, SMTP_OVERALL_TIMEOUT, SmtpError};
@@ -156,6 +157,9 @@ pub const FLUSH_PACE: Duration = Duration::from_secs(1);
 pub const MAX_FLUSH_MESSAGES: usize = 5;
 /// One email retry round sends at most this many emails.
 pub const MAX_EMAIL_RETRIES: usize = 5;
+/// Starts every Telegram message and every email subject, so pingwin's messages are
+/// easy to spot in a chat or an inbox.
+const PREFIX: &str = "🐧 ";
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 /// Wait before retry number `attempt` (0 = first retry): 1, 2, 4, 8, 16, then 30 min.
@@ -1127,12 +1131,27 @@ impl Notifier {
     ) -> Result<(), TgFailure> {
         let client = TelegramClient::new(cfg, &self.inner.telegram_base_url)?
             .with_retry_delay(self.inner.telegram_retry_delay);
-        Ok(client.send_message(text).await?)
+        // The prefix is added here, the one path every Telegram text takes. The
+        // client truncates to Telegram's 4096-character limit afterwards, so the
+        // prefix counts towards the limit.
+        Ok(client.send_message(&format!("{PREFIX}{text}")).await?)
+    }
+
+    /// Clear one stored secret and leave every other setting alone. Same lock and
+    /// one-transaction write as the saves.
+    pub async fn clear_secret(&self, field: SecretField) -> Result<(), NotifyError> {
+        let _guard = self.inner.lock.lock().await;
+        // Empty text is how "not set" is stored (see `config::clear_secrets`).
+        self.store()
+            .set_settings(vec![(field.settings_key(), String::new())])
+            .await?;
+        tracing::info!(setting = field.settings_key(), "stored secret cleared");
+        Ok(())
     }
 
     async fn send_email(&self, cfg: &SmtpConfig, text: &str, body: &str) -> Result<(), String> {
         let first_line = text.lines().next().unwrap_or("");
-        let subject: String = format!("[pingwin] {first_line}")
+        let subject: String = format!("{PREFIX}[pingwin] {first_line}")
             .chars()
             .take(150)
             .collect();

@@ -8,7 +8,8 @@
 //! `user:password@`) are never put into HTML, not even when a form is shown again
 //! after a validation error: the page only says "set" or "not set". A secret field
 //! left empty **keeps** the stored value, typing a value **replaces** it, and the
-//! "clear" checkbox **removes** it. The merge of form and stored values happens in
+//! "Clear" button next to the field **removes** it (a separate request, see
+//! [`clear_secret`]; the form itself can only keep or replace). The merge of form and stored values happens in
 //! [`merge_telegram`] / [`merge_smtp`]; "Send test" uses the same merge, so a test
 //! with an empty token field uses the saved token.
 //!
@@ -36,7 +37,7 @@ use super::session::Session;
 use super::timefmt::TimeFmt;
 use crate::config::Secret;
 use crate::notify::config::{
-    FieldError, SmtpConfig, TelegramConfig, TlsMode, proxy_state, validate_port,
+    FieldError, SecretField, SmtpConfig, TelegramConfig, TlsMode, proxy_state, validate_port,
 };
 use crate::notify::dispatch::{ChannelView, Outage, TestOutcome};
 use crate::notify::{Notifier, TestChannel};
@@ -54,10 +55,8 @@ const QUEUE_LIMIT: usize = 100;
 pub struct TelegramForm {
     pub enabled: String,
     pub bot_token: String,
-    pub clear_bot_token: String,
     pub chat_id: String,
     pub proxy_url: String,
-    pub clear_proxy_url: String,
 }
 
 #[derive(Default, Clone, Deserialize)]
@@ -69,7 +68,6 @@ pub struct SmtpForm {
     pub tls: String,
     pub username: String,
     pub password: String,
-    pub clear_password: String,
     pub from: String,
     pub to: String,
 }
@@ -100,26 +98,13 @@ impl std::fmt::Debug for SmtpForm {
     }
 }
 
-/// Replace / keep / clear one secret. A typed value and "clear" together are
-/// ambiguous, so that is an error instead of a guess.
-fn merge_secret(
-    typed: &str,
-    clear: &str,
-    saved: Option<Secret<String>>,
-    field: &'static str,
-    errors: &mut Vec<FieldError>,
-) -> Option<Secret<String>> {
-    match (typed.is_empty(), clear.is_empty()) {
-        (false, false) => {
-            errors.push(field_error(
-                field,
-                "enter a new value or tick clear, not both",
-            ));
-            saved
-        }
-        (false, true) => Some(Secret::new(typed.to_owned())),
-        (true, false) => None,
-        (true, true) => saved,
+/// Replace / keep one secret: a typed value replaces, an empty field keeps the stored
+/// one. Removing a secret is the separate "Clear" button ([`clear_secret`]).
+fn merge_secret(typed: &str, saved: Option<Secret<String>>) -> Option<Secret<String>> {
+    if typed.is_empty() {
+        saved
+    } else {
+        Some(Secret::new(typed.to_owned()))
     }
 }
 
@@ -131,34 +116,20 @@ fn field_error(field: &'static str, message: &str) -> FieldError {
 }
 
 /// The configuration the Telegram form describes, with empty secret fields filled
-/// from `saved`, plus the problems found. Format checks (`validate`) are done by the
-/// caller because a test send checks more than a save does.
-pub fn merge_telegram(
-    form: &TelegramForm,
-    saved: &TelegramConfig,
-) -> (TelegramConfig, Vec<FieldError>) {
-    let mut errors = Vec::new();
-    let token = merge_secret(
-        form.bot_token.trim(),
-        &form.clear_bot_token,
-        saved.bot_token.clone(),
-        "bot_token",
-        &mut errors,
-    );
+/// from `saved`. Format checks (`validate`) are done by the caller because a test send
+/// checks more than a save does.
+pub fn merge_telegram(form: &TelegramForm, saved: &TelegramConfig) -> TelegramConfig {
+    let token = merge_secret(form.bot_token.trim(), saved.bot_token.clone());
     let proxy = merge_secret(
         form.proxy_url.trim(),
-        &form.clear_proxy_url,
         saved.proxy_url.clone().map(Secret::new),
-        "proxy_url",
-        &mut errors,
     );
-    let cfg = TelegramConfig {
+    TelegramConfig {
         enabled: !form.enabled.is_empty(),
         bot_token: token,
         chat_id: form.chat_id.trim().to_owned(),
         proxy_url: proxy.map(|p| p.expose().clone()),
-    };
-    (cfg, errors)
+    }
 }
 
 pub fn merge_smtp(form: &SmtpForm, saved: &SmtpConfig) -> (SmtpConfig, Vec<FieldError>) {
@@ -177,13 +148,7 @@ pub fn merge_smtp(form: &SmtpForm, saved: &SmtpConfig) -> (SmtpConfig, Vec<Field
             saved.port
         }
     };
-    let password = merge_secret(
-        &form.password,
-        &form.clear_password,
-        saved.password.clone(),
-        "password",
-        &mut errors,
-    );
+    let password = merge_secret(&form.password, saved.password.clone());
     let mut cfg = SmtpConfig {
         enabled: !form.enabled.is_empty(),
         host: form.host.trim().to_owned(),
@@ -201,11 +166,7 @@ pub fn merge_smtp(form: &SmtpForm, saved: &SmtpConfig) -> (SmtpConfig, Vec<Field
         || cfg.port != saved.port
         || cfg.tls != saved.tls
         || cfg.username != saved.username;
-    if server_changed
-        && form.password.is_empty()
-        && form.clear_password.is_empty()
-        && saved.password.is_some()
-    {
+    if server_changed && form.password.is_empty() && saved.password.is_some() {
         errors.push(field_error(
             "password",
             "re-enter the password when changing the server",
@@ -236,12 +197,56 @@ fn describe(errors: &[FieldError]) -> String {
 
 // ------------------------------------------------------------------- views
 
+/// The "currently: set / not set" line of one secret, with its "Clear" button while
+/// something is stored. It is also what the clear request answers with (htmx swaps it
+/// in place), so unsaved edits elsewhere in the form survive.
+pub struct SecretControl {
+    /// DOM id of the wrapper: the swap target of the Clear button.
+    pub dom_id: &'static str,
+    /// `set`, `set (with credentials)` or `not set`. Never the value.
+    pub state: &'static str,
+    pub is_set: bool,
+    /// `/notifications/{channel}/clear/{field}`
+    pub clear_path: &'static str,
+    /// Question of the browser's confirm dialog (`hx-confirm`).
+    pub confirm: &'static str,
+}
+
+impl SecretControl {
+    fn new(field: SecretField, state: &'static str) -> Self {
+        let (dom_id, clear_path, confirm) = match field {
+            SecretField::TelegramBotToken => (
+                "tg-token-state",
+                "/notifications/telegram/clear/bot_token",
+                "Clear the stored bot token?",
+            ),
+            SecretField::TelegramProxyUrl => (
+                "tg-proxy-state",
+                "/notifications/telegram/clear/proxy_url",
+                "Clear the stored proxy URL?",
+            ),
+            SecretField::SmtpPassword => (
+                "smtp-pass-state",
+                "/notifications/smtp/clear/password",
+                "Clear the stored SMTP password?",
+            ),
+        };
+        Self {
+            dom_id,
+            state,
+            is_set: state != "not set",
+            clear_path,
+            confirm,
+        }
+    }
+}
+
 /// What the Telegram form shows. Secrets appear only as state, never as values.
 pub struct TelegramView {
     pub enabled: bool,
     pub chat_id: String,
-    pub token_state: &'static str,
-    pub proxy_state: &'static str,
+    pub token: SecretControl,
+    pub proxy: SecretControl,
     pub errors: Vec<FieldError>,
 }
 
@@ -251,7 +256,7 @@ pub struct SmtpView {
     pub port: String,
     pub tls: &'static str,
     pub username: String,
-    pub password_state: &'static str,
+    pub password: SecretControl,
     pub from: String,
     pub to: String,
     /// TLS mode `none` with credentials: show the clear-text warning.
@@ -287,8 +292,14 @@ impl TelegramView {
         Self {
             enabled: submitted.enabled,
             chat_id: submitted.chat_id.clone(),
-            token_state: secret_state(saved.bot_token.is_some()),
-            proxy_state: proxy_state(saved.proxy_url.as_deref()),
+            token: SecretControl::new(
+                SecretField::TelegramBotToken,
+                secret_state(saved.bot_token.is_some()),
+            ),
+            proxy: SecretControl::new(
+                SecretField::TelegramProxyUrl,
+                proxy_state(saved.proxy_url.as_deref()),
+            ),
             errors,
         }
     }
@@ -311,7 +322,10 @@ impl SmtpView {
             port: submitted.port.to_string(),
             tls: submitted.tls.as_str(),
             username: submitted.username.clone(),
-            password_state: secret_state(saved.password.is_some()),
+            password: SecretControl::new(
+                SecretField::SmtpPassword,
+                secret_state(saved.password.is_some()),
+            ),
             from: submitted.from.clone(),
             to: submitted.to.clone(),
             clear_text_auth: clear_text_auth(submitted),
@@ -463,6 +477,12 @@ struct PageTemplate {
 #[template(path = "notify_result.html")]
 struct ResultTemplate<'a> {
     r: &'a TestView,
+}
+
+#[derive(Template)]
+#[template(path = "notify_secret.html")]
+struct SecretTemplate<'a> {
+    sc: &'a SecretControl,
 }
 
 #[derive(Template)]
@@ -651,6 +671,9 @@ pub async fn page(
     let flash = match query.saved.as_deref() {
         Some("telegram") => Some("Telegram settings saved.".to_owned()),
         Some("smtp") => Some("Email settings saved.".to_owned()),
+        Some("cleared-bot_token") => Some("Stored bot token cleared.".to_owned()),
+        Some("cleared-proxy_url") => Some("Stored proxy URL cleared.".to_owned()),
+        Some("cleared-password") => Some("Stored SMTP password cleared.".to_owned()),
         _ => None,
     };
     page_response(
@@ -677,8 +700,8 @@ pub async fn save_telegram(
         Ok(saved) => saved,
         Err(e) => return unreadable(&session, &e),
     };
-    let (cfg, merge_errors) = merge_telegram(&form, &saved);
-    let errors = with_validation(merge_errors, cfg.validate());
+    let cfg = merge_telegram(&form, &saved);
+    let errors = cfg.validate();
     if !errors.is_empty() {
         return page_response(
             &state,
@@ -736,15 +759,43 @@ pub async fn save_smtp(
     }
 }
 
+/// `POST /notifications/{channel}/clear/{field}`: remove one stored secret, nothing
+/// else. Unsaved edits in the form are not part of this request: htmx answers with just
+/// the "currently: not set" fragment, so the rest of the form stays as typed. Without
+/// JavaScript the browser is redirected back with a flash text.
+pub async fn clear_secret(
+    State(state): State<SharedState>,
+    Extension(session): Extension<Session>,
+    headers: HeaderMap,
+    Path((channel, field)): Path<(String, String)>,
+) -> Response {
+    let Some(which) = SecretField::from_path(&channel, &field) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(notifier) = &state.notifier else {
+        return unavailable(&session);
+    };
+    if let Err(e) = notifier.clear_secret(which).await {
+        tracing::error!(error = %e, "cannot clear a stored secret");
+        return server_error();
+    }
+    if is_htmx(&headers) {
+        // The state after the clear is known without reading the store again.
+        let now_empty = SecretControl::new(which, "not set");
+        return render(&SecretTemplate { sc: &now_empty });
+    }
+    Redirect::to(&format!("/notifications?saved=cleared-{field}")).into_response()
+}
+
 /// The Telegram settings for a test: the form's values (empty secret fields filled
 /// from the stored ones), treated as enabled so all required fields are checked.
 async fn telegram_for_test(
     notifier: &Notifier,
     form: &TelegramForm,
 ) -> Result<(TelegramConfig, Vec<FieldError>), String> {
-    let (mut cfg, errors) = merge_telegram(form, &stored_telegram(notifier).await?);
+    let mut cfg = merge_telegram(form, &stored_telegram(notifier).await?);
     cfg.enabled = true;
-    let errors = with_validation(errors, cfg.validate());
+    let errors = cfg.validate();
     Ok((cfg, errors))
 }
 
@@ -853,18 +904,13 @@ pub async fn detect_chats(
         error: Some(error),
         chats: vec![],
     };
-    let (cfg, merge_errors) = match stored_telegram(notifier).await {
+    let cfg = match stored_telegram(notifier).await {
         Ok(saved) => merge_telegram(&form, &saved),
         Err(reason) => {
             return render(&ChatsTemplate { c: &failed(reason) });
         }
     };
-    let view = if let Some(problem) = merge_errors
-        .iter()
-        .find(|e| e.field == "bot_token" || e.field == "proxy_url")
-    {
-        failed(describe(std::slice::from_ref(problem)))
-    } else if cfg.bot_token.is_none() {
+    let view = if cfg.bot_token.is_none() {
         failed("Enter the bot token first (or save it).".to_owned())
     } else {
         match notifier.detect_chats(&cfg).await {
@@ -970,38 +1016,21 @@ mod tests {
 
     #[test]
     fn empty_secret_fields_keep_the_saved_values() {
-        let (cfg, errors) = merge_telegram(&TelegramForm::default(), &saved());
-        assert!(errors.is_empty());
+        let cfg = merge_telegram(&TelegramForm::default(), &saved());
         assert_eq!(cfg.bot_token.unwrap().expose(), "123:SAVED");
         assert_eq!(cfg.proxy_url.as_deref(), Some("socks5h://u:pw@proxy:1080"));
         assert!(!cfg.enabled, "an unticked checkbox disables the channel");
     }
 
     #[test]
-    fn a_typed_value_replaces_and_clear_removes() {
+    fn a_typed_value_replaces_the_saved_one() {
         let form = TelegramForm {
             bot_token: " 9:NEW ".into(),
-            clear_proxy_url: "on".into(),
             ..TelegramForm::default()
         };
-        let (cfg, errors) = merge_telegram(&form, &saved());
-        assert!(errors.is_empty());
+        let cfg = merge_telegram(&form, &saved());
         assert_eq!(cfg.bot_token.unwrap().expose(), "9:NEW");
-        assert_eq!(cfg.proxy_url, None);
-    }
-
-    #[test]
-    fn value_and_clear_together_is_an_error() {
-        let form = TelegramForm {
-            bot_token: "9:NEW".into(),
-            clear_bot_token: "on".into(),
-            ..TelegramForm::default()
-        };
-        let (cfg, errors) = merge_telegram(&form, &saved());
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].field, "bot_token");
-        // The stored value stays.
-        assert_eq!(cfg.bot_token.unwrap().expose(), "123:SAVED");
+        assert_eq!(cfg.proxy_url.as_deref(), Some("socks5h://u:pw@proxy:1080"));
     }
 
     #[test]

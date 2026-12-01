@@ -399,16 +399,46 @@ pub fn validate_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A single email address such as `alerts@example.org`. A display name
-/// (`Name <a@b>`) is not accepted.
+/// A single mailbox: `alerts@example.org` or `Name Surname <n@example.com>` (a quoted
+/// name such as `"Surname, Name" <n@example.com>` works too). Parsed as a
+/// `lettre::message::Mailbox`, the same type the sender uses, so what is accepted here
+/// can be sent. A list of several mailboxes is not a `Mailbox` and is rejected.
 pub fn validate_email(address: &str) -> Result<(), String> {
     if address.is_empty() {
         return Err("required".into());
     }
     address
-        .parse::<lettre::Address>()
+        .parse::<lettre::message::Mailbox>()
         .map(|_| ())
-        .map_err(|_| "not a valid email address".to_string())
+        .map_err(|_| "not a valid email address (use name@host or Name <name@host>)".to_string())
+}
+
+/// The three stored secrets the Notifications page can clear one by one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretField {
+    TelegramBotToken,
+    TelegramProxyUrl,
+    SmtpPassword,
+}
+
+impl SecretField {
+    /// From the URL parts of `/notifications/{channel}/clear/{field}`.
+    pub fn from_path(channel: &str, field: &str) -> Option<Self> {
+        match (channel, field) {
+            ("telegram", "bot_token") => Some(Self::TelegramBotToken),
+            ("telegram", "proxy_url") => Some(Self::TelegramProxyUrl),
+            ("smtp", "password") => Some(Self::SmtpPassword),
+            _ => None,
+        }
+    }
+
+    pub fn settings_key(self) -> &'static str {
+        match self {
+            Self::TelegramBotToken => keys::TELEGRAM_TOKEN,
+            Self::TelegramProxyUrl => keys::TELEGRAM_PROXY,
+            Self::SmtpPassword => keys::SMTP_PASSWORD,
+        }
+    }
 }
 
 // ------------------------------------------------------------------- storage
@@ -645,8 +675,23 @@ mod tests {
 
     #[test]
     fn emails() {
-        assert!(validate_email("alerts@example.org").is_ok());
-        for bad in ["", "alerts", "a@", "@b.org", "Name <a@b.org>", "a b@c.org"] {
+        for ok in [
+            "alerts@example.org",
+            "Name Surname <n.surname@example.com>",
+            "\"Surname, Name\" <n@example.com>",
+        ] {
+            assert!(validate_email(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "alerts",
+            "a@",
+            "@b.org",
+            "Name <a@b.org",
+            "a b@c.org",
+            "a@b.org, c@d.org",
+            "Name <not an address>",
+        ] {
             assert!(validate_email(bad).is_err(), "{bad}");
         }
     }
