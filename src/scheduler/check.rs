@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::{Env, RunReport};
 use crate::probe::{CheckSpec, HttpsSpec, ProbeResult};
-use crate::state::{self, Effect, Observation, State, Status, Transition};
+use crate::state::{self, Effect, Observation, Status, Transition};
 use crate::store::Settings;
 use crate::store::checks::RunRecord;
 use crate::store::codes::{EventKind, FailureReason, ProbeOutcome, SubjectKind, Trigger};
@@ -198,7 +198,8 @@ fn events_of(
         .iter()
         .filter_map(|effect| match effect {
             Effect::LogEvent { from, to, reason } => {
-                let mut message = format!("{}: {} -> {}", kind.label(), name(*from), name(*to));
+                let (from, to) = (from.to_stored(), to.to_stored());
+                let mut message = format!("{}: {} -> {}", kind.label(), from.label(), to.label());
                 if let Some(reason) = reason {
                     message.push_str(&format!(" ({})", reason.label()));
                 }
@@ -206,8 +207,8 @@ fn events_of(
                 // thing; the timeline reads the fields.
                 Some(NewEvent {
                     subject: Some(kind),
-                    from_state: Some(from.to_stored()),
-                    to_state: Some(to.to_stored()),
+                    from_state: Some(from),
+                    to_state: Some(to),
                     reason: *reason,
                     ..NewEvent::plain(time_ms, Some(target_id), EventKind::StateChange, message)
                 })
@@ -215,15 +216,6 @@ fn events_of(
             _ => None,
         })
         .collect()
-}
-
-fn name(state: State) -> &'static str {
-    match state {
-        State::Unchecked => "unchecked",
-        State::Online => "online",
-        State::Degraded => "degraded",
-        State::Offline => "offline",
-    }
 }
 
 /// `ping=success ssh=failure(refused)` for the log line.
