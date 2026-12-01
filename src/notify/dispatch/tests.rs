@@ -955,112 +955,6 @@ async fn large_backlog_is_merged_into_a_few_messages() {
 }
 
 #[tokio::test]
-async fn rate_limit_mid_flush_is_not_an_outage() {
-    let fx = fixture(true, false).await;
-    fx.tg_down().await;
-    fx.notifier.handle(fx.change("alpha")).await.unwrap(); // outage starts
-    for i in 0..40 {
-        let text = format!("bulk-{i:02}: {}", "y".repeat(300));
-        fx.store
-            .insert_notification(pending_row(&text, T0))
-            .await
-            .unwrap();
-    }
-    // Telegram is back: first request fine, the second is rate limited for 1 s, then ok.
-    fx.tg.reset().await;
-    let ok = || ResponseTemplate::new(200).set_body_json(ok_body());
-    Mock::given(method("POST"))
-        .respond_with(ok())
-        .up_to_n_times(1)
-        .mount(&fx.tg)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
-            {"ok": false, "error_code": 429, "description": "Too Many Requests: retry after 1",
-             "parameters": {"retry_after": 1}}
-        )))
-        .up_to_n_times(1)
-        .mount(&fx.tg)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ok())
-        .mount(&fx.tg)
-        .await;
-
-    fx.clock.advance_secs(61);
-    fx.notifier.tick().await.unwrap();
-    // The 429 was not waited out: the flush stopped and scheduled the rest.
-    assert!(fx.notifier.status().await.unwrap().telegram.queued > 0);
-    fx.clock.advance_secs(2);
-    fx.notifier.tick().await.unwrap();
-
-    let texts = fx.tg_texts().await;
-    let restored = texts
-        .iter()
-        .filter(|t| t.starts_with("Telegram restored"))
-        .count();
-    assert_eq!(restored, 1, "exactly one restored message: {texts:?}");
-    let events = fx.events().await;
-    let count = |kind| events.iter().filter(|(k, _)| *k == kind).count();
-    assert_eq!(count(EventKind::ChannelDown), 1, "only the original outage");
-    assert_eq!(count(EventKind::ChannelRestored), 1);
-    assert!(fx.notifier.status().await.unwrap().telegram.is_healthy());
-    for (_, row) in fx.rows().await {
-        assert_eq!(row.telegram(), ChannelStatus::Delivered);
-    }
-}
-
-#[tokio::test]
-async fn long_rate_limit_pauses_the_flush_and_continues_later() {
-    let fx = fixture(true, false).await;
-    for i in 0..40 {
-        let text = format!("bulk-{i:02}: {}", "z".repeat(300));
-        fx.store
-            .insert_notification(pending_row(&text, T0))
-            .await
-            .unwrap();
-    }
-    fx.tg.reset().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
-        .up_to_n_times(1)
-        .mount(&fx.tg)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
-            {"ok": false, "error_code": 429, "description": "Too Many Requests",
-             "parameters": {"retry_after": 3600}}
-        )))
-        .mount(&fx.tg)
-        .await;
-    fx.notifier.tick().await.unwrap();
-
-    // Not an outage: no unreachable state, no ChannelDown event, retry scheduled.
-    let status = fx.notifier.status().await.unwrap();
-    assert!(status.telegram.unreachable_since_ms.is_none());
-    assert_eq!(status.telegram.next_retry_ms, Some(T0 + 3_600_000));
-    assert!(status.telegram.queued > 0 && status.telegram.queued < 40);
-    assert!(
-        !fx.events()
-            .await
-            .iter()
-            .any(|(k, _)| *k == EventKind::ChannelDown)
-    );
-
-    // Before the pause ends nothing is sent; afterwards the rest follows, without a
-    // "restored" message.
-    let before = fx.tg_texts().await.len();
-    fx.notifier.tick().await.unwrap();
-    assert_eq!(fx.tg_texts().await.len(), before);
-    fx.clock.advance_secs(3601);
-    fx.tg_up().await;
-    fx.notifier.tick().await.unwrap();
-    let texts = fx.tg_texts().await;
-    assert!(texts.iter().all(|t| !t.starts_with("Telegram restored")));
-    assert_eq!(fx.notifier.status().await.unwrap().telegram.queued, 0);
-}
-
-#[tokio::test]
 async fn old_telegram_rows_expire_instead_of_being_resent() {
     let fx = fixture(true, false).await;
     let day = 24 * 3600 * 1000;
@@ -1412,114 +1306,67 @@ async fn one_email_retry_round_sends_at_most_five_emails() {
 }
 
 #[tokio::test]
-async fn a_new_alert_during_a_429_pause_is_emailed_without_waiting() {
+async fn a_429_is_an_outage_with_rate_limit_wording() {
     let fx = fixture(true, true).await;
     fx.tg.reset().await;
     Mock::given(method("POST"))
-        .respond_with(rate_limited(2))
+        .respond_with(rate_limited(30))
         .mount(&fx.tg)
         .await;
-    let started = Instant::now();
     fx.notifier.handle(fx.change("alpha")).await.unwrap();
-    // The 2 s retry_after was not waited out under the lock.
-    assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        started.elapsed()
-    );
+    // Not retried at once and not waited out.
+    assert_eq!(fx.tg.received_requests().await.unwrap().len(), 1);
 
-    let status = fx.notifier.status().await.unwrap();
-    assert!(
-        status.telegram.unreachable_since_ms.is_none(),
-        "not an outage"
-    );
-    assert_eq!(status.telegram.next_retry_ms, Some(T0 + 2000));
+    // Failover like any outage, but the note names the rate limit.
     let mails = fx.smtp.messages();
     assert_eq!(mails.len(), 1);
-    assert!(mails[0].contains("rate limiting"), "{}", mails[0]);
+    // (The mail body is quoted-printable, so long lines are wrapped: check in parts.)
+    assert!(
+        mails[0].contains("Telegram Bot API is rate limiting the bot since 2026-11-30 14:00 UTC"),
+        "{}",
+        mails[0]
+    );
+    assert!(mails[0].contains("retry after 30 s"), "{}", mails[0]);
+    assert!(!mails[0].contains("unreachable"), "{}", mails[0]);
     let (_, row) = &fx.rows().await[0];
     assert_eq!(row.telegram(), ChannelStatus::Pending);
     assert_eq!(row.email(), ChannelStatus::Delivered);
-
-    // Intended behaviour: during the pause the next alert also reaches the owner by
-    // email at once, and is queued for Telegram, which is not contacted.
-    let requests = fx.tg.received_requests().await.unwrap().len();
-    fx.notifier.handle(fx.change("beta")).await.unwrap();
-    assert_eq!(fx.smtp.messages().len(), 2);
-    assert_eq!(fx.tg.received_requests().await.unwrap().len(), requests);
-    assert_eq!(fx.notifier.status().await.unwrap().telegram.queued, 2);
-}
-
-/// Put Telegram into a 600 s rate-limit pause by way of a real 429.
-async fn start_pause(fx: &Fx) {
-    fx.tg.reset().await;
-    Mock::given(method("POST"))
-        .respond_with(rate_limited(600))
-        .mount(&fx.tg)
-        .await;
-    fx.notifier.handle(fx.change("alpha")).await.unwrap();
-    fx.tg_up().await;
-}
-
-#[tokio::test]
-async fn heartbeat_waits_for_a_429_pause_to_end() {
-    use crate::notify::config::keys;
-    let fx = fixture(true, true).await;
-    start_pause(&fx).await;
-    fx.store
-        .set_setting(keys::HEARTBEAT_ENABLED, "true")
-        .await
-        .unwrap();
-    fx.store
-        .set_setting(keys::HEARTBEAT_TIME, "13:00")
-        .await
-        .unwrap();
-    let source = FakeSource {
-        calls: Mutex::new(0),
-    };
-    fx.notifier.heartbeat_tick(&source).await.unwrap();
-    assert!(fx.tg_texts().await.is_empty(), "no send during the pause");
-    assert_eq!(*source.calls.lock().unwrap(), 0);
-
-    fx.clock.advance_secs(601);
-    fx.notifier.heartbeat_tick(&source).await.unwrap();
-    let texts = fx.tg_texts().await;
-    assert!(texts[0].starts_with("pingwin daily summary"), "{texts:?}");
-}
-
-#[tokio::test]
-async fn a_success_does_not_clear_a_running_429_pause() {
-    let fx = fixture(true, false).await;
-    start_pause(&fx).await;
-    fx.notifier.record_success(Channel::Telegram).await;
-    let h = fx.notifier.health(Channel::Telegram).await;
-    assert_eq!(h.next_retry_ms, Some(T0 + 600_000));
-    assert_eq!(h.rate_limited_until_ms, Some(T0 + 600_000));
-    // Once the pause is over, a success clears it.
-    fx.clock.advance_secs(601);
-    fx.notifier.record_success(Channel::Telegram).await;
-    let h = fx.notifier.health(Channel::Telegram).await;
-    assert_eq!((h.next_retry_ms, h.rate_limited_until_ms), (None, None));
-}
-
-#[tokio::test]
-async fn retry_now_does_not_override_a_429_pause() {
-    let fx = fixture(true, false).await;
-    start_pause(&fx).await;
-    fx.clock.advance_secs(10);
-    let outcome = fx.notifier.retry_now().await.unwrap();
+    let status = fx.notifier.status().await.unwrap();
+    assert_eq!(status.telegram.unreachable_since_ms, Some(T0));
     assert_eq!(
-        outcome,
-        RetryOutcome::RateLimited {
-            retry_in: Duration::from_secs(590)
-        }
+        status.telegram.outage,
+        Outage::RateLimited { retry_after_s: 30 }
     );
-    assert_eq!(outcome.to_string(), "rate limited, retry in 590 s");
-    assert!(fx.tg_texts().await.is_empty());
+    assert_eq!(
+        status.telegram.next_retry_ms,
+        Some(T0 + 60_000),
+        "normal backoff"
+    );
+    assert!(
+        fx.events()
+            .await
+            .iter()
+            .any(|(k, m)| *k == EventKind::ChannelDown
+                && m.starts_with("Telegram Bot API is rate limiting the bot since")),
+    );
 
-    fx.clock.advance_secs(600);
-    assert_eq!(fx.notifier.retry_now().await.unwrap(), RetryOutcome::Done);
-    assert_eq!(fx.tg_texts().await.len(), 1);
+    // Recovery: the backlog carries "rate limit ended" instead of "restored".
+    fx.tg_up().await;
+    fx.clock.advance_secs(61);
+    fx.notifier.tick().await.unwrap();
+    let texts = fx.tg_texts().await;
+    assert!(
+        texts[0].starts_with(
+            "Telegram rate limit ended after 1m (rate limited since 2026-11-30 14:00 UTC)"
+        ),
+        "{texts:?}"
+    );
+    assert!(fx.events().await.iter().any(|(k, m)| {
+        *k == EventKind::ChannelRestored && m == "Telegram rate limit ended after 1m"
+    }));
+    let status = fx.notifier.status().await.unwrap();
+    assert!(status.telegram.is_healthy());
+    assert_eq!(status.telegram.outage, Outage::Unreachable);
 }
 
 #[tokio::test]

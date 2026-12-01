@@ -236,8 +236,10 @@
   output and checks events, queue rows and error strings.
 - **Channel health is stored as one JSON value per channel** in the settings table
   (`notify.telegram.health`, `notify.email.health`): unreachable since, last
-  success, last error, retry attempt, next retry. One write per update; no schema
-  change needed.
+  success, last error, outage kind (`Unreachable` or `RateLimited` with the
+  `retry_after`), retry attempt, next retry. One write per update; no schema
+  change needed (it is JSON, not a redb row, so the kind is a serde enum rather
+  than a `u8` code; a missing field reads as `Unreachable`).
 - **While Telegram is marked unreachable, new alerts do not try it again until its
   retry is due** (deviation from "try Telegram first, always"): it would delay every
   alert by up to 20 s. The background task probes Telegram with backoff (1, 2, 4, ... capped at
@@ -257,11 +259,15 @@
 - **Queued Telegram messages expire after 7 days** (if tried at least once; messages
   dated in the future never expire, which tolerates a wall clock stepped backwards).
   Retry times are clamped to `now + current backoff` on every read, for the same reason.
-- **A 429 is a pause, not an outage, and is never slept through.** The notifier stores
-  the pause and holds back every Telegram send (flush, probe, heartbeat, "retry now")
-  until it ends. **During a short pause a new alert is still emailed at once**, with a
-  note that Telegram is rate limiting, and is also queued for Telegram. This is
-  intended: the alert reaches the owner promptly.
+- **A Telegram 429 is an ordinary outage, only worded differently** (simplified
+  later). An earlier version treated it as a pause: it stored the end of the pause
+  and held back every Telegram send (flush, probe, heartbeat, "retry now") until
+  then, and the client waited out short pauses inline. With one owner and a few
+  alerts a day a 429 is rare, so that machinery was removed: a 429 now fails over
+  to email, is queued, writes a `ChannelDown` event and uses the normal backoff.
+  The reason is kept in the channel health, so the email note, the event and the
+  Notifications page say "Telegram Bot API is rate limiting the bot since ... (asked
+  to retry after N s)" and the recovery line says "rate limit ended after ...".
 - **Bounded work per tick.** One flush sends at most 5 Telegram messages and one email
   retry round at most 5 emails; the rest continues on the next 15 s tick. A new alert
   never flushes the backlog itself. So the notifier lock is held only for the channel
@@ -271,9 +277,9 @@
   credentials. Before the first deployment a plaintext value from earlier builds is
   not readable and must be entered again.
 - **The heartbeat has no failover or queue** and is only sent over Telegram; a
-  failed heartbeat is retried every 10 minutes the same day. It waits out a 429
-  pause, and if it is the first message after an outage it carries the "Telegram
-  restored" line and then triggers the backlog flush.
+  failed heartbeat is retried every 10 minutes the same day. If it is the first
+  message after an outage it carries the "Telegram restored" line and then
+  triggers the backlog flush.
 - **`since` in an alert is the first failed probe**, not the moment the retries ran
   out, consistent with how outage durations are measured.
 - **Scheduler: one task, one next-run time per target.** A single tokio task owns

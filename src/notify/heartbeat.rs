@@ -15,9 +15,9 @@
 //! sent right away (once), and it is never sent twice for the same date. The last
 //! sent date is stored in the settings table (`notify.heartbeat.last_sent`).
 //!
-//! The heartbeat is also a Telegram send: it waits out a 429 pause, and if it is the
-//! first message to get through after an outage it carries the "Telegram restored"
-//! header and then flushes the queued backlog.
+//! The heartbeat is also a Telegram send: if it is the first message to get through
+//! after an outage it carries the "Telegram restored" header and then flushes the
+//! queued backlog.
 //!
 //! If sending fails, it is retried every [`RETRY_AFTER_FAILURE`] until it works or the
 //! next day begins.
@@ -33,7 +33,7 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 
 use super::config::{keys, load_display_tz, validate_hhmm};
-use super::dispatch::{Channel, Notifier, NotifyError, TgFailure, restored_header};
+use super::dispatch::{Channel, Notifier, NotifyError, restored_header};
 use super::message::format_time_full;
 use crate::state::State;
 use crate::store::codes::{EventKind, SubjectKind};
@@ -137,13 +137,6 @@ impl Notifier {
         };
 
         let _guard = self.inner.lock.lock().await;
-        // A Telegram 429 pause applies to the heartbeat too. Checked before the retry
-        // throttle is armed, so the heartbeat goes out right after the pause.
-        let health = self.health(Channel::Telegram).await;
-        if let Some(left) = health.rate_limit_left(now) {
-            tracing::debug!(?left, "heartbeat due but Telegram asked for a pause");
-            return Ok(());
-        }
         // Throttle retries after a failed attempt.
         {
             let mut last_attempt = self
@@ -173,13 +166,14 @@ impl Notifier {
             }
         };
         let mut text = render_summary(&summary, now, &tz);
+        let health = self.health(Channel::Telegram).await;
         // If an outage is recorded, "restored" goes out inside this very message: the
         // header is computed now, because the success below clears the outage.
         let header = restored_header(&health, now, &tz);
         if let Some(header) = &header {
             text = format!("{header}\n\n{text}");
         }
-        match self.send_telegram_typed(&cfg, &text).await {
+        match self.send_telegram(&cfg, &text).await {
             Ok(()) => {
                 // A heartbeat that got through proves Telegram works again, so it ends
                 // an outage like any other successful send.
@@ -192,11 +186,7 @@ impl Notifier {
                     self.flush_telegram(&cfg, &tz).await?;
                 }
             }
-            Err(failure) => {
-                if let TgFailure::RateLimited { retry_after, text } = &failure {
-                    self.defer_telegram(*retry_after, text).await;
-                }
-                let error = failure.text();
+            Err(error) => {
                 tracing::warn!(error = %error, "heartbeat could not be sent");
                 self.event(
                     EventKind::NotificationFailed,

@@ -37,9 +37,10 @@
 //! # Rate limiting (HTTP 429)
 //!
 //! Telegram answers `429 Too Many Requests` with `parameters.retry_after` (seconds).
-//! That is **not** an outage: [`TelegramError::RateLimited`] carries the wait. A short
-//! wait (up to [`MAX_INLINE_WAIT`]) is honoured here and the request is tried once
-//! more; a longer one is returned to the caller, which schedules the next attempt.
+//! The client neither waits nor retries: it returns [`TelegramError::RateLimited`]
+//! with the wait. The notifier treats it like any other failure (failover, backoff)
+//! and only uses it for the wording ("rate limiting the bot" instead of
+//! "unreachable").
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,8 +58,6 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Telegram rejects messages longer than 4096 characters; we stay below with margin.
 pub const MAX_TEXT_CHARS: usize = 4000;
-/// A `retry_after` up to this long is waited out inside [`TelegramClient::send_message`].
-pub const MAX_INLINE_WAIT: Duration = Duration::from_secs(30);
 /// Used when a 429 carries no `retry_after`.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
 
@@ -103,7 +102,7 @@ impl TelegramError {
         match self {
             TelegramError::Timeout | TelegramError::Proxy(_) | TelegramError::Connect(_) => true,
             TelegramError::Api { code, .. } => *code >= 500,
-            // Handled separately in `call_with_retry`: Telegram dictates the wait.
+            // Asking again at once would only be refused again.
             TelegramError::RateLimited { .. } => false,
             TelegramError::BadResponse(status) => *status >= 500,
             TelegramError::NotConfigured | TelegramError::InvalidProxy(_) => false,
@@ -130,8 +129,6 @@ pub struct TelegramClient {
     /// Proxy user name and password, scrubbed from error texts.
     proxy_secrets: Vec<String>,
     retry_delay: Duration,
-    /// Longest `retry_after` that is waited out inside a request.
-    max_inline_wait: Duration,
 }
 
 impl std::fmt::Debug for TelegramClient {
@@ -172,7 +169,6 @@ impl TelegramClient {
             has_proxy: cfg.proxy_url.is_some(),
             proxy_secrets,
             retry_delay: RETRY_DELAY,
-            max_inline_wait: MAX_INLINE_WAIT,
         })
     }
 
@@ -182,16 +178,8 @@ impl TelegramClient {
         self
     }
 
-    /// Change how long a 429 `retry_after` may be waited out inside a request. The
-    /// notifier passes zero: it never sleeps while holding its lock, it schedules the
-    /// retry instead.
-    pub fn with_max_inline_wait(mut self, wait: Duration) -> Self {
-        self.max_inline_wait = wait;
-        self
-    }
-
     /// Send a plain-text message to the configured chat: one try plus one retry for
-    /// transient failures (timeouts, connection problems, 5xx, rate limiting).
+    /// transient failures (timeouts, connection problems, 5xx). A 429 is not retried.
     pub async fn send_message(&self, text: &str) -> Result<(), TelegramError> {
         if self.chat_id.is_empty() {
             return Err(TelegramError::NotConfigured);
@@ -222,13 +210,6 @@ impl TelegramClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, TelegramError> {
         match self.call(method, body).await {
-            Err(TelegramError::RateLimited { retry_after })
-                if retry_after <= self.max_inline_wait =>
-            {
-                tracing::warn!(?retry_after, method, "Telegram rate limit, waiting");
-                tokio::time::sleep(retry_after).await;
-                self.call(method, body).await
-            }
             Err(e) if e.is_transient() => {
                 tracing::warn!(error = %e, method, "Telegram request failed, retrying once");
                 tokio::time::sleep(self.retry_delay).await;
@@ -589,32 +570,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limit_waits_retry_after_and_retries() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
-                {"ok": false, "error_code": 429, "description": "Too Many Requests: retry after 1",
-                 "parameters": {"retry_after": 1}}
-            )))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
-            .mount(&server)
-            .await;
-        let started = std::time::Instant::now();
-        client(&server).send_message("x").await.unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(900));
-    }
-
-    #[tokio::test]
-    async fn long_rate_limit_is_returned_not_waited() {
+    async fn rate_limit_is_returned_not_waited_or_retried() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!(
                 {"ok": false, "error_code": 429, "description": "Too Many Requests",
-                 "parameters": {"retry_after": 3600}}
+                 "parameters": {"retry_after": 1}}
             )))
             .expect(1)
             .mount(&server)
@@ -623,7 +584,7 @@ mod tests {
         assert_eq!(
             err,
             TelegramError::RateLimited {
-                retry_after: Duration::from_secs(3600)
+                retry_after: Duration::from_secs(1)
             }
         );
     }

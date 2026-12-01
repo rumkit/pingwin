@@ -68,12 +68,16 @@ scheduler --RunReport--> NotifySink --(try_send)--> channel --> one consumer tas
 2. If Telegram fails, the same message is sent by email **immediately**, with the
    note `Telegram unreachable since <time>: <error>` (the outage itself is a data
    point: a node and the tunnel may have failed together). Telegram is marked
-   `unreachable since <time>` and an event is written.
+   `unreachable since <time>` and an event is written. If Telegram answered HTTP 429
+   (too many requests), the note says `Telegram Bot API is rate limiting the bot
+   since <time> (asked to retry after N s)` instead.
 3. The message is also stored in the **persistent queue** (`notifications_v1`)
    with a status per channel (Telegram `pending`, email `delivered`).
 4. A background task retries Telegram with backoff 1, 2, 4, 8, 16, then every 30
    minutes. The first message that gets through after an outage starts with
-   `Telegram restored after <duration> (unreachable since <time>)`. That is the
+   `Telegram restored after <duration> (unreachable since <time>)` (after a rate
+   limit: `Telegram rate limit ended after <duration> (rate limited since <time>)`).
+   That is the
    backlog flush, or the new alert that served as the probe, or the daily
    heartbeat, whichever comes first; the line is computed before the send (a
    successful send clears the outage) and appears exactly once, before the delayed
@@ -90,11 +94,13 @@ straight to email plus the queue; otherwise every alert would stall for up to 20
 for nothing. When the backoff clock says a retry is due, the next new alert is used
 as the probe; otherwise the background probe notices when Telegram is back.
 
-**Rate limits (HTTP 429)** are not outages. Telegram's `retry_after` is never slept
-through: the notifier records a pause (capped at 1 hour) and moves on. Until it ends,
-nothing is sent to Telegram: not the flush, not a probe, not the heartbeat, and
-"retry now" answers `rate limited, retry in N s`. No `ChannelDown` event is written
-and no second "restored" message is sent.
+**Rate limits (HTTP 429)** are handled like any other Telegram failure: email
+failover, queue, `ChannelDown` event, the normal backoff, and a recovery line when
+it ends. Telegram's `retry_after` is not waited for (it is shown in the note). Only
+the wording differs, so you can tell a rate limit from an unreachable API: the
+email note, the event and the Notifications page say "rate limiting the bot", and
+the recovery line says "rate limit ended". For one owner and a few alerts a day a
+429 is rare, and the 1 s pace of the backlog flush stays under Telegram's limit.
 
 **Expiry:** a message still waiting for Telegram after 7 days (and tried at least
 once) is marked `failed` (with an event) and not resent, so the queue stays bounded.
@@ -153,7 +159,9 @@ needed). An empty username means no authentication.
 
 `/notifications` has one section per channel (Telegram, email) and the queue.
 
-- **Status**: enabled / disabled, healthy or `unreachable since <time>`, the last
+- **Status**: enabled / disabled, healthy, `unreachable since <time>` or (for a
+  Telegram HTTP 429) `Telegram Bot API is rate limiting the bot since <time> (asked
+  to retry after N s)`, the last
   successful delivery, the last error and the number of queued messages. When both
   channels are failing, the same prominent warning as on the overview is shown.
 - **Setup form** with the fields of the spec: Telegram bot token, chat ID and
@@ -187,7 +195,7 @@ needed). An empty username means no authentication.
 - **Queue** lists the messages that are not yet delivered on every channel (oldest
   first) with the status per channel, the attempt counts and the last error. "Discard"
   gives up on one message. "Retry now" retries the **whole** queue at once, ignoring
-  the backoff (a Telegram rate-limit pause is still respected and reported).
+  the backoff.
 - The daily heartbeat is set on the Settings page, not here.
 
 All the actions are POSTs with the CSRF token. The test and queue buttons are htmx

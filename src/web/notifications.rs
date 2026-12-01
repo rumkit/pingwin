@@ -38,7 +38,7 @@ use crate::config::Secret;
 use crate::notify::config::{
     FieldError, SmtpConfig, TelegramConfig, TlsMode, proxy_state, validate_port,
 };
-use crate::notify::dispatch::{ChannelView, TestOutcome};
+use crate::notify::dispatch::{ChannelView, Outage, TestOutcome};
 use crate::notify::{Notifier, TestChannel};
 use crate::store::codes::ChannelStatus;
 
@@ -335,7 +335,8 @@ fn field_message<'a>(errors: &'a [FieldError], field: &str) -> Option<&'a str> {
 pub struct StatusView {
     pub label: &'static str,
     pub class: &'static str,
-    pub unreachable_since: Option<String>,
+    /// `unreachable since <time>`, or the rate-limit sentence for a Telegram 429.
+    pub outage: Option<String>,
     pub last_success: String,
     pub last_error: Option<String>,
     pub config_error: Option<String>,
@@ -350,14 +351,25 @@ fn status_view(v: &ChannelView, fmt: &TimeFmt) -> StatusView {
     } else if !v.configured {
         ("Not configured", "st-unchecked")
     } else if v.unreachable_since_ms.is_some() {
-        ("Unreachable", "st-offline")
+        match v.outage {
+            Outage::RateLimited { .. } => ("Rate limited", "st-offline"),
+            Outage::Unreachable => ("Unreachable", "st-offline"),
+        }
     } else {
         ("Healthy", "st-online")
     };
     StatusView {
         label,
         class,
-        unreachable_since: v.unreachable_since_ms.map(|ms| fmt.datetime(ms)),
+        outage: v.unreachable_since_ms.map(|ms| {
+            let since = fmt.datetime(ms);
+            match v.outage {
+                Outage::RateLimited { retry_after_s } => format!(
+                    "Telegram Bot API is rate limiting the bot since {since} (asked to retry after {retry_after_s} s)"
+                ),
+                Outage::Unreachable => format!("unreachable since {since}"),
+            }
+        }),
         last_success: v
             .last_success_ms
             .map_or_else(|| "never".to_owned(), |ms| fmt.datetime(ms)),
@@ -913,7 +925,7 @@ pub async fn retry_queue(
         return unavailable(&session);
     };
     let notice = match notifier.retry_now().await {
-        Ok(outcome) => format!("Retried the queue: {outcome}."),
+        Ok(()) => "Retried the queue.".to_owned(),
         Err(e) => {
             tracing::error!(error = %e, "queue retry failed");
             "Retrying failed; see the log.".to_owned()
