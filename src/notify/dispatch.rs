@@ -94,7 +94,7 @@
 //!
 //! If both channels are failing, [`NotifyStatus::both_failing`] is `true`; the
 //! dashboard shows a prominent warning. A channel whose stored secrets cannot be
-//! decrypted (wrong `PINGWIN_ENCRYPTION_KEY`) counts as failing and carries a
+//! decrypted (wrong key file) counts as failing and carries a
 //! [`ChannelView::config_error`].
 //!
 //! # Best effort vs. must succeed
@@ -270,7 +270,8 @@ pub struct ChannelView {
     /// All required fields are filled in.
     pub configured: bool,
     /// Set when the stored settings cannot be read, typically because
-    /// `PINGWIN_ENCRYPTION_KEY` differs from the key the secrets were saved with.
+    /// the key file differs from the key the secrets were saved with (`serve` refuses to
+    /// start in that case, so this is a backstop for other callers).
     /// Never contains a secret.
     pub config_error: Option<String>,
     /// `Some` = "unreachable since <time>"; `None` = healthy.
@@ -642,7 +643,7 @@ impl Notifier {
 
     /// What is wrong with the stored channel settings (empty = nothing). Logs a
     /// warning for each problem. Called when the background task starts, so a wrong
-    /// `PINGWIN_ENCRYPTION_KEY` is visible in the log right after startup.
+    /// key is visible in the log right after startup.
     pub async fn check_settings(&self) -> Vec<String> {
         let mut problems = Vec::new();
         if let Err(e) = self.telegram_config().await {
@@ -654,7 +655,7 @@ impl Notifier {
         for problem in &problems {
             tracing::warn!(
                 "{problem}; notifications cannot be sent until the right \
-                 PINGWIN_ENCRYPTION_KEY is set or the secrets are entered again"
+                 key file is restored or the secrets are reset and entered again"
             );
         }
         problems

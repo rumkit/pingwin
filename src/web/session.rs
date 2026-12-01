@@ -4,7 +4,7 @@
 //!
 //! The server keeps no list of sessions. Instead the cookie itself carries the
 //! facts (here: the expiry time and a CSRF token) plus a *tag*: an HMAC-SHA256
-//! of those facts, computed with the secret `PINGWIN_SESSION_SECRET`. The cookie
+//! of those facts, computed with the session secret stored in the database. The cookie
 //! value is `<payload>.<tag>`, both base64url.
 //!
 //! The browser can read and resend the cookie but cannot change the payload

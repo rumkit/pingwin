@@ -13,7 +13,7 @@ The full spec is in `SOW.md` at the repo root. It is **local only** (gitignored)
 - No `Claude-Session:` links in commits or PRs.
 - No `unwrap()`/`expect()` outside tests and startup validation. `anyhow` at the edges (main, subcommands), `thiserror` for module errors.
 - No dependencies that pull in OpenSSL or need a C library at runtime. TLS is rustls only, root CAs from `webpki-roots`.
-- Secrets (password hash, session secret, encryption key, bot token, SMTP password) are never logged and never rendered in HTML. Wrap them in the `Secret` newtype.
+- Secrets (dashboard password, session signing key, encryption key, bot token, SMTP password, proxy URL) are never logged and never rendered in HTML. Wrap them in the `Secret` newtype.
 - The owner is learning Rust and reads the code: prefer small, readable modules over clever abstractions, and add short doc comments for non-obvious decisions (async, sockets, state machine, storage).
 - Record any deviation from `SOW.md` in README "Design decisions" (and update `SOW.md` locally).
 
@@ -39,6 +39,15 @@ Modules (SOW §6): `config`, `probe`, `state`, `scheduler`, `notify`, `store`, `
 
 - `state` is a pure, clock-injected state machine: no I/O, time passed in. It is unit-tested against every row of SOW §4.3.
 - `store` is the only module that touches the database.
+
+## Configuration and secrets
+Goal: a minimal compose file needs only `PINGWIN_PASSWORD`. Everything else has a working default.
+
+- `PINGWIN_PASSWORD` is plain text, hashed (argon2) in memory at startup. No hash in env, no `hash-password` subcommand.
+- The session signing key is generated on first start and stored in the database.
+- `PINGWIN_ALLOW_HTTP` (default `false`): `true` drops the cookie `Secure` flag for plain HTTP without a TLS proxy.
+- Stored secrets are encrypted with a key from `PINGWIN_KEY_FILE` (default `<data_dir>/encryption.key`; the compose example uses a separate `/keys` volume so DB backups don't carry the key). Generated on first start only if the DB holds no encrypted secrets.
+- If stored secrets don't decrypt with the key, **refuse to start** and name both fixes: restore the key file, or `pingwin reset-secrets`. That command deletes only the encrypted values, needs no valid key, and is a CLI command on purpose (an env flag would linger and fire again).
 
 ## Storage (redb)
 Storage is **redb 5** with **redb-derive**. The original SOW said SQLite; it was replaced by redb because access patterns are simple (key ranges, no joins). Turso was rejected: it always compiles C and is still beta.

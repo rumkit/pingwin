@@ -17,6 +17,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
+use crate::config::Secret;
+
 use super::rate_limit::Refused;
 use super::session::{self, LOGIN_COOKIE, SESSION_COOKIE};
 use super::{SharedState, csrf, pages};
@@ -146,6 +148,18 @@ pub struct LoginForm {
 /// the client never retries a moment too early).
 fn retry_after_secs(wait: Duration) -> u64 {
     (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
+/// Hash the dashboard password once at startup (argon2id, default parameters, random
+/// salt). The hash only lives in memory: it is never stored or logged, and the plain
+/// password is dropped by the caller right after. Blocking and CPU heavy, so call it
+/// from `spawn_blocking`.
+pub fn hash_password(password: &str) -> anyhow::Result<Secret<String>> {
+    use argon2::password_hash::PasswordHasher;
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("hashing the password failed: {e}"))?;
+    Ok(Secret::new(hash.to_string()))
 }
 
 /// Check a password against the stored argon2 PHC hash. The parameters (cost,
@@ -297,5 +311,15 @@ mod tests {
         assert_eq!(retry_after_secs(Duration::from_secs(50)), 50);
         assert_eq!(retry_after_secs(Duration::from_millis(1)), 1);
         assert_eq!(retry_after_secs(Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn startup_hash_verifies_and_is_argon2id() {
+        let h = hash_password("hunter42").unwrap();
+        assert!(h.expose().starts_with("$argon2id$"));
+        assert!(verify_password(h.expose(), "hunter42"));
+        assert!(!verify_password(h.expose(), "wrong"));
+        // Two hashes of the same password differ (random salt).
+        assert_ne!(h.expose(), hash_password("hunter42").unwrap().expose());
     }
 }

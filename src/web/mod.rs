@@ -48,6 +48,7 @@ use crate::config::{Config, Secret};
 use crate::notify::Notifier;
 use crate::scheduler::SchedulerHandle;
 use crate::store::Store;
+pub use auth::hash_password;
 use rate_limit::LoginLimiter;
 
 /// Everything the request handlers share, behind an `Arc` (see [`SharedState`]).
@@ -122,9 +123,18 @@ impl std::fmt::Debug for Clock {
 
 pub type SharedState = Arc<AppState>;
 
+/// The two secrets the login flow needs, both produced at startup (see `main`):
+/// the argon2 hash of `PINGWIN_PASSWORD` and the session signing key from the database.
+#[derive(Clone)]
+pub struct AuthSecrets {
+    pub password_hash: Secret<String>,
+    pub session_secret: Secret<String>,
+}
+
 impl AppState {
     pub fn new(
         config: &Config,
+        auth: AuthSecrets,
         store: Store,
         scheduler: Option<SchedulerHandle>,
         notifier: Option<Notifier>,
@@ -133,9 +143,10 @@ impl AppState {
             store,
             scheduler,
             notifier,
-            password_hash: config.password_hash.clone(),
-            session_secret: config.session_secret.clone(),
-            cookie_secure: config.cookie_secure,
+            password_hash: auth.password_hash,
+            session_secret: auth.session_secret,
+            // `PINGWIN_ALLOW_HTTP=true` drops the `Secure` flag.
+            cookie_secure: !config.allow_http,
             session_lifetime: Duration::from_secs(u64::from(config.session_days) * 24 * 60 * 60),
             login_limiter: LoginLimiter::new(),
             argon2_slots: Arc::new(Semaphore::new(ARGON2_SLOTS)),
@@ -229,6 +240,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
 /// allowed to finish ("graceful shutdown").
 pub async fn serve(
     config: &Config,
+    auth: AuthSecrets,
     store: Store,
     scheduler: SchedulerHandle,
     notifier: Notifier,
@@ -237,6 +249,7 @@ pub async fn serve(
     let listen = config.listen;
     let state = Arc::new(AppState::new(
         config,
+        auth,
         store,
         Some(scheduler),
         Some(notifier),

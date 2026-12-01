@@ -448,6 +448,41 @@ async fn put_secret(
     Ok(())
 }
 
+/// The settings that hold encrypted values. Everything that must know "does the
+/// database hold secrets?" (key file handling, `reset-secrets`) goes through this list,
+/// so a new encrypted setting only has to be added here.
+pub const ENCRYPTED_KEYS: [&str; 3] = [
+    keys::TELEGRAM_TOKEN,
+    keys::TELEGRAM_PROXY,
+    keys::SMTP_PASSWORD,
+];
+
+/// Every encrypted value that is actually stored (empty = "not set" is skipped), as
+/// `(settings key, stored text)`. Nothing is decrypted here.
+pub async fn stored_secrets(store: &Store) -> Result<Vec<(&'static str, String)>, StoreError> {
+    let mut found = Vec::new();
+    for name in ENCRYPTED_KEYS {
+        if let Some(stored) = store.get_setting(name).await?
+            && !stored.is_empty()
+        {
+            found.push((name, stored));
+        }
+    }
+    Ok(found)
+}
+
+/// Delete the encrypted values and nothing else (chat id, SMTP host, enabled flags
+/// stay). Returns the settings keys that were cleared. Needs no key: it never decrypts.
+pub async fn clear_secrets(store: &Store) -> Result<Vec<&'static str>, StoreError> {
+    let mut cleared = Vec::new();
+    for (name, _) in stored_secrets(store).await? {
+        // Empty text is how "not set" is stored (see `put_secret`).
+        store.set_setting(name, "").await?;
+        cleared.push(name);
+    }
+    Ok(cleared)
+}
+
 pub async fn load_telegram(
     store: &Store,
     enc_key: &Secret<[u8; 32]>,
@@ -721,7 +756,7 @@ mod tests {
 
         // Wrong key: a clear error, not garbage.
         let err = load_telegram(&store, &key(2)).await.unwrap_err();
-        assert!(err.to_string().contains("PINGWIN_ENCRYPTION_KEY"), "{err}");
+        assert!(err.to_string().contains("encryption key"), "{err}");
 
         let smtp = SmtpConfig {
             enabled: true,

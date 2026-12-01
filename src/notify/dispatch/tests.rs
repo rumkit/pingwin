@@ -560,13 +560,13 @@ async fn wrong_encryption_key_does_not_lose_the_alert() {
     assert_eq!(rows.len(), 1, "the message is still queued");
     assert!(rows[0].1.is_open());
     let error = rows[0].1.last_error.clone().unwrap();
-    assert!(error.contains("PINGWIN_ENCRYPTION_KEY"), "{error}");
+    assert!(error.contains("encryption key"), "{error}");
 
     // The dashboard sees the problem instead of a silently "healthy" channel.
     let status = other.status().await.unwrap();
     for view in [&status.telegram, &status.email] {
         let e = view.config_error.as_deref().expect("config error is shown");
-        assert!(e.contains("PINGWIN_ENCRYPTION_KEY"), "{e}");
+        assert!(e.contains("encryption key"), "{e}");
         assert!(view.is_failing());
     }
     assert!(status.both_failing);
