@@ -145,7 +145,8 @@ CSRF"); a missing or wrong token gives 403 and changes nothing.
   delay and retry count (empty means the global setting). Each field is checked on
   the server; a bad value re-renders the form (status 422) with a message next to
   the field and keeps what was typed. Saving tells the scheduler, so a new target
-  is checked within seconds and an edit applies without a restart. Adds, edits and
+  is checked within seconds and an edit applies without a restart; an edit of the
+  host or of a service also triggers a check within seconds, even on a long interval. Adds, edits and
   deletes are logged as "target changes" events.
 - **Delete** (`/targets/{id}/delete`): a confirmation page first; the POST from
   there deletes the target **and its history** (subjects, checks, probe results).

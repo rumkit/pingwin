@@ -426,6 +426,8 @@ struct Loop {
     /// The interval of every enabled target. Also the set of targets that are
     /// scheduled at all: a disabled or deleted target is not in here.
     intervals: HashMap<u32, Duration>,
+    /// What each scheduled target probes, to notice an edit that changes it.
+    probe_cfgs: HashMap<u32, ProbeCfg>,
     /// Targets with a check task running.
     in_flight: HashSet<u32>,
     /// A re-check came due while a manual check of the target was still running,
@@ -495,6 +497,21 @@ fn cap_ahead(ahead_ms: i64, max_ahead: Duration) -> (Duration, bool) {
     }
 }
 
+/// The fields of a target that decide what a check probes. A change in any of
+/// them (not the name, interval or retry settings) triggers a check soon.
+type ProbeCfg = (String, Option<u16>, Option<u16>, Option<String>, bool);
+
+fn probe_cfg(target: &Target) -> ProbeCfg {
+    let r = &target.row;
+    (
+        r.host.clone(),
+        r.ssh_port,
+        r.https_port,
+        r.https_sni.clone(),
+        r.https_get,
+    )
+}
+
 impl Loop {
     fn new(deps: Deps, next_tx: watch::Sender<NextRunMap>) -> Self {
         Self {
@@ -507,6 +524,7 @@ impl Loop {
             rng: deps.rng,
             queue: NextRuns::default(),
             intervals: HashMap::new(),
+            probe_cfgs: HashMap::new(),
             in_flight: HashSet::new(),
             retry_due_while_busy: HashSet::new(),
             tasks: JoinSet::new(),
@@ -648,6 +666,7 @@ impl Loop {
             }
             let interval = interval_secs(target.row.interval_secs);
             self.intervals.insert(target.id, interval);
+            self.probe_cfgs.insert(target.id, probe_cfg(&target));
 
             let any_degraded = store
                 .subjects(target.id)
@@ -979,16 +998,29 @@ impl Loop {
         let Some(target) = target.filter(|t| t.row.enabled) else {
             // Deleted or disabled: not scheduled.
             self.intervals.remove(&id);
+            self.probe_cfgs.remove(&id);
             self.queue.remove(id);
             return;
         };
         let interval = interval_secs(target.row.interval_secs);
         let old = self.intervals.insert(id, interval);
+        let probes_changed = self
+            .probe_cfgs
+            .insert(id, probe_cfg(&target))
+            .is_some_and(|before| before != probe_cfg(&target));
+        let regular_pending = matches!(self.queue.get(id), Some(slot) if !slot.retry);
         match old {
             // New (or re-enabled) target: first check within seconds.
             None => self
                 .queue
                 .set(id, Instant::now() + FIRST_CHECK_DELAY, false),
+            // The host or a service changed: the old result says nothing about the
+            // new setup, so check soon instead of waiting out a long interval. A
+            // pending re-check already runs the full probe, so it is left alone.
+            Some(_) if probes_changed && regular_pending => {
+                self.queue
+                    .set(id, Instant::now() + FIRST_CHECK_DELAY, false)
+            }
             // Interval edited: recompute from the last check, unless a re-check is
             // pending (that has priority and does not depend on the interval).
             Some(old) if old != interval => {

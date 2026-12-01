@@ -598,6 +598,39 @@ async fn editing_the_interval_recomputes_the_schedule() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn editing_what_is_probed_triggers_a_check_soon_but_a_rename_does_not() {
+    let h = harness().await;
+    let mut row = target_row("web", "10.0.0.1", 24 * 3600);
+    let id = h.add(row.clone()).await;
+    sleep(secs(4)).await;
+    assert_eq!(h.probes.calls().len(), 1);
+
+    // Only the name changes: nothing runs.
+    row.name = "web2".into();
+    h.store.update_target(id, row.clone()).await.unwrap();
+    h.handle.target_changed(id).await;
+    sleep(secs(60)).await;
+    assert_eq!(h.probes.calls().len(), 1);
+
+    // A new host: a check within FIRST_CHECK_DELAY, against the new host.
+    row.host = "10.0.0.2".into();
+    h.store.update_target(id, row.clone()).await.unwrap();
+    h.handle.target_changed(id).await;
+    sleep(FIRST_CHECK_DELAY + secs(1)).await;
+    let calls = h.probes.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].host, "10.0.0.2");
+
+    // Enabling a service does the same.
+    row.ssh_port = Some(22);
+    h.store.update_target(id, row).await.unwrap();
+    h.handle.target_changed(id).await;
+    sleep(FIRST_CHECK_DELAY + secs(1)).await;
+    assert_eq!(h.probes.calls().len(), 3);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn disabling_a_service_removes_its_subject() {
     let h = harness().await;
     let mut row = target_row("web", "10.0.0.1", 600);
