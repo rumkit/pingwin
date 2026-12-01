@@ -53,6 +53,10 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
 
 - If the host (ping) goes Offline, only the "HOST OFFLINE" message is sent, not
   separate service alerts.
+- Every **Telegram message starts with "🐧 "** (alerts, restored messages, delayed
+  queue messages, the heartbeat and test messages), and every **email subject** is
+  `🐧 [pingwin] <first line of the message>`, cut at 150 characters. The email body
+  has no prefix. The prefix counts towards Telegram's 4096-character limit.
 - "since" is the time of the first failed probe of the outage. Times are shown in
   the `display_tz` setting (default `UTC`); the date is added only when it differs
   from the message's own date.
@@ -168,14 +172,22 @@ needed). An empty username means no authentication.
   or `none`), username, password, from and to; an enabled checkbox per channel.
   Every field is validated on the server (port range, email format, proxy scheme,
   chat ID format) and a bad value re-renders the page (status 422) with the message
-  next to the field. A save takes effect at once, no restart.
+  next to the field. A save takes effect at once, no restart. The email **From** and
+  **To** fields take a plain address (`alerts@example.org`) or a name with an address
+  (`Name Surname <n.surname@example.com>`; quote a name with a comma:
+  `"Surname, Name" <n@example.com>`). **To** is a single recipient.
 - **Secrets are write-only.** The bot token, the proxy URL (it may contain
   `user:password@`) and the SMTP password are never put into the HTML, not even when
   the form is shown again after an error: the page only says `set` or `not set`
   (`set (with credentials)` for a proxy). A secret field left **empty keeps** the
-  stored value, a typed value **replaces** it, and the "Clear the stored ..."
-  checkbox **removes** it (a value and "clear" together is an error). They are stored
-  encrypted with the key file (see [Password, session key and encryption key](configuration.md#password-session-key-and-encryption-key)) and are never logged.
+  stored value and a typed value **replaces** it. A **Clear** button next to the
+  "Currently: set" line **removes** one secret (after a browser confirmation) and
+  nothing else: it is its own request (`POST /notifications/{channel}/clear/{field}`
+  with `telegram`/`bot_token`, `telegram`/`proxy_url` or `smtp`/`password`), so
+  unsaved edits in the form are kept. The button only shows while the secret is
+  set. The button has its own small form, so Enter in a field never presses it. If
+  the channel is enabled, the confirmation warns that alerts will fail until a new
+  value is saved. They are stored encrypted with the key file (see [Password, session key and encryption key](configuration.md#password-session-key-and-encryption-key)) and are never logged.
 - **Send test** posts the values currently in the form, saved or not (an empty secret
   field falls back to the stored secret), straight to that channel. It bypasses
   failover and the queue and is logged as a "test message" event. The result appears

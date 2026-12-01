@@ -10,7 +10,7 @@
 </div>
 {% endif %}
 {% if let Some(f) = flash %}<p class="banner ok" role="status">{{ f }}</p>{% endif %}
-<p class="muted small">Telegram is the primary channel; email is the backup when Telegram fails. Secrets (bot token, proxy URL, SMTP password) are stored encrypted and are never shown again: leave a field empty to keep the stored value.</p>
+<p class="muted small">Telegram is the primary channel; email is the backup when Telegram fails. Secrets (bot token, proxy URL, SMTP password) are stored encrypted and are never shown again: leave a field empty to keep the stored value, or use its Clear button to remove it.</p>
 
 <section class="card" id="telegram">
   <h2>Telegram</h2>
@@ -27,11 +27,13 @@
 
   <form method="post" action="/notifications/telegram" class="form">
     <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
+    {# First submit button of the form, so Enter saves (not "Detect chat ID"). #}
+    <button type="submit" class="visually-hidden" tabindex="-1" aria-hidden="true">Save Telegram settings</button>
     <label class="check"><input type="checkbox" name="enabled" value="on"{% if tg.enabled %} checked{% endif %}> Enabled</label>
 
-    <label for="tg-token">Bot token (currently: {{ tg.token_state }})</label>
-    <input id="tg-token" name="bot_token" type="password" autocomplete="off" placeholder="{% if tg.token_state == "set" %}leave empty to keep the stored token{% else %}123456789:ABC...{% endif %}">
-    <label class="check"><input type="checkbox" name="clear_bot_token" value="on"> Clear the stored token</label>
+    <label for="tg-token">Bot token</label>
+    {% let sc = tg.token %}{% include "notify_secret.html" %}
+    <input id="tg-token" name="bot_token" type="password" autocomplete="off" placeholder="{% if tg.token.is_set %}leave empty to keep the stored token{% else %}123456789:ABC...{% endif %}">
     <p class="hint">From @BotFather.</p>
     {% if let Some(e) = tg.error("bot_token") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
 
@@ -44,9 +46,9 @@
     </div>
     <div id="tg-chats" aria-live="polite">{% if let Some(c) = tg_chats %}{% include "notify_chats.html" %}{% endif %}</div>
 
-    <label for="tg-proxy">Proxy URL, optional (currently: {{ tg.proxy_state }})</label>
+    <label for="tg-proxy">Proxy URL, optional</label>
+    {% let sc = tg.proxy %}{% include "notify_secret.html" %}
     <input id="tg-proxy" name="proxy_url" type="password" autocomplete="off" placeholder="socks5h://host:1080" spellcheck="false">
-    <label class="check"><input type="checkbox" name="clear_proxy_url" value="on"> Clear the stored proxy</label>
     <p class="hint">Schemes: socks5, socks5h, http, https. Empty and nothing stored means a direct connection (environment proxy variables are ignored).</p>
     {% if let Some(e) = tg.error("proxy_url") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
 
@@ -57,6 +59,9 @@
     <p class="hint">"Send test" uses the values in this form, saved or not.</p>
     <div id="tg-result" aria-live="polite">{% if let Some(r) = tg_result %}{% include "notify_result.html" %}{% endif %}</div>
   </form>
+  {# Clear has its own forms, outside the settings form: Enter in a field must never press it. #}
+  {% let sc = tg.token %}{% include "notify_clear_form.html" %}
+  {% let sc = tg.proxy %}{% include "notify_clear_form.html" %}
 </section>
 
 <section class="card" id="email">
@@ -97,17 +102,19 @@
     <input id="smtp-user" name="username" type="text" value="{{ smtp.username }}" autocomplete="off" autocapitalize="none" spellcheck="false">
     <p class="hint">Empty means no authentication.</p>
 
-    <label for="smtp-pass">Password (currently: {{ smtp.password_state }})</label>
-    <input id="smtp-pass" name="password" type="password" autocomplete="new-password" placeholder="{% if smtp.password_state == "set" %}leave empty to keep the stored password{% endif %}">
-    <label class="check"><input type="checkbox" name="clear_password" value="on"> Clear the stored password</label>
+    <label for="smtp-pass">Password</label>
+    {% let sc = smtp.password %}{% include "notify_secret.html" %}
+    <input id="smtp-pass" name="password" type="password" autocomplete="new-password" placeholder="{% if smtp.password.is_set %}leave empty to keep the stored password{% endif %}">
     {% if let Some(e) = smtp.error("password") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
 
     <label for="smtp-from">From</label>
     <input id="smtp-from" name="from" type="text" value="{{ smtp.from }}" autocapitalize="none" spellcheck="false">
+    <p class="hint">An address (<code>alerts@example.org</code>) or <code>Name &lt;alerts@example.org&gt;</code>.</p>
     {% if let Some(e) = smtp.error("from") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
 
     <label for="smtp-to">To</label>
     <input id="smtp-to" name="to" type="text" value="{{ smtp.to }}" autocapitalize="none" spellcheck="false">
+    <p class="hint">One recipient, same format as From.</p>
     {% if let Some(e) = smtp.error("to") %}<p class="error field-error" role="alert">{{ e }}</p>{% endif %}
 
     <div class="actions">
@@ -124,6 +131,7 @@
     </div>
     <div id="failover-result" aria-live="polite">{% if let Some(r) = failover_result %}{% include "notify_result.html" %}{% endif %}</div>
   </form>
+  {% let sc = smtp.password %}{% include "notify_clear_form.html" %}
 </section>
 
 {{ queue_html|safe }}

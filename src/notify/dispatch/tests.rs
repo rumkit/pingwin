@@ -131,7 +131,17 @@ impl Fx {
 
     /// Texts of the `sendMessage` requests the mock server received since the last
     /// `tg_up` / `tg_down`.
+    /// Telegram message texts as the bot API received them, penguin prefix removed
+    /// (see `tg_raw_texts` and `every_message_carries_the_penguin_prefix`).
     async fn tg_texts(&self) -> Vec<String> {
+        self.tg_raw_texts()
+            .await
+            .into_iter()
+            .map(|t| t.strip_prefix(PREFIX).unwrap_or(&t).to_owned())
+            .collect()
+    }
+
+    async fn tg_raw_texts(&self) -> Vec<String> {
         self.tg
             .received_requests()
             .await
@@ -521,6 +531,67 @@ async fn test_messages_bypass_failover_and_queue() {
         .filter(|(k, _)| *k == EventKind::TestMessage)
         .count();
     assert_eq!(tests, 4);
+}
+
+/// The decoded `Subject:` of a received mail (non-ASCII subjects are sent as
+/// RFC 2047 base64 "encoded words", possibly folded over several lines).
+fn mail_subject(mail: &str) -> String {
+    use base64::prelude::*;
+    let mut subject = String::new();
+    let mut in_subject = false;
+    for line in mail.lines() {
+        if let Some(rest) = line.strip_prefix("Subject:") {
+            in_subject = true;
+            subject.push_str(rest.trim());
+        } else if in_subject && line.starts_with(char::is_whitespace) {
+            subject.push(' ');
+            subject.push_str(line.trim());
+        } else {
+            in_subject = false;
+        }
+    }
+    subject
+        .split(' ')
+        .map(|word| {
+            word.strip_prefix("=?utf-8?b?")
+                .and_then(|w| w.strip_suffix("?="))
+                .and_then(|b| BASE64_STANDARD.decode(b).ok())
+                .map_or_else(
+                    || format!("{word} "),
+                    |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn every_message_carries_the_penguin_prefix() {
+    let fx = fixture(true, true).await;
+    // Telegram: a test message and an alert, both through the one send path.
+    let outcome = fx
+        .notifier
+        .send_test(TestChannel::Telegram(tg_config(true)))
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    let raw = fx.tg_raw_texts().await;
+    assert_eq!(raw.len(), 2);
+    assert!(raw.iter().all(|t| t.starts_with("🐧 ")), "{raw:?}");
+    // The limit still holds with the prefix.
+    assert!(raw.iter().all(|t| t.chars().count() <= 4096));
+
+    // Email: only the subject gets the prefix.
+    let outcome = fx.notifier.test_failover(None).await;
+    assert!(outcome.ok, "{outcome:?}");
+    let mails = fx.smtp.messages();
+    let subject = mail_subject(&mails[0]);
+    // (Whitespace between encoded words is not significant, so only the order is checked.)
+    assert!(
+        subject.starts_with('🐧') && subject[4..].trim_start().starts_with("[pingwin]"),
+        "{subject}"
+    );
 }
 
 #[tokio::test]

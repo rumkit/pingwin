@@ -174,6 +174,9 @@ async fn saving_needs_the_csrf_token() {
         "/notifications/telegram/chats",
         "/notifications/smtp/test",
         "/notifications/smtp/failover-test",
+        "/notifications/telegram/clear/bot_token",
+        "/notifications/telegram/clear/proxy_url",
+        "/notifications/smtp/clear/password",
         "/notifications/queue/retry",
         "/notifications/queue/1/discard",
     ] {
@@ -209,13 +212,13 @@ async fn telegram_settings_are_saved_encrypted_and_never_rendered() {
 
     let html = fx.text(fx.get("/notifications?saved=telegram").await).await;
     assert!(html.contains("Telegram settings saved"));
-    assert!(html.contains("Bot token (currently: set)"), "{html}");
-    assert!(html.contains("(currently: set (with credentials))"));
+    assert!(html.contains("Currently: set</span>"), "{html}");
+    assert!(html.contains("Currently: set (with credentials)"));
     assert!(html.contains("value=\"42\""));
 }
 
 #[tokio::test]
-async fn an_empty_secret_field_keeps_the_stored_value_and_clear_removes_it() {
+async fn an_empty_secret_field_keeps_the_stored_value_and_a_typed_one_replaces_it() {
     let fx = fixture().await;
     fx.save_telegram_ok().await;
 
@@ -232,7 +235,7 @@ async fn an_empty_secret_field_keeps_the_stored_value_and_clear_removes_it() {
     assert_eq!(saved.proxy_url.as_deref(), Some(PROXY));
     assert_eq!(saved.chat_id, "43");
 
-    // A typed value replaces the token; "clear" removes the proxy.
+    // A typed value replaces the token; the proxy stays.
     let resp = fx
         .post(
             "/notifications/telegram",
@@ -240,31 +243,150 @@ async fn an_empty_secret_field_keeps_the_stored_value_and_clear_removes_it() {
                 ("enabled", "on"),
                 ("chat_id", "43"),
                 ("bot_token", TYPED_TOKEN),
-                ("clear_proxy_url", "on"),
             ],
         )
         .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let saved = load_telegram(&fx.h.store, &key()).await.unwrap();
     assert_eq!(saved.bot_token.unwrap().expose(), TYPED_TOKEN);
-    assert_eq!(saved.proxy_url, None);
-    let html = fx.text(fx.get("/notifications").await).await;
-    assert!(html.contains("Proxy URL, optional (currently: not set)"));
+    assert_eq!(saved.proxy_url.as_deref(), Some(PROXY));
+}
 
-    // Clearing the token while the channel is disabled is allowed.
+#[tokio::test]
+async fn each_clear_button_removes_only_its_own_secret() {
+    let fx = fixture().await;
+    fx.save_telegram_ok().await;
+    fx.save_smtp_ok().await;
+
+    // Telegram bot token: htmx gets just the fragment.
     let resp = fx
-        .post(
-            "/notifications/telegram",
-            &[("chat_id", "43"), ("clear_bot_token", "on")],
+        .htmx(
+            "/notifications/telegram/clear/bot_token",
+            &[("chat_id", "99")],
         )
         .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = fx.text(resp).await;
+    assert!(html.contains("id=\"tg-token-state\""), "{html}");
+    assert!(html.contains("Currently: not set"), "{html}");
+    assert!(!html.contains("<html") && !html.contains("<form") && !html.contains("Clear"));
+    let tg = load_telegram(&fx.h.store, &key()).await.unwrap();
+    assert!(tg.bot_token.is_none());
+    assert_eq!(tg.proxy_url.as_deref(), Some(PROXY));
+    // Non-secret settings (and the unsaved "chat_id" of the request) are untouched.
+    assert!(tg.enabled);
+    assert_eq!(tg.chat_id, "42");
+    assert_eq!(
+        load_smtp(&fx.h.store, &key())
+            .await
+            .unwrap()
+            .password
+            .unwrap()
+            .expose(),
+        SMTP_PASSWORD
+    );
+
+    // Proxy URL.
+    let resp = fx
+        .htmx("/notifications/telegram/clear/proxy_url", &[])
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(fx.text(resp).await.contains("id=\"tg-proxy-state\""));
+    let tg = load_telegram(&fx.h.store, &key()).await.unwrap();
+    assert!(tg.proxy_url.is_none());
+    assert_eq!(tg.chat_id, "42");
+    assert!(
+        load_smtp(&fx.h.store, &key())
+            .await
+            .unwrap()
+            .password
+            .is_some()
+    );
+
+    // SMTP password only.
+    let resp = fx.htmx("/notifications/smtp/clear/password", &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(fx.text(resp).await.contains("id=\"smtp-pass-state\""));
+    let smtp = load_smtp(&fx.h.store, &key()).await.unwrap();
+    assert!(smtp.password.is_none());
+    assert_eq!(smtp.host, "127.0.0.1");
+    assert_eq!(smtp.username, "owner");
+    assert_eq!(smtp.from, "pingwin@example.org");
+
+    // Nothing is set now: the page has no Clear buttons.
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(!html.contains("/clear/"), "{html}");
+    assert!(!html.contains("clear_bot_token"));
+}
+
+#[tokio::test]
+async fn clear_buttons_show_only_for_stored_secrets_and_confirm() {
+    let fx = fixture().await;
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(!html.contains("/clear/"));
+    fx.save_telegram_ok().await;
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(html.contains("hx-post=\"/notifications/telegram/clear/bot_token\""));
+    // Telegram was saved enabled, so the confirm text warns about the failing alerts.
+    assert!(
+        html.contains(
+            "hx-confirm=\"Clear the stored bot token? Telegram is enabled: alerts by Telegram will fail until a new token is saved.\""
+        ),
+        "{html}"
+    );
+    // The proxy is optional: plain question.
+    assert!(html.contains("hx-confirm=\"Clear the stored proxy URL?\""));
+    assert!(html.contains("hx-target=\"#tg-token-state\""));
+    assert!(html.contains("hx-post=\"/notifications/telegram/clear/proxy_url\""));
+    assert!(!html.contains("/notifications/smtp/clear/password"));
+}
+
+#[tokio::test]
+async fn clearing_without_javascript_redirects_with_a_flash() {
+    let fx = fixture().await;
+    fx.save_telegram_ok().await;
+    let resp = fx
+        .post("/notifications/telegram/clear/bot_token", &[])
+        .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let to = location(&resp);
+    assert!(to.starts_with("/notifications?saved="), "{to}");
+    let html = fx.text(fx.get(&to).await).await;
+    assert!(html.contains("Stored bot token cleared"), "{html}");
     assert!(
         load_telegram(&fx.h.store, &key())
             .await
             .unwrap()
             .bot_token
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn clearing_an_unknown_field_is_a_404_and_changes_nothing() {
+    let fx = fixture().await;
+    fx.save_telegram_ok().await;
+    fx.save_smtp_ok().await;
+    for path in [
+        "/notifications/telegram/clear/password",
+        "/notifications/smtp/clear/bot_token",
+        "/notifications/telegram/clear/chat_id",
+        "/notifications/queue/clear/password",
+        "/notifications/telegram/clear/nope",
+    ] {
+        let resp = fx.post(path, &[]).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        let resp = fx.htmx(path, &[]).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let tg = load_telegram(&fx.h.store, &key()).await.unwrap();
+    assert!(tg.bot_token.is_some() && tg.proxy_url.is_some());
+    assert!(
+        load_smtp(&fx.h.store, &key())
+            .await
+            .unwrap()
+            .password
+            .is_some()
     );
 }
 
@@ -299,17 +421,6 @@ async fn invalid_telegram_input_rerenders_inline_and_saves_nothing() {
         .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(body_text(resp).await.contains("required"));
-
-    // A value and "clear" together.
-    let resp = fx
-        .post(
-            "/notifications/telegram",
-            &[("bot_token", TYPED_TOKEN), ("clear_bot_token", "on")],
-        )
-        .await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let html = fx.text(resp).await;
-    assert!(html.contains("not both"));
 }
 
 #[tokio::test]
@@ -372,12 +483,13 @@ async fn smtp_settings_are_saved_validated_and_the_password_stays_hidden() {
     let saved = load_smtp(&fx.h.store, &key()).await.unwrap();
     assert_eq!(saved.password.unwrap().expose(), SMTP_PASSWORD);
     let html = fx.text(fx.get("/notifications").await).await;
-    assert!(html.contains("Password (currently: set)"));
+    assert!(html.contains("Currently: set</span>"));
     assert!(html.contains("<option value=\"starttls\" selected>"));
 
-    // Clear.
-    keep.push(("clear_password", "on"));
-    // A username without a password is refused.
+    // Clear the password (its own button), then a username without a password is
+    // refused when saving.
+    let resp = fx.post("/notifications/smtp/clear/password", &[]).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let resp = fx.post("/notifications/smtp", &keep).await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(body_text(resp).await.contains("required when a username"));
@@ -832,19 +944,16 @@ async fn a_rejected_form_still_shows_what_is_stored() {
         .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let html = fx.text(resp).await;
-    assert!(html.contains("Bot token (currently: not set)"), "{html}");
+    assert!(html.contains("Currently: not set"), "{html}");
 
-    // And the other way round: stored secrets stay "set" after a rejected clear.
+    // And the other way round: a stored secret stays "set" after a rejected form.
     fx.save_telegram_ok().await;
     let resp = fx
-        .post(
-            "/notifications/telegram",
-            &[("chat_id", "bad"), ("clear_bot_token", "on")],
-        )
+        .post("/notifications/telegram", &[("chat_id", "bad")])
         .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let html = fx.text(resp).await;
-    assert!(html.contains("Bot token (currently: set)"), "{html}");
+    assert!(html.contains("Currently: set</span>"), "{html}");
 }
 
 #[tokio::test]
@@ -915,4 +1024,135 @@ async fn slow_buttons_disable_themselves_while_running() {
     let fx = fixture().await;
     let html = fx.text(fx.get("/notifications").await).await;
     assert_eq!(html.matches("hx-disabled-elt=\"this\"").count(), 4);
+}
+
+#[tokio::test]
+async fn email_addresses_may_have_a_display_name_and_round_trip_escaped() {
+    let fx = fixture().await;
+    let port = fx.smtp.port().to_string();
+    let mut fields = smtp_fields(&port, SMTP_PASSWORD);
+    fields.retain(|(k, _)| *k != "from" && *k != "to");
+    fields.push(("from", "Ping <win> <pingwin@example.org>"));
+    fields.push(("to", "\"Surname, Name\" <n@example.com>"));
+    // `Ping <win>` is not a valid name: rejected, and shown back escaped.
+    let resp = fx.post("/notifications/smtp", &fields).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = fx.text(resp).await;
+    assert!(html.contains("not a valid email address"), "{html}");
+    assert!(!html.contains("Ping <win>"), "unescaped value in HTML");
+
+    fields.retain(|(k, _)| *k != "from");
+    fields.push(("from", "Ping Win <pingwin@example.org>"));
+    let resp = fx.post("/notifications/smtp", &fields).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{}", location(&resp));
+    let saved = load_smtp(&fx.h.store, &key()).await.unwrap();
+    assert_eq!(saved.from, "Ping Win <pingwin@example.org>");
+    assert_eq!(saved.to, "\"Surname, Name\" <n@example.com>");
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(
+        html.contains("Ping Win &#60;pingwin@example.org&#62;"),
+        "{html}"
+    );
+    assert!(!html.contains("Ping Win <pingwin"));
+}
+
+#[tokio::test]
+async fn the_smtp_confirm_warns_only_while_the_channel_is_enabled() {
+    let fx = fixture().await;
+    fx.save_smtp_ok().await;
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(
+        html.contains(
+            "hx-confirm=\"Clear the stored SMTP password? Email is enabled: alerts by email will fail until a new password is saved.\""
+        ),
+        "{html}"
+    );
+    // Disable the channel (password stays stored): plain question.
+    let port = fx.smtp.port().to_string();
+    let mut fields = smtp_fields(&port, "");
+    fields.retain(|(k, _)| *k != "enabled");
+    let resp = fx.post("/notifications/smtp", &fields).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let html = fx.text(fx.get("/notifications").await).await;
+    assert!(
+        html.contains("hx-confirm=\"Clear the stored SMTP password?\""),
+        "{html}"
+    );
+}
+
+/// Enter in a settings field submits the form with its first submit button. Clear
+/// buttons belong to their own forms (`form="clear-..."`), so the first button that
+/// belongs to a settings form is always Save, and no Clear form is nested in one.
+#[tokio::test]
+async fn clear_buttons_never_belong_to_the_settings_forms() {
+    let fx = fixture().await;
+    fx.save_telegram_ok().await;
+    fx.save_smtp_ok().await;
+    let html = fx.text(fx.get("/notifications").await).await;
+    for action in ["/notifications/telegram", "/notifications/smtp"] {
+        let start = html
+            .find(&format!("<form method=\"post\" action=\"{action}\""))
+            .unwrap();
+        let form = &html[start..start + html[start..].find("</form>").unwrap()];
+        assert!(
+            !form.contains("/clear/"),
+            "a Clear form is nested in {action}"
+        );
+        let first = form
+            .split("<button")
+            .skip(1)
+            // Buttons with `form="clear-..."` belong to another form.
+            .find(|b| !b.split('>').next().unwrap().contains(" form=\""))
+            .unwrap();
+        // Enter submits with this button: it must be Save, posting to the save route
+        // (no `formaction`), not "Detect chat ID" or a test button.
+        assert!(
+            !first.split('>').next().unwrap().contains("formaction="),
+            "{action}: the first submit button has its own formaction: {first}"
+        );
+        assert!(
+            first.contains("Save"),
+            "{action}: first own button is {first}"
+        );
+    }
+    // Each Clear button points at its own, separate form.
+    for id in ["clear-tg-token", "clear-tg-proxy", "clear-smtp-pass"] {
+        assert!(
+            html.contains(&format!("<form id=\"{id}\" method=\"post\"")),
+            "{id}"
+        );
+        assert!(html.contains(&format!("form=\"{id}\"")), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn typed_secrets_posted_to_a_clear_route_are_never_echoed() {
+    let fx = fixture().await;
+    fx.save_telegram_ok().await;
+    // `fx.text` fails if any secret value appears in the body.
+    let resp = fx
+        .htmx(
+            "/notifications/telegram/clear/bot_token",
+            &[("bot_token", TYPED_TOKEN), ("proxy_url", PROXY)],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    fx.text(resp).await;
+    let resp = fx
+        .post(
+            "/notifications/telegram/clear/proxy_url",
+            &[("bot_token", TYPED_TOKEN)],
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(!location(&resp).contains("TYPED"));
+    fx.text(resp).await;
+    // The typed value was not saved either.
+    assert!(
+        load_telegram(&fx.h.store, &key())
+            .await
+            .unwrap()
+            .bot_token
+            .is_none()
+    );
 }
