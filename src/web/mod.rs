@@ -256,11 +256,19 @@ async fn health() -> &'static str {
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
+    // An SVG file (the favicon) carries its own `<style>` for light/dark colours,
+    // which the page policy would block. Standard policy for serving SVG files:
+    // nothing is allowed except that inline style.
+    let is_svg = h
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v == "image/svg+xml");
+    let csp = if is_svg {
+        "default-src 'none'; style-src 'unsafe-inline'"
+    } else {
+        "default-src 'self'; frame-ancestors 'none'; form-action 'self'"
+    };
     for (name, value) in [
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; frame-ancestors 'none'; form-action 'self'",
-        ),
+        (header::CONTENT_SECURITY_POLICY, csp),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::REFERRER_POLICY, "no-referrer"),

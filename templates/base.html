@@ -15,7 +15,7 @@
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="/"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><ellipse class="lg-o" cx="11" cy="29" rx="4" ry="1.7"/><ellipse class="lg-o" cx="21" cy="29" rx="4" ry="1.7"/><ellipse class="lg-b" cx="4.8" cy="19" rx="2.3" ry="6" transform="rotate(14 4.8 19)"/><ellipse class="lg-b" cx="27.2" cy="19" rx="2.3" ry="6" transform="rotate(-14 27.2 19)"/><ellipse class="lg-b" cx="16" cy="16.5" rx="11" ry="13.5"/><ellipse class="lg-w" cx="16" cy="20" rx="7" ry="8.5"/><circle class="lg-w" cx="12" cy="10.5" r="2.5"/><circle class="lg-w" cx="20" cy="10.5" r="2.5"/><circle class="lg-e" cx="12.4" cy="10.7" r="1.2"/><circle class="lg-e" cx="19.6" cy="10.7" r="1.2"/><path class="lg-o" d="M13 13.5h6L16 17.5z"/></svg><span>pingwin</span></a>
+    <a class="brand" href="/"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true">{% include "logo_shapes.html" %}</svg><span>pingwin</span></a>
     {% if layout.authed %}
     <nav>
       <a href="/"{% if layout.active == "overview" %} class="active" aria-current="page"{% endif %}>Overview</a>

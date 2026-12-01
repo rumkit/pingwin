@@ -996,6 +996,15 @@ async fn favicon_ico_is_public_and_a_png() {
     assert_eq!(header_str(&resp, "content-type"), "image/png");
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(bytes.starts_with(b"\x89PNG"));
+    // The SVG icon needs its own `<style>`, so it gets a narrower CSP than pages.
+    let svg = send(&h.app, get("/assets/logo.svg")).await;
+    assert_eq!(
+        header_str(&svg, "content-security-policy"),
+        "default-src 'none'; style-src 'unsafe-inline'"
+    );
+    assert_eq!(header_str(&svg, "x-content-type-options"), "nosniff");
+    let css = send(&h.app, get("/assets/pingwin.css")).await;
+    assert!(header_str(&css, "content-security-policy").starts_with("default-src 'self'"));
     // The login page links the SVG icon.
     let page = body_text(send(&h.app, get("/login")).await).await;
     assert!(page.contains(r#"href="/assets/logo.svg""#));

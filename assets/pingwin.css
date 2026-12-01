@@ -52,8 +52,6 @@ a { color: var(--accent); }
 .logo .lg-w { fill: var(--logo-belly); }
 .logo .lg-o { fill: #f5a623; }
 .logo .lg-e { fill: var(--logo-eye); }
-.logo .lg-bg { fill: var(--accent); }
-.logo .lg-n { fill: #14233a; }
 nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; flex: 1; }
 nav a { color: var(--muted); text-decoration: none; padding: 0.25rem 0; }
 nav a.active { color: var(--fg); border-bottom: 2px solid var(--accent); }
