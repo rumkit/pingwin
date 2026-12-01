@@ -56,7 +56,10 @@ Only the password is something you have to provide. The two keys are generated.
   with argon2id once at startup and only the hash is kept in memory. In a compose
   `.env` file `$` starts a variable, so a password containing `$` must be
   single-quoted (`PINGWIN_PASSWORD='pa$word'` is taken literally) or have each `$`
-  written as `$$`. With `docker run --env-file` nothing is interpolated.
+  written as `$$`. With `docker run --env-file` nothing is interpolated. The password
+  stays visible in the container environment (`docker inspect`,
+  `/proc/<pid>/environ`), just as the old hash was; whoever can read that can
+  administer the host anyway.
 - **Session key.** Generated (32 random bytes) on the first start and stored in the
   database (settings key `session_secret`); later starts reuse it, so logins survive
   restarts. It is never shown or logged.
@@ -68,14 +71,17 @@ Only the password is something you have to provide. The two keys are generated.
   hand. It is created with owner-only permissions (0600) on first start, and
   **back it up**: without it the stored secrets cannot be read.
 
-What `serve` (and the commands that read or save secrets, `notify-config` and
-`notify-test`) does with the key file:
+What `serve` does with the key file (`notify-config` and `notify-test` apply the
+same checks but **never create a key**: with a missing file they fail with "the
+encryption key file ... does not exist; start `pingwin serve` once". Run them with the
+same volumes and `PINGWIN_KEY_FILE` as `serve`, e.g. `docker compose run --rm pingwin
+notify-config ...`):
 
 | Key file | Encrypted values in the database | Result |
 |---|---|---|
 | exists | none, or all decrypt | used |
 | exists | some do not decrypt (different key) | **refuses to start** |
-| missing | none | a new key is generated and written, and logged (never the key) |
+| missing | none | a new key is generated and written (atomically, via a temporary file), and logged (never the key) |
 | missing | some | **refuses to start** |
 
 A refusal names the key file path and both ways out:
@@ -305,7 +311,10 @@ Only the password is something you have to provide. The two keys are generated.
   with argon2id once at startup and only the hash is kept in memory. In a compose
   `.env` file `$` starts a variable, so a password containing `$` must be
   single-quoted (`PINGWIN_PASSWORD='pa$word'` is taken literally) or have each `$`
-  written as `$$`. With `docker run --env-file` nothing is interpolated.
+  written as `$$`. With `docker run --env-file` nothing is interpolated. The password
+  stays visible in the container environment (`docker inspect`,
+  `/proc/<pid>/environ`), just as the old hash was; whoever can read that can
+  administer the host anyway.
 - **Session key.** Generated (32 random bytes) on the first start and stored in the
   database (settings key `session_secret`); later starts reuse it, so logins survive
   restarts. It is never shown or logged.
@@ -317,14 +326,17 @@ Only the password is something you have to provide. The two keys are generated.
   hand. It is created with owner-only permissions (0600) on first start, and
   **back it up**: without it the stored secrets cannot be read.
 
-What `serve` (and the commands that read or save secrets, `notify-config` and
-`notify-test`) does with the key file:
+What `serve` does with the key file (`notify-config` and `notify-test` apply the
+same checks but **never create a key**: with a missing file they fail with "the
+encryption key file ... does not exist; start `pingwin serve` once". Run them with the
+same volumes and `PINGWIN_KEY_FILE` as `serve`, e.g. `docker compose run --rm pingwin
+notify-config ...`):
 
 | Key file | Encrypted values in the database | Result |
 |---|---|---|
 | exists | none, or all decrypt | used |
 | exists | some do not decrypt (different key) | **refuses to start** |
-| missing | none | a new key is generated and written, and logged (never the key) |
+| missing | none | a new key is generated and written (atomically, via a temporary file), and logged (never the key) |
 | missing | some | **refuses to start** |
 
 A refusal names the key file path and both ways out:

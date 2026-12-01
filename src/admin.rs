@@ -142,7 +142,7 @@ pub async fn reset_secrets() -> anyhow::Result<()> {
             println!("  {name}");
         }
         println!(
-            "Other settings were kept. Start pingwin again (a new key file is created if              the old one is missing) and enter the secrets again."
+            "Other settings were kept. Start pingwin again (a new key file is created if the old one is missing) and enter the secrets again."
         );
     }
     Ok(())

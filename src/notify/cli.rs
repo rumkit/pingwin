@@ -351,12 +351,13 @@ fn iso(ms: i64) -> String {
 }
 
 /// Open the database in `PINGWIN_DATA_DIR` and get the encryption key from
-/// `PINGWIN_KEY_FILE`, with the same rules as `serve` (see `keyfile`): a missing key
-/// is created only while the database holds no encrypted secrets.
+/// `PINGWIN_KEY_FILE`, with the same checks as `serve` (see `keyfile`). Unlike `serve`
+/// it never creates a key: a missing file is an error, so a run without the right
+/// volumes cannot create a key in a throwaway container layer.
 async fn open() -> anyhow::Result<(Store, Secret<[u8; 32]>)> {
     let store = crate::admin::open_store(false).await?;
     let path = crate::config::key_file_from_lookup(|name| std::env::var(name).ok());
-    let key = crate::keyfile::load_or_create(&store, &path).await?;
+    let key = crate::keyfile::load_existing(&store, &path).await?;
     Ok((store, key))
 }
 

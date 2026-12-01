@@ -55,8 +55,17 @@ pub enum KeyError {
         .path.display()
     )]
     Mismatch { path: PathBuf },
-    #[error("the key file {} is not valid: {reason}", .path.display())]
+    #[error(
+        "the key file {} is not valid: {reason}. If the database holds no notification          secrets, deleting the file is safe and a new key is created at the next start",
+        .path.display()
+    )]
     Invalid { path: PathBuf, reason: String },
+    /// Only for commands that must not create keys (everything except `serve`).
+    #[error(
+        "the encryption key file {} does not exist; start `pingwin serve` once (with the          same volumes and PINGWIN_KEY_FILE) to create it",
+        .path.display()
+    )]
+    NotCreated { path: PathBuf },
     #[error("cannot access the key file {}: {source}", .path.display())]
     Io {
         path: PathBuf,
@@ -72,6 +81,22 @@ pub enum KeyError {
 /// Find the encryption key as described in the module docs, creating the key file if
 /// that is safe. Logs (never the key itself) when a new key was created.
 pub async fn load_or_create(store: &Store, path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
+    resolve(store, path, true).await
+}
+
+/// Like [`load_or_create`] but never creates a key: a missing file (with no secrets in
+/// the database) is [`KeyError::NotCreated`]. Used by the CLI commands, so a run
+/// without the right volumes cannot create a key in a throwaway container layer and
+/// encrypt secrets with it. Only `serve` creates keys.
+pub async fn load_existing(store: &Store, path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
+    resolve(store, path, false).await
+}
+
+async fn resolve(
+    store: &Store,
+    path: &Path,
+    may_create: bool,
+) -> Result<Secret<[u8; 32]>, KeyError> {
     let stored = stored_secrets(store).await?;
     let owned = path.to_owned();
     let existing = tokio::task::spawn_blocking(move || read(&owned))
@@ -95,6 +120,9 @@ pub async fn load_or_create(store: &Store, path: &Path) -> Result<Secret<[u8; 32
             Ok(key)
         }
         None if !stored.is_empty() => Err(KeyError::Missing {
+            path: path.to_owned(),
+        }),
+        None if !may_create => Err(KeyError::NotCreated {
             path: path.to_owned(),
         }),
         None => {
@@ -139,6 +167,11 @@ fn read(path: &Path) -> Result<Option<Secret<[u8; 32]>>, KeyError> {
 
 /// Generate a key and write it to `path`, which must not exist yet. Creates missing
 /// parent directories. On Unix the file is readable by its owner only (0600).
+///
+/// The key is first written completely to `<path>.tmp` and then hard-linked to `path`.
+/// A crash or a full disk while writing can therefore only leave a stray `.tmp`, never
+/// an empty or partial key file that would block every later start. `hard_link` fails
+/// if `path` exists, so an existing key is never overwritten.
 fn create(path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
     use std::io::Write;
 
@@ -152,18 +185,38 @@ fn create(path: &Path) -> Result<Secret<[u8; 32]>, KeyError> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(io)?;
     }
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    // A leftover from an earlier crash never held a key that was in use.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
     let mut options = std::fs::OpenOptions::new();
-    // `create_new` fails if the file exists: we never overwrite a key.
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(io)?;
-    file.write_all(format!("{}\n", BASE64_STANDARD.encode(key)).as_bytes())
-        .map_err(io)?;
+    let mut file = options.open(&tmp).map_err(io)?;
+    file.write_all(
+        format!(
+            "{}
+",
+            BASE64_STANDARD.encode(key)
+        )
+        .as_bytes(),
+    )
+    .map_err(io)?;
     file.sync_all().map_err(io)?;
+    drop(file);
+    let linked = std::fs::hard_link(&tmp, path);
+    // The temporary name is not needed any more, whatever the outcome.
+    let _ = std::fs::remove_file(&tmp);
+    linked.map_err(io)?;
     Ok(Secret::new(key))
 }
 
@@ -258,6 +311,53 @@ mod tests {
             std::fs::read_to_string(&path).unwrap().trim(),
             BASE64_STANDARD.encode(other.expose())
         );
+    }
+
+    #[tokio::test]
+    async fn zero_length_key_file_is_a_clear_error() {
+        let (_dir, store, path) = open();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let err = load_or_create(&store, &path).await.unwrap_err();
+        assert!(matches!(err, KeyError::Invalid { .. }), "{err}");
+        assert!(
+            err.to_string().contains("deleting the file is safe"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_tmp_file_does_not_block_creation() {
+        let (_dir, store, path) = open();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tmp = path.with_file_name("encryption.key.tmp");
+        std::fs::write(&tmp, "left over from a crash").unwrap();
+        let key = load_or_create(&store, &path).await.unwrap();
+        assert!(!tmp.exists(), "tmp is cleaned up");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(BASE64_STANDARD.decode(text.trim()).unwrap(), key.expose());
+    }
+
+    #[test]
+    fn create_never_overwrites_an_existing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("encryption.key");
+        std::fs::write(&path, "original").unwrap();
+        assert!(create(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn load_existing_never_creates_a_key() {
+        let (_dir, store, path) = open();
+        let err = load_existing(&store, &path).await.unwrap_err();
+        assert!(matches!(err, KeyError::NotCreated { .. }), "{err}");
+        assert!(err.to_string().contains("pingwin serve"), "{err}");
+        assert!(!path.exists());
+        // Once serve has created it, the CLI path reads it.
+        let key = load_or_create(&store, &path).await.unwrap();
+        let loaded = load_existing(&store, &path).await.unwrap();
+        assert_eq!(loaded.expose(), key.expose());
     }
 
     #[tokio::test]
