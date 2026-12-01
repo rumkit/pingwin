@@ -4,3 +4,6 @@ target
 SOW.md
 .env
 *.db*
+.claude
+**/.env
+*.redb*

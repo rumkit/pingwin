@@ -1,0 +1,27 @@
+# Copy to docker-compose.yml, copy .env.example to .env and fill it in.
+services:
+  pingwin:
+    image: pingwin:latest        # or build from source: `build: .`
+    container_name: pingwin
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # LAN access: publish on all interfaces. Behind a reverse proxy on this host,
+      # prefer the loopback-only mapping below so only the proxy can reach pingwin.
+      - "8080:8080"
+      # - "127.0.0.1:8080:8080"
+    volumes:
+      - pingwin-data:/data       # the database; the only writable path
+    # Unprivileged ICMP (DGRAM) sockets: no NET_RAW needed, only this sysctl.
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
+    # Hardening: no capabilities at all, read-only root (the image is just one
+    # binary), no privilege escalation. The image runs as uid 10001.
+    cap_drop: [ALL]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    # No healthcheck block: the image's HEALTHCHECK (`pingwin healthcheck`) is used.
+
+volumes:
+  pingwin-data:
