@@ -48,6 +48,7 @@ use std::time::Duration;
 use rustls::{ClientConfig, RootCertStore};
 
 use super::config::TelegramConfig;
+use super::markup;
 use crate::config::Secret;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.telegram.org";
@@ -178,16 +179,23 @@ impl TelegramClient {
         self
     }
 
-    /// Send a plain-text message to the configured chat: one try plus one retry for
-    /// transient failures (timeouts, connection problems, 5xx). A 429 is not retried.
+    /// Send a message to the configured chat: one try plus one retry for transient
+    /// failures (timeouts, connection problems, 5xx). A 429 is not retried.
+    ///
+    /// `text` is plain text that may carry bold markers (see [`markup`]). It is cut to
+    /// [`MAX_TEXT_CHARS`] visible characters first and only then converted to Telegram
+    /// HTML (`parse_mode: "HTML"`), so a cut can never split a tag or an entity, and
+    /// everything that is not a bold marker is escaped: Telegram answers malformed HTML
+    /// with a 400 "can't parse entities".
     pub async fn send_message(&self, text: &str) -> Result<(), TelegramError> {
         if self.chat_id.is_empty() {
             return Err(TelegramError::NotConfigured);
         }
-        let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
+        let text = markup::html(&markup::truncate(text, MAX_TEXT_CHARS));
         let body = serde_json::json!({
             "chat_id": self.chat_id,
             "text": text,
+            "parse_mode": "HTML",
             "disable_web_page_preview": true,
         });
         self.call_with_retry("sendMessage", &body).await.map(|_| ())
@@ -409,6 +417,28 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["chat_id"], "42");
         assert_eq!(body["text"], "hello");
+        assert_eq!(body["parse_mode"], "HTML");
+    }
+
+    #[tokio::test]
+    async fn text_is_escaped_bolded_and_cut_without_breaking_the_html() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+            .mount(&server)
+            .await;
+        let text = format!("{} <x> & y", markup::bold("a<b"));
+        client(&server).send_message(&text).await.unwrap();
+        // 5000 visible characters, bold from the start: cut at 4000, bold closed.
+        let long = markup::bold(&"&".repeat(5000));
+        client(&server).send_message(&long).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body =
+            |i: usize| -> serde_json::Value { serde_json::from_slice(&requests[i].body).unwrap() };
+        assert_eq!(body(0)["text"], "<b>a&lt;b</b> &lt;x&gt; &amp; y");
+        let cut = body(1)["text"].as_str().unwrap().to_owned();
+        assert_eq!(cut, format!("<b>{}</b>", "&amp;".repeat(MAX_TEXT_CHARS)));
     }
 
     #[tokio::test]

@@ -34,6 +34,7 @@ use jiff::tz::TimeZone;
 
 use super::config::{keys, load_display_tz, validate_hhmm};
 use super::dispatch::{Channel, Notifier, NotifyError, restored_header};
+use super::markup;
 use super::message::format_time_full;
 use crate::state::State;
 use crate::store::codes::{EventKind, SubjectKind};
@@ -86,7 +87,14 @@ pub fn due_date(
 
 /// The heartbeat text.
 pub fn render_summary(summary: &Summary, now_ms: i64, tz: &TimeZone) -> String {
-    let mut out = format!("pingwin daily summary, {}\n", format_time_full(now_ms, tz));
+    // Title line bold; one line per target, name and states bold as in an alert.
+    let mut out = format!(
+        "{}\n",
+        markup::bold(&format!(
+            "pingwin daily summary, {}",
+            format_time_full(now_ms, tz)
+        ))
+    );
     if summary.targets.is_empty() {
         out.push_str("No targets configured.\n");
     }
@@ -94,17 +102,27 @@ pub fn render_summary(summary: &Summary, now_ms: i64, tz: &TimeZone) -> String {
         let parts: Vec<String> = target
             .subjects
             .iter()
-            .map(|(kind, state)| {
+            .enumerate()
+            .map(|(i, (kind, state))| {
                 let word = match state {
                     State::Online => "OK",
                     State::Degraded => "degraded",
                     State::Offline => "OFFLINE",
                     State::Unchecked => "unchecked",
                 };
-                format!("{} {word}", kind.label())
+                let status = format!("{} {word}", kind.label());
+                if i == 0 {
+                    markup::bold(&format!("{}: {status}", target.name))
+                } else {
+                    markup::bold(&status)
+                }
             })
             .collect();
-        out.push_str(&format!("{}: {}\n", target.name, parts.join(", ")));
+        if parts.is_empty() {
+            out.push_str(&format!("{}\n", markup::bold(&target.name)));
+        } else {
+            out.push_str(&format!("{}\n", parts.join(", ")));
+        }
     }
     out.push_str(&format!(
         "State changes in the last 24 h: {}",
@@ -293,7 +311,14 @@ mod tests {
         };
         let text = render_summary(&summary, ts("2026-11-30T08:00:00Z"), &TimeZone::UTC);
         assert_eq!(
-            text,
+            markup::html(&text),
+            "<b>pingwin daily summary, 2026-11-30 08:00 UTC</b>\n\
+             <b>ie-node: ping OK</b>, <b>https OFFLINE</b>\n\
+             <b>de-node: ping OK</b>\n\
+             State changes in the last 24 h: 3"
+        );
+        assert_eq!(
+            markup::plain(&text),
             "pingwin daily summary, 2026-11-30 08:00 UTC\n\
              ie-node: ping OK, https OFFLINE\n\
              de-node: ping OK\n\

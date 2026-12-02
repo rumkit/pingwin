@@ -132,6 +132,7 @@ use super::config::{
     self, ConfigStoreError, SecretField, SmtpConfig, TelegramConfig, keys, load_display_tz,
     load_telegram,
 };
+use super::markup;
 use super::message::{self, TargetChange, format_time_full, human_duration};
 use super::smtp::{self, SMTP_OVERALL_TIMEOUT, SmtpError};
 use super::telegram::{ChatInfo, DEFAULT_BASE_URL, TelegramClient, TelegramError};
@@ -1022,8 +1023,11 @@ impl Notifier {
         let (name, result) = match &channel {
             TestChannel::Telegram(cfg) => (
                 "Telegram",
-                self.send_telegram(cfg, &format!("pingwin test message ({now})"))
-                    .await,
+                self.send_telegram(
+                    cfg,
+                    &format!("{} ({now})", markup::bold("pingwin test message")),
+                )
+                .await,
             ),
             TestChannel::Email(cfg) => {
                 let text = format!("pingwin test message ({now})");
@@ -1149,13 +1153,16 @@ impl Notifier {
         Ok(())
     }
 
+    /// Email is plain text: the bold markers of the shared message text are dropped
+    /// here, the one path every email takes.
     async fn send_email(&self, cfg: &SmtpConfig, text: &str, body: &str) -> Result<(), String> {
+        let (text, body) = (markup::plain(text), markup::plain(body));
         let first_line = text.lines().next().unwrap_or("");
         let subject: String = format!("{PREFIX}[pingwin] {first_line}")
             .chars()
             .take(150)
             .collect();
-        smtp::send_email_with_timeout(cfg, &subject, body, self.inner.smtp_timeout)
+        smtp::send_email_with_timeout(cfg, &subject, &body, self.inner.smtp_timeout)
             .await
             .map_err(|e: SmtpError| e.to_string())
     }
@@ -1327,12 +1334,13 @@ fn new_row(text: &str, created_ms: i64, tg_enabled: bool, email_enabled: bool) -
 }
 
 /// `Telegram restored after 2h 13m (unreachable since 14:02 UTC)`, or after a 429
-/// `Telegram rate limit ended after 2h 13m (rate limited since 14:02 UTC)`, if
+/// `Telegram rate limit ended after 2h 13m (rate limited since 14:02 UTC)` (the
+/// headline before the parenthesis is bold, see [`markup`]), if
 /// `health` still records an outage. Must be computed **before** the send that ends
 /// the outage, and sent inside that send's text (a successful send clears the outage).
 pub(super) fn restored_header(health: &Health, now_ms: i64, tz: &TimeZone) -> Option<String> {
     let since = format_time_full(health.unreachable_since_ms?, tz);
-    let line = restored_text(Channel::Telegram, health, now_ms)?;
+    let line = markup::bold(&restored_text(Channel::Telegram, health, now_ms)?);
     Some(match health.outage {
         Outage::RateLimited { .. } => format!("{line} (rate limited since {since})"),
         Outage::Unreachable => format!("{line} (unreachable since {since})"),
@@ -1359,7 +1367,8 @@ fn email_body(text: &str, note: Option<&str>) -> String {
     }
 }
 
-/// `[delayed (originally <time>)] <message>`: a queued row sent late.
+/// `[delayed (originally <time>)] <message>`: a queued row sent late. The stored
+/// message may carry bold markers (rows queued before bold existed have none).
 fn delayed(row: &NotificationV1, tz: &TimeZone) -> String {
     format!(
         "[delayed (originally {})] {}",
