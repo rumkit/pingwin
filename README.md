@@ -36,6 +36,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
+The image exists only after v0.1.0 is released; until then, build from source.
 Until the package is public, pulling needs `docker login ghcr.io` with a GitHub
 token that has the `read:packages` scope.
 

@@ -14,11 +14,13 @@ permissions:
 
 # One release at a time, and never cancel one half way through.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+  # Only a real tag push releases. A manual run is always a dry run, even if it is
+  # started from a tag ref.
+  IS_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
   BINARY: pingwin-x86_64-unknown-linux-musl
 
 jobs:
@@ -42,6 +44,25 @@ jobs:
           fi
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
             echo "::error::Tagged commit is not on master"
+            exit 1
+          fi
+
+      # Stop early: no pre-releases, and never rebuild over an already published
+      # release (a re-run would otherwise re-push the image tags).
+      - name: Reject pre-release tags and existing releases
+        if: env.IS_TAG == 'true'
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$TAG" in
+            *-*)
+              echo "::error::Pre-release tags are not supported: $TAG"
+              exit 1
+              ;;
+          esac
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::A GitHub release for $TAG already exists"
             exit 1
           fi
 
@@ -91,7 +112,7 @@ jobs:
           (cd dist && sha256sum "$BINARY" > "$BINARY.sha256" && sha256sum -c "$BINARY.sha256")
 
       - name: Log in to ghcr.io
-        if: env.IS_TAG == 'true'
+        if: env.IS_TAG == 'true' && github.event_name == 'push'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -101,11 +122,11 @@ jobs:
       # Pushes the exact image that passed the smoke test (all its tags), instead of
       # building a second time.
       - name: Push image
-        if: env.IS_TAG == 'true'
+        if: env.IS_TAG == 'true' && github.event_name == 'push'
         run: docker push --all-tags ghcr.io/${{ github.repository }}
 
       - name: Create GitHub Release
-        if: env.IS_TAG == 'true'
+        if: env.IS_TAG == 'true' && github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

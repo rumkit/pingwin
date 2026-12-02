@@ -6,6 +6,9 @@ A release is a signed tag. Pushing it runs the Release workflow, which publishes
 image to `ghcr.io/rumkit/pingwin` (tags `X.Y.Z`, `X.Y`, `latest`) and creates a
 GitHub Release with the binary and its checksum attached.
 
+The image `ghcr.io/rumkit/pingwin:0.1` exists only after v0.1.0 is released. Until
+then, build from source.
+
 ## Checklist
 
 1. Bump `version` in `Cargo.toml` in a PR and squash-merge it.
@@ -20,6 +23,16 @@ GitHub Release with the binary and its checksum attached.
 4. On the host: `docker compose pull && docker compose up -d`.
 5. Check the Release page: the binary and `.sha256` are attached, and
    `sha256sum -c pingwin-x86_64-unknown-linux-musl.sha256` passes after download.
+
+Release in version order: `latest` follows the most recent tag push. "Signed" is a
+convention for the owner; the workflow does not verify the signature. Tags with a
+`-` (pre-releases) are rejected, and so is a tag that already has a GitHub release.
+
+## Redoing a failed release
+
+Delete the GitHub release, the tag, and the image versions on ghcr.io if they were
+pushed, then tag again. Once the image is public, prefer bumping to the next patch
+version instead.
 
 ## First release only
 
