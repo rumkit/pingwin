@@ -24,17 +24,24 @@ A small, self-hosted reachability monitor for a handful of servers.
 
 ## Quick start
 
-You need Docker with Compose. In a checkout of this repository, build the image and
-start it with the example files:
+You need Docker with Compose. Copy `docker-compose.example.yml` and `.env.example`
+from this repository, then pull and start the
+published image (`ghcr.io/rumkit/pingwin`):
 
 ```sh
-docker build -t pingwin .
 cp docker-compose.example.yml docker-compose.yml
 cp .env.example .env
 # edit .env: set PINGWIN_PASSWORD (the only required setting), and
 # PINGWIN_ALLOW_HTTP=true if there is no HTTPS reverse proxy in front
 docker compose up -d
 ```
+
+The image exists only after v0.1.0 is released; until then, build from source.
+Until the package is public, pulling needs `docker login ghcr.io` with a GitHub
+token that has the `read:packages` scope.
+
+To build from source instead, run `docker build -t pingwin .` in a checkout and
+switch the compose file to `build: .` (see the comment in it).
 
 1. Open <http://localhost:8080> and log in with your password.
 2. Click **Add target**, enter a name and a host, and tick SSH or HTTPS if you

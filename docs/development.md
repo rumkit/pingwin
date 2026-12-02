@@ -24,6 +24,8 @@ from source. A PR that changes `Dockerfile`, `.dockerignore`, `Cargo.toml`,
 from-source build. A newer push to a PR cancels that PR's older run; runs on
 master are never cancelled.
 
+Releases are tag-driven: see [Releasing](releasing.md).
+
 ## Acceptance
 
 [`scripts/acceptance.sh`](../scripts/acceptance.sh) (bash with GNU date: Linux, WSL or git bash, with Docker) builds

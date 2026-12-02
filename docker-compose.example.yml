@@ -1,7 +1,11 @@
 # Copy to docker-compose.yml, copy .env.example to .env and fill it in.
 services:
   pingwin:
-    image: pingwin:latest        # or build from source: `build: .`
+    # The minor tag gets patch releases (0.1.1, ...) on `docker compose pull`, but
+    # never a new minor version by surprise. `latest` is avoided on purpose.
+    image: ghcr.io/rumkit/pingwin:0.1
+    # Or build from source instead (comment out `image` above):
+    # build: .
     container_name: pingwin
     restart: unless-stopped
     env_file: .env

@@ -429,3 +429,24 @@
   - The Notifications page needs the notifier, which `serve` always provides. The
     test helpers of the notifier (`with_*` builders, `queue`) are compiled for tests
     only.
+
+## Releases
+
+The SOW does not specify releases; this extends it.
+
+- **Registry: GHCR** (`ghcr.io/rumkit/pingwin`), pushed with the workflow's own
+  `GITHUB_TOKEN`, no extra secrets. A package pushed from a workflow starts private
+  even in a public repo, so the owner makes it public once by hand.
+- **Tag-driven:** pushing `vX.Y.Z` runs `.github/workflows/release.yml`. It checks
+  that the tag equals the `Cargo.toml` version and that the commit is on `master`,
+  builds the image from source, smoke tests it, and pushes exactly that image
+  (`docker push`, no second build). Image tags are `X.Y.Z`, `X.Y` and `latest`.
+- **amd64 only**, matching the single x86_64 musl build.
+- **Compose example pins the minor tag** (`:0.1`): patch releases arrive with
+  `docker compose pull`, a new minor version never by surprise. `latest` is avoided.
+- **The binary is attached to the GitHub Release** (`pingwin-x86_64-unknown-linux-musl`
+  plus a `.sha256` file), taken out of the tested image, for use without Docker.
+- **Dry run:** "Run workflow" on the Release workflow builds and smoke tests but
+  pushes nothing and creates no release, so the workflow can be tested without a tag.
+  The release build only reads the master build cache and never writes it.
+- **`seed` migration freeze** starts with the first published release (v0.1.0).
