@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use super::{ProbeResult, rtt_ms};
 use crate::store::codes::{FailureReason, SubjectKind};
 
-/// Echo requests per ping probe (SOW §4.2).
+/// Echo requests per ping probe.
 const COUNT: u16 = 3;
 /// Time between two requests.
 const INTERVAL: Duration = Duration::from_secs(1);

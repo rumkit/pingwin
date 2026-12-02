@@ -20,12 +20,12 @@ pub const RETENTION_DAYS: &str = "retention_days";
 /// on first start and never shown anywhere.
 pub const SESSION_SECRET: &str = "session_secret";
 
-/// Default and allowed range of `retention_days` (SOW §4.7: default 365).
+/// Default and allowed range of `retention_days` (default 365).
 pub const DEFAULT_RETENTION_DAYS: u32 = 365;
 pub const RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=3650;
 
 /// The global settings the scheduler needs, with defaults for anything unset or
-/// unparsable (SOW §4.3, §4.2).
+/// unparsable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// Wait between a failure and its re-check. Default 3 minutes.

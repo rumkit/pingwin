@@ -46,9 +46,9 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
 - One check run produces **one message per target** that lists all its subjects:
 
   ```text
-  ie-node: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC
-  ie-node: ping OK, https RECOVERED after 12m (down since 14:02 UTC)
-  ie-node: HOST OFFLINE (timeout) since 14:02 UTC
+  edge-1: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC
+  edge-1: ping OK, https RECOVERED after 12m (down since 14:02 UTC)
+  edge-1: HOST OFFLINE (timeout) since 14:02 UTC
   ```
 
 - If the host (ping) goes Offline, only the "HOST OFFLINE" message is sent, not
@@ -161,7 +161,7 @@ example:
 
 ```text
 pingwin daily summary, 2026-11-30 08:00 UTC
-ie-node: ping OK, ssh OK, https OFFLINE
+edge-1: ping OK, ssh OK, https OFFLINE
 Other: ping OK
 State changes in the last 24 h: 3
 ```

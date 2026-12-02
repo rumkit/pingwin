@@ -1,5 +1,4 @@
-//! Runs checks per target on their intervals, handles re-checks and manual triggers
-//! (SOW §4.4).
+//! Runs checks per target on their intervals, handles re-checks and manual triggers.
 //!
 //! # Shape
 //!

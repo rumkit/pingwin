@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Acceptance checks for the pingwin image (SOW section 8). Needs docker and bash
+# Acceptance checks for the pingwin image. Needs docker and bash
 # with GNU date (Linux, WSL, git bash). Usage:
 #   scripts/acceptance.sh                 # builds the image, then runs all checks
 #   SKIP_BUILD=1 IMAGE=pingwin:ci scripts/acceptance.sh

@@ -12,7 +12,7 @@ It deletes everything older than the `retention_days` setting (default 365, vali
 - notifications that are no longer waiting for delivery (every channel delivered,
   failed, discarded or not used),
 - events, except the **latest state change of each subject that is older than the
-  cutoff**. The SOW does not list events, but they would grow forever. The kept
+  cutoff**. Events would otherwise grow forever. The kept
   event is the one that says what state the subject was in at the cutoff, which
   the timeline needs for a range that starts there.
 

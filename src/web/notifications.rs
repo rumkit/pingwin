@@ -1,6 +1,6 @@
 //! The Notifications page (`/notifications`): one section per channel with status,
 //! setup form, "Send test", the Telegram chat-id helper, "Test failover" and the
-//! queue (SOW section 4.6, page 6).
+//! queue.
 //!
 //! # Secrets are write-only
 //!

@@ -9,7 +9,7 @@ use super::codes::SubjectKind;
 use super::schema::*;
 use super::{Store, StoreError};
 
-/// Shortest and longest allowed check interval (SOW §4.1).
+/// Shortest and longest allowed check interval.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub const MAX_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 

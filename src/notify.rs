@@ -1,5 +1,4 @@
-//! Notification channels (Telegram, SMTP), failover and the persistent delivery queue
-//! (SOW §4.5).
+//! Notification channels (Telegram, SMTP), failover and the persistent delivery queue.
 //!
 //! - [`config`]: channel settings, validation, encrypted storage in the settings table.
 //! - [`telegram`], [`smtp`]: the two channel clients.

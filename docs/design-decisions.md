@@ -2,8 +2,7 @@
 
 # Design decisions
 
-- **Login lockout trade-off (deviates from SOW §4.6).** The SOW asks for a
-  per-IP limit only; pingwin adds a global budget (50 attempts per minute across
+- **Login lockout trade-off.** Next to the per-IP limit, pingwin has a global budget (50 attempts per minute across
   all clients) so that rotating addresses cannot make password guessing
   unlimited. The cost: a distributed attacker (about 10 IPv4 addresses, or one
   IPv6 /60) can keep the global budget full and block *new* logins. Existing
@@ -13,11 +12,10 @@
 - **Migrations are append-only from the first deployment.** Until then the `seed`
   migration may be edited freely, since no database exists that could break. After
   that, migrations are never edited, replaced, reordered or removed, `seed` included.
-- **Retention also prunes events (extends SOW §4.7).** See
+- **Retention also prunes events.** See
   [Retention](data.md#retention): events older than `retention_days` go except the
   latest state change per subject.
-- **The database file is not compacted (deviates from SOW §4.7, "then compacts the
-  database file").** redb reuses the pages a prune frees, so the file levels off at
+- **The database file is not compacted.** redb reuses the pages a prune frees, so the file levels off at
   about `retention_days` + 1 day of data plus overhead. It never shrinks, which
   matters only after lowering `retention_days` or deleting a large target. redb can
   compact only with exclusive access to the database, so an earlier version set a
@@ -25,7 +23,7 @@
   counter so a failing compaction could not cause a crash loop. For a single user
   with a handful of targets that restart dance was not worth its code, and it was
   removed.
-- **Retention also prunes notifications that failed (deviates from SOW §4.7).**
+- **Retention also prunes notifications that failed.**
   Notifications in `Failed`, `Discarded` or `NotUsed` states are deleted after
   `retention_days` like delivered ones; only notifications still waiting for
   delivery (some channel `Pending`) are kept.
@@ -34,8 +32,8 @@
   run from the last 2 days; and a target's newest run is never deleted. See
   [Retention](data.md#retention).
 - **Edition 2024** on the current stable toolchain.
-- **Dependencies are added per milestone**, only when the code that needs them
-  lands, to keep the build and the image small.
+- **Dependencies are added only when the code that needs them lands**, to keep the
+  build and the image small.
 - **Docker build uses `rust:<version>-alpine<version>`**: Alpine is musl-native, so
   a static binary needs no cross-compilation tooling. The tag is pinned exactly,
   and `rust-toolchain.toml` is not copied into the build stage, so the image's
@@ -56,7 +54,7 @@
   `CARGO_PROFILE_RELEASE_*` build args remain only as manual knobs (default: full
   release settings); CI no longer passes them. CI also cancels a PR's superseded runs
   (never runs on master) and runs the jobs in parallel.
-- **Storage is redb, not SQLite** (deviation from the original spec). Access
+- **Storage is redb, not SQLite.** Access
   patterns are simple (a target's history over a time range, small config
   tables, no joins), so an embedded key-value store is enough, and redb is pure
   Rust: no C compiler for the musl build. Turso was considered and rejected:
@@ -76,8 +74,8 @@
 - **Enums are stored as `u8` codes** (`store::codes`). Codes are append-only and
   never reused; an unknown code decodes to `Unknown(code)` instead of failing,
   so an older binary can read data written by a newer one. Because `Unknown(u8)`
-  is that fallback on every stored enum, the spec's initial subject state
-  "Unknown" is called `SubjectState::Unchecked` in code. Probe rows also carry a
+  is that fallback on every stored enum, the initial subject state is called
+  `SubjectState::Unchecked`, not `Unknown`. Probe rows also carry a
   `ProbeOutcome` (success / failure / skipped) next to the failure reason.
 - **RTTs are `u16` whole milliseconds, rounded up**, so a sub-millisecond reply
   is 1 ms and 0 never appears; a lost reply is `None`. Times are `i64` Unix
@@ -86,7 +84,7 @@
   not run on tokio's async worker threads.
 - **An unknown stored state code loads as Unchecked** (`State::from_stored`), so
   the next probe decides the real state instead of guessing.
-- **Degraded -> Degraded is not logged, only re-scheduled** (SOW §4.3);
+- **Degraded -> Degraded is not logged, only re-scheduled**;
   per-probe reasons are kept in probe history.
 - **Subject state is persisted, and restart does not replay history.** The
   scheduler reads the stored subject states and each target's last check, then
@@ -131,8 +129,8 @@
   connect + handshake + `GET /`), not each step. It must be 1 to 60 seconds
   (`probe::ServiceTimeout` rejects anything else).
 - **Probe results keep connect and TLS handshake time separately**
-  (`rtt_ms` = TCP connect, `tls_handshake_ms` = handshake). How they map onto the
-  stored row is decided when results are persisted (milestone 3).
+  (`rtt_ms` = TCP connect, `tls_handshake_ms` = handshake), in the probe result and
+  in the stored row.
 - **TLS uses rustls with the `ring` crypto provider**, not the default
   `aws-lc-rs`, which needs cmake and more C tooling to build. Default features
   of `rustls` / `tokio-rustls` are off and the provider is passed explicitly to
@@ -193,9 +191,9 @@
   the database file ends up in backups and `.bak-vN` copies, while the key lives in
   a separate file (see "Simplified configuration" below).
   Decrypted values are `Secret<String>` and print as `[redacted]`.
-- **Simplified configuration (deviation from the original spec).** The spec had
-  five required secrets/settings in the environment; now only `PINGWIN_PASSWORD` is
-  required. Each change and why:
+- **Simplified configuration.** An earlier design had five required
+  secrets/settings in the environment; now only `PINGWIN_PASSWORD` is required.
+  Each change and why:
   - *Plain `PINGWIN_PASSWORD` instead of `PINGWIN_PASSWORD_HASH`.* An argon2 hash is
     full of `$`, which compose interpolates, so it had to be written `$$` and was easy
     to get wrong. A hash in the environment also protected little: whoever can read the
@@ -225,7 +223,7 @@
     not an environment flag on purpose: a flag stays set in the compose file and
     would wipe the secrets again on the next start. `reset-secrets` deletes only the
     encrypted values and never decrypts, so it works when the key is lost.
-- **SMTP TLS mode `none` exists** (a deviation from the spec's two modes). It
+- **SMTP TLS mode `none` exists** next to implicit TLS and STARTTLS. It
   sends credentials and mail unencrypted and is documented as being for tests (the
   in-process test SMTP server speaks plain SMTP) and trusted LAN relays only.
   The Notifications form offers it as "None (clear text; trusted LAN relay only)".
@@ -357,14 +355,13 @@
   no rows. Order for callers: change the database first, then tell the scheduler.
 - **Time**: wall-clock Unix ms (`Clock`) for everything stored, `tokio::time::Instant`
   for sleeping. Both are injected so tests run on paused virtual time.
-- **`PINGWIN_SESSION_DAYS` is an addition to the spec's variable list**: the spec
-  wants a configurable session lifetime (default 7 days) but lists no variable for
-  it. It accepts 1 to 365.
+- **`PINGWIN_SESSION_DAYS`** sets the session lifetime (default 7 days). It
+  accepts 1 to 365.
 - **Sessions are a stateless signed cookie**, not `tower-sessions`: HMAC-SHA256
   (`hmac` 0.13, `sha2` 0.11, constant-time check) over `s1.<expiry>.<csrf token>`.
   No session table, nothing to clean up, but no server-side revocation (see
   [Dashboard login](dashboard.md#dashboard-login-sessions-and-csrf)).
-- **Dashboard read path (milestone 5b).** `AppState` holds the `Store`, and the
+- **Dashboard read path.** `AppState` holds the `Store`, and the
   scheduler handle and notifier as `Option`s (tests run without them; `serve`
   always sets both). The overview reads `Store::overview()` once per refresh (no
   per-target queries) plus the display time zone, the scheduler's in-memory next-run
@@ -400,17 +397,15 @@
   password check would let parallel requests all pass the check.
 - **Duplicate cookies:** if the browser sends several cookies of the same name
   (cookie tossing), each is tried and the first valid one is used.
-- **Write pages (milestone 6) go slightly beyond the SOW.** The interval is typed in
-  whole minutes (5 to 10080), not in free units, to keep the form simple. Retry
-  delay is limited to 10 s to 24 h and the retry count to 0 to 10 (the SOW gives no
-  bounds); the store itself stays lenient when it reads settings written by hand.
-  The overview also has "Check all now" (SOW section 4.4 lists "all"). The plain
+- **Write pages.** The interval is typed in whole minutes (5 to 10080), not in free
+  units, to keep the form simple. Retry delay is limited to 10 s to 24 h and the
+  retry count to 0 to 10; the store itself stays lenient when it reads settings
+  written by hand. The overview also has "Check all now". The plain
   form post of "Check now" works without JavaScript and redirects back; only htmx
   requests get the fragment.
 - **`tokio-stream` is a dependency of the CSV download**: it turns the channel that
   carries the CSV chunks into a response body. Pure Rust, no extra C code.
-- **Notifications UI (milestone 7) goes slightly beyond or differs from the SOW.**
-  The temporary `pingwin notify-config`, `notify-test`, `target ...` and `history`
+- **Notifications UI.** The temporary `pingwin notify-config`, `notify-test`, `target ...` and `history`
   commands are removed: the dashboard does all of it (`reset-secrets`, `dump`,
   `probe` and `healthcheck` stay). The acceptance script now adds its targets through
   the dashboard with `curl`.
@@ -431,8 +426,6 @@
     only.
 
 ## Releases
-
-The SOW does not specify releases; this extends it.
 
 - **Registry: GHCR** (`ghcr.io/rumkit/pingwin`), pushed with the workflow's own
   `GITHUB_TOKEN`, no extra secrets. A package pushed from a workflow starts private

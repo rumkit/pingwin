@@ -39,8 +39,8 @@ the image and checks the deliverables:
    POST the add-target form with the CSRF token), uses under 50 MB after about two
    minutes idle, and `docker stop` takes under 2 seconds.
 
-The script also asserts the image runs as `10001:10001`. It covers the
-image-level items of SOW §8 only. Still manual or pending: the Degraded/Offline to Telegram flow, the email failover, and the "Send test"
+The script also asserts the image runs as `10001:10001`. It covers
+image-level checks only. Still manual or pending: the Degraded/Offline to Telegram flow, the email failover, and the "Send test"
 errors against real providers (the tests cover them with mock servers).
 
 ```sh

@@ -2,6 +2,7 @@ target
 .git
 .github
 SOW.md
+CLAUDE.local.md
 .env
 *.db*
 .claude

@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use crate::time::duration_ms;
 
 /// Jitter is at most this fraction of the interval (1/10), but never more than
-/// [`MAX_JITTER`] (SOW §4.4).
+/// [`MAX_JITTER`].
 const JITTER_DIVISOR: u32 = 10;
 pub const MAX_JITTER: Duration = Duration::from_secs(5 * 60);
 
@@ -32,7 +32,7 @@ pub struct Slot {
 ///
 /// Having only one time per target is deliberate. A target's regular run and its
 /// re-check never both wait in the queue, so a re-check *replaces* the regular
-/// run (SOW §4.4: re-checks take priority) and a stale timer can never fire a
+/// run (re-checks take priority) and a stale timer can never fire a
 /// second probe that would use up retries faster than `retry_delay` allows.
 #[derive(Debug, Default)]
 pub struct NextRuns {

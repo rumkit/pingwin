@@ -217,11 +217,11 @@ fn backoff_schedule() {
 #[tokio::test]
 async fn telegram_ok() {
     let fx = fixture(true, true).await;
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
 
     assert_eq!(
         fx.tg_texts().await,
-        vec!["ie-node: ping OK, https OFFLINE (handshake_reset) since 14:00 UTC"]
+        vec!["edge-1: ping OK, https OFFLINE (handshake_reset) since 14:00 UTC"]
     );
     assert!(fx.smtp.messages().is_empty());
     let rows = fx.rows().await;
@@ -252,12 +252,12 @@ async fn nothing_notifiable_sends_nothing() {
 async fn telegram_down_sends_email_with_outage_note_and_queues() {
     let fx = fixture(true, true).await;
     fx.tg_down().await;
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
 
     // The same message went out by email, with the Telegram outage note.
     let mails = fx.smtp.messages();
     assert_eq!(mails.len(), 1);
-    assert!(mails[0].contains("ie-node: ping OK, https OFFLINE (handshake_reset)"));
+    assert!(mails[0].contains("edge-1: ping OK, https OFFLINE (handshake_reset)"));
     assert!(
         mails[0].contains("Telegram unreachable since 2026-11-30 14:00 UTC: "),
         "{}",
@@ -374,7 +374,7 @@ async fn both_channels_down_keeps_message_queued_for_both() {
     let fx = fixture(true, true).await;
     fx.tg_down().await;
     fx.smtp.set_behavior(Behavior::RejectAuth);
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
 
     let rows = fx.rows().await;
     assert_eq!(rows[0].1.telegram(), ChannelStatus::Pending);
@@ -398,7 +398,7 @@ async fn both_channels_down_keeps_message_queued_for_both() {
     fx.notifier.tick().await.unwrap();
     let mails = fx.smtp.messages();
     assert_eq!(mails.len(), 1);
-    assert!(mails[0].contains("[delayed (originally 2026-11-30 14:00 UTC)] ie-node:"));
+    assert!(mails[0].contains("[delayed (originally 2026-11-30 14:00 UTC)] edge-1:"));
     assert!(mails[0].contains("Telegram unreachable since"));
     let rows = fx.rows().await;
     assert_eq!(rows[0].1.email(), ChannelStatus::Delivered);
@@ -411,7 +411,7 @@ async fn telegram_delivery_cancels_pending_email() {
     let fx = fixture(true, true).await;
     fx.tg_down().await;
     fx.smtp.set_behavior(Behavior::RejectAuth);
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
 
     fx.tg_up().await;
     fx.clock.advance_secs(61);
@@ -425,7 +425,7 @@ async fn telegram_delivery_cancels_pending_email() {
 #[tokio::test]
 async fn email_only_setup() {
     let fx = fixture(false, true).await;
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
     assert!(fx.tg_texts().await.is_empty());
     assert_eq!(fx.smtp.messages().len(), 1);
     assert!(!fx.smtp.messages()[0].contains("Telegram unreachable"));
@@ -437,7 +437,7 @@ async fn email_only_setup() {
 #[tokio::test]
 async fn no_channel_enabled_is_recorded() {
     let fx = fixture(false, false).await;
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
     let rows = fx.rows().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -451,7 +451,7 @@ async fn no_channel_enabled_is_recorded() {
 async fn discard_removes_message_from_queue() {
     let fx = fixture(true, false).await;
     fx.tg_down().await;
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
     let id = fx.rows().await[0].0;
     assert!(fx.notifier.discard(id).await.unwrap());
     assert!(!fx.notifier.discard(id).await.unwrap(), "already closed");
@@ -473,7 +473,7 @@ async fn discard_removes_message_from_queue() {
 async fn disabling_telegram_discards_its_queue() {
     let fx = fixture(true, false).await;
     fx.tg_down().await;
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
     save_telegram(&fx.store, &key(), &tg_config(false))
         .await
         .unwrap();
@@ -586,7 +586,7 @@ async fn every_message_carries_the_penguin_prefix() {
         .send_test(TestChannel::Telegram(tg_config(true)))
         .await;
     assert!(outcome.ok, "{outcome:?}");
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
     let raw = fx.tg_raw_texts().await;
     assert_eq!(raw.len(), 2);
     assert!(raw.iter().all(|t| t.starts_with("🐧 ")), "{raw:?}");
@@ -630,7 +630,7 @@ async fn wrong_encryption_key_does_not_lose_the_alert() {
         Secret::new([9; 32]),
         fx.clock.clone() as Arc<dyn Clock>,
     );
-    other.handle(fx.change("ie-node")).await.unwrap();
+    other.handle(fx.change("edge-1")).await.unwrap();
     let rows = fx.rows().await;
     assert_eq!(rows.len(), 1, "the message is still queued");
     assert!(rows[0].1.is_open());
@@ -727,7 +727,7 @@ async fn secrets_never_reach_logs_events_rows_or_error_strings() {
     // 1. Telegram failures of several kinds, plus an email failure.
     fx.tg_down().await;
     fx.smtp.set_behavior(Behavior::RejectAuth);
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
     // 2. Connection refused: the URL (with the token) is in reqwest's error.
     let refused = tg_config_with(true, LEAK_TOKEN);
     let dead = Notifier::with_clock(fx.store.clone(), key(), fx.clock.clone() as Arc<dyn Clock>)
@@ -821,7 +821,7 @@ impl SummarySource for FakeSource {
         *self.calls.lock().unwrap() += 1;
         Ok(Summary {
             targets: vec![TargetSummary {
-                name: "ie-node".into(),
+                name: "edge-1".into(),
                 subjects: vec![(SubjectKind::Ping, State::Online)],
             }],
             state_changes_24h: 2,
@@ -858,7 +858,7 @@ async fn heartbeat_is_sent_once_a_day_at_the_configured_time() {
     let texts = fx.tg_texts().await;
     assert_eq!(texts.len(), 1);
     assert!(texts[0].starts_with("pingwin daily summary, 2026-11-30 15:00 UTC"));
-    assert!(texts[0].contains("ie-node: ping OK"));
+    assert!(texts[0].contains("edge-1: ping OK"));
     assert!(texts[0].ends_with("State changes in the last 24 h: 2"));
 
     // Not again on the same day, and no queue row or email for it.
@@ -953,7 +953,7 @@ async fn alert_is_queued_before_sending_and_survives_a_crash() {
         .await;
 
     let notifier = fx.notifier.clone();
-    let change = fx.change("ie-node");
+    let change = fx.change("edge-1");
     let task = tokio::spawn(async move { notifier.handle(change).await });
     let mut rows = Vec::new();
     for _ in 0..200 {
@@ -987,7 +987,7 @@ async fn alert_is_queued_before_sending_and_survives_a_crash() {
         .filter(|t| t.starts_with("[delayed (originally"))
         .collect();
     assert_eq!(texts.len(), 1, "{texts:?}");
-    assert!(texts[0].contains("ie-node"));
+    assert!(texts[0].contains("edge-1"));
     assert!(!fx.rows().await[0].1.is_open());
 }
 
@@ -1131,7 +1131,7 @@ async fn failing_bookkeeping_does_not_stop_the_failover() {
     faults.health_writes.store(true, Ordering::SeqCst);
     faults.event_writes.store(true, Ordering::SeqCst);
     fx.tg_down().await;
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
 
     // The email went out and the queue row is right, although neither the health
     // state nor any event could be written.
@@ -1150,7 +1150,7 @@ async fn stalling_smtp_server_times_out_and_stays_queued() {
         Notifier::with_clock(fx.store.clone(), key(), fx.clock.clone() as Arc<dyn Clock>)
             .with_smtp_timeout(Duration::from_millis(300));
     let started = Instant::now();
-    notifier.handle(fx.change("ie-node")).await.unwrap();
+    notifier.handle(fx.change("edge-1")).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
     let rows = fx.rows().await;
     assert_eq!(rows[0].1.email(), ChannelStatus::Pending);
@@ -1165,7 +1165,7 @@ async fn attempts_are_counted_per_channel_and_giving_up_is_an_event() {
     let fx = fixture(true, true).await;
     fx.tg_down().await;
     fx.smtp.set_behavior(Behavior::RejectAuth);
-    fx.notifier.handle(fx.change("ie-node")).await.unwrap();
+    fx.notifier.handle(fx.change("edge-1")).await.unwrap();
     let row = &fx.rows().await[0].1;
     assert_eq!((row.telegram_attempts, row.email_attempts), (1, 1));
 
@@ -1671,7 +1671,7 @@ async fn heartbeat_title_is_bold() {
     let raw = fx.tg_raw_texts().await;
     assert!(
         raw[0].starts_with(
-            "🐧 <b>pingwin daily summary, 2026-11-30 14:00 UTC</b>\n<b>ie-node: ping OK</b>\n"
+            "🐧 <b>pingwin daily summary, 2026-11-30 14:00 UTC</b>\n<b>edge-1: ping OK</b>\n"
         ),
         "{raw:?}"
     );

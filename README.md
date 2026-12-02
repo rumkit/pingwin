@@ -109,3 +109,7 @@ secrets can't be read (see [Configuration](docs/configuration.md)).
 - [Development](docs/development.md): building, testing, acceptance checks, CI,
   roadmap
 - [Design decisions](docs/design-decisions.md): why things are the way they are
+
+## License
+
+[MIT](LICENSE)

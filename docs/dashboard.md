@@ -58,7 +58,7 @@ notifier uses). Every page says which zone it uses.
   the last check time, the last ping RTT and the next check time. A service the
   last check did not probe because the ping failed shows a grey "not checked
   (ping failed)" badge instead of its stored state, which may be out of date (the
-  state machine leaves it unchanged, SOW 4.2); the next check that probes it
+  state machine leaves it unchanged); the next check that probes it
   brings the normal badge back. The next check reads "checking..." while a check
   runs or its time is not decided yet, and is tagged "re-check" when the next (or running) check is a re-check after a
   failure. A warning banner appears when both notification channels are failing
