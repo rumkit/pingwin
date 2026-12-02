@@ -18,8 +18,6 @@ A small, self-hosted reachability monitor for a handful of servers.
   charts, events, target and notification setup.
 - Ships as a single static Rust binary in a tiny `FROM scratch` container (about 8 MB).
 
-**Status:** under development.
-
 ![The dashboard overview: one card per target with the state of ping, SSH and HTTPS](docs/images/overview.png)
 
 ## Quick start
@@ -43,7 +41,7 @@ docker run -d --name pingwin --restart unless-stopped \
 ```
 
 - `PINGWIN_PASSWORD` is the only required setting.
-- `PINGWIN_ALLOW_HTTP=true` is for plain HTTP. Drop it if an HTTPS reverse proxy
+- `PINGWIN_ALLOW_HTTP=true` is for plain HTTP and only for testing locally. Drop it if an HTTPS reverse proxy
   is in front.
 - `--sysctl` lets ping work without root or extra capabilities (see
   [ICMP permissions](docs/icmp-permissions.md)).
@@ -51,11 +49,9 @@ docker run -d --name pingwin --restart unless-stopped \
   stored bot token and SMTP password.
 
 Once v0.1.0 is released, you can skip the build and use
-`ghcr.io/rumkit/pingwin:0.1` instead of `pingwin` as the image name. Until the
-package is public, pulling it needs `docker login ghcr.io` with a GitHub token
-that has the `read:packages` scope.
+`ghcr.io/rumkit/pingwin:0.1` instead of `pingwin` as the image name.
 
-### With Docker Compose
+### Docker Compose
 
 The compose example also drops all capabilities, makes the root filesystem
 read-only and keeps the encryption key in its own volume. Copy the two sample
@@ -71,8 +67,8 @@ Then make these edits:
 | File | Edit | When |
 |---|---|---|
 | `.env` | Replace `change-me` in `PINGWIN_PASSWORD` with your password | Always |
-| `.env` | Uncomment `PINGWIN_ALLOW_HTTP` and set it to `true` | No HTTPS reverse proxy in front |
-| `docker-compose.yml` | Comment out the `image:` line and uncomment `# build: .` | Building from source (the only option before v0.1.0) |
+| `.env` | Uncomment `PINGWIN_ALLOW_HTTP` and set it to `true` | Testing locally. No HTTPS reverse proxy in front |
+| `docker-compose.yml` | Comment out the `image:` line and uncomment `# build: .` | Building from source |
 | `docker-compose.yml` | Replace the `"8080:8080"` port mapping with the commented `127.0.0.1` one | The reverse proxy runs on the same host |
 
 Start it (if you ran the container from above, remove it first with
@@ -91,7 +87,7 @@ secrets can't be read (see [Configuration](docs/configuration.md)).
 2. Click **Add target**, enter a name and a host, and tick SSH or HTTPS if you
    want those checked too. The first check runs within seconds.
 3. Open the **Notifications** page, enter your Telegram bot token and chat ID
-   (**Detect chat ID** helps find it), tick **Enabled**, press **Send test** and
+   (Detect chat ID helps find it), tick Enabled, press Send test and
    save. Set up the email backup the same way.
 
 ## Documentation
