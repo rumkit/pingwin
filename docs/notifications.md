@@ -94,8 +94,7 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
    time marked `delayed`. A duplicate is better than a lost alert.
 1. The message goes to Telegram first (10 s timeout, one retry for transient errors).
 2. If Telegram fails, the same message is sent by email **immediately**, with the
-   note `Telegram unreachable since <time>: <error>` (the outage itself is a data
-   point: a node and the tunnel may have failed together). Telegram is marked
+   note `Telegram unreachable since <time>: <error>`. Telegram is marked
    `unreachable since <time>` and an event is written. If Telegram answered HTTP 429
    (too many requests), the note says `Telegram Bot API is rate limiting the bot
    since <time> (asked to retry after N s)` instead.
