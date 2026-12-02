@@ -18,7 +18,10 @@ A small, self-hosted reachability monitor for a handful of servers.
   charts, events, target and notification setup.
 - Ships as a single static Rust binary in a tiny `FROM scratch` container (about 8 MB).
 
-![The dashboard overview: one card per target with the state of ping, SSH and HTTPS](docs/images/overview.png)
+<p>
+  <img src="docs/images/overview.png" width="49%" align="top" alt="The dashboard overview: one card per target with the state of ping, SSH and HTTPS">
+  <img src="docs/images/target.png" width="49%" align="top" alt="A target page: status timeline for ping, SSH and HTTPS, and a chart of ping round-trip times with an outage">
+</p>
 
 ## Quick start
 
