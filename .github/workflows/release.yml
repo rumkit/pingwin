@@ -1,0 +1,114 @@
+name: Release
+
+# A pushed tag like v0.1.0 publishes the image to GHCR and creates a GitHub Release.
+# "Run workflow" (workflow_dispatch) is a dry run: it builds and smoke tests the
+# image but pushes nothing and creates no release. See docs/releasing.md.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create the GitHub Release
+  packages: write   # push the image to ghcr.io
+
+# One release at a time, and never cancel one half way through.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+  BINARY: pingwin-x86_64-unknown-linux-musl
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      # Full history, so the check below can compare the tag with origin/master.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches Cargo.toml and master
+        if: env.IS_TAG == 'true'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cargo_version=$(sed -n '/^\[package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml | head -n 1)
+          if [ "${TAG#v}" != "$cargo_version" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $cargo_version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::Tagged commit is not on master"
+            exit 1
+          fi
+
+      # Image tags: 0.1.0, 0.1 and latest on tag runs. latest=auto adds `latest`
+      # only for semver tags. A dry run has no semver tag, so it gets `dry-run`.
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=dry-run,enable=${{ env.IS_TAG != 'true' }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Builds the default (from source, full release profile) target into the local
+      # Docker daemon. The cache is read-only here: a release must never write to the
+      # cache that master builds use.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=docker-release
+
+      - name: Smoke test and image size
+        env:
+          IMAGE: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+        run: |
+          docker run --rm "$IMAGE" --version
+          docker image ls "$IMAGE"
+
+      # Pull the binary out of the image, with a checksum file that names only the
+      # file, so `sha256sum -c` works in the download directory.
+      - name: Extract binary and checksum
+        env:
+          IMAGE: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+        run: |
+          mkdir dist
+          id=$(docker create "$IMAGE")
+          docker cp "$id:/pingwin" "dist/$BINARY"
+          docker rm "$id"
+          (cd dist && sha256sum "$BINARY" > "$BINARY.sha256" && sha256sum -c "$BINARY.sha256")
+
+      - name: Log in to ghcr.io
+        if: env.IS_TAG == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pushes the exact image that passed the smoke test (all its tags), instead of
+      # building a second time.
+      - name: Push image
+        if: env.IS_TAG == 'true'
+        run: docker push --all-tags ghcr.io/${{ github.repository }}
+
+      - name: Create GitHub Release
+        if: env.IS_TAG == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --generate-notes --verify-tag \
+            "dist/$BINARY" "dist/$BINARY.sha256"
