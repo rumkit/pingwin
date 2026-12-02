@@ -24,24 +24,68 @@ A small, self-hosted reachability monitor for a handful of servers.
 
 ## Quick start
 
-You need Docker with Compose. Copy `docker-compose.example.yml` and `.env.example`
-from this repository, then pull and start the
-published image (`ghcr.io/rumkit/pingwin`):
+All you need is Docker. In a checkout of this repository, build the image:
+
+```sh
+docker build -t pingwin .
+```
+
+Then run it, with your own password:
+
+```sh
+docker run -d --name pingwin --restart unless-stopped \
+  -p 8080:8080 \
+  -v pingwin-data:/data \
+  -e PINGWIN_PASSWORD='change-me' \
+  -e PINGWIN_ALLOW_HTTP=true \
+  --sysctl net.ipv4.ping_group_range="0 2147483647" \
+  pingwin
+```
+
+- `PINGWIN_PASSWORD` is the only required setting.
+- `PINGWIN_ALLOW_HTTP=true` is for plain HTTP. Drop it if an HTTPS reverse proxy
+  is in front.
+- `--sysctl` lets ping work without root or extra capabilities (see
+  [ICMP permissions](docs/icmp-permissions.md)).
+- The `pingwin-data` volume holds the database and the key that encrypts the
+  stored bot token and SMTP password.
+
+Once v0.1.0 is released, you can skip the build and use
+`ghcr.io/rumkit/pingwin:0.1` instead of `pingwin` as the image name. Until the
+package is public, pulling it needs `docker login ghcr.io` with a GitHub token
+that has the `read:packages` scope.
+
+### With Docker Compose
+
+The compose example also drops all capabilities, makes the root filesystem
+read-only and keeps the encryption key in its own volume. Copy the two sample
+files:
 
 ```sh
 cp docker-compose.example.yml docker-compose.yml
 cp .env.example .env
-# edit .env: set PINGWIN_PASSWORD (the only required setting), and
-# PINGWIN_ALLOW_HTTP=true if there is no HTTPS reverse proxy in front
+```
+
+Then make these edits:
+
+| File | Edit | When |
+|---|---|---|
+| `.env` | Replace `change-me` in `PINGWIN_PASSWORD` with your password | Always |
+| `.env` | Uncomment `PINGWIN_ALLOW_HTTP` and set it to `true` | No HTTPS reverse proxy in front |
+| `docker-compose.yml` | Comment out the `image:` line and uncomment `# build: .` | Building from source (the only option before v0.1.0) |
+| `docker-compose.yml` | Replace the `"8080:8080"` port mapping with the commented `127.0.0.1` one | The reverse proxy runs on the same host |
+
+Start it (if you ran the container from above, remove it first with
+`docker rm -f pingwin`):
+
+```sh
 docker compose up -d
 ```
 
-The image exists only after v0.1.0 is released; until then, build from source.
-Until the package is public, pulling needs `docker login ghcr.io` with a GitHub
-token that has the `read:packages` scope.
+Back up the `pingwin-keys` volume as well as the data: without the key the stored
+secrets can't be read (see [Configuration](docs/configuration.md)).
 
-To build from source instead, run `docker build -t pingwin .` in a checkout and
-switch the compose file to `build: .` (see the comment in it).
+### First steps
 
 1. Open <http://localhost:8080> and log in with your password.
 2. Click **Add target**, enter a name and a host, and tick SSH or HTTPS if you
@@ -49,13 +93,6 @@ switch the compose file to `build: .` (see the comment in it).
 3. Open the **Notifications** page, enter your Telegram bot token and chat ID
    (**Detect chat ID** helps find it), tick **Enabled**, press **Send test** and
    save. Set up the email backup the same way.
-
-Ping works without root or extra capabilities: the example compose file sets the
-`net.ipv4.ping_group_range` sysctl for the container. If you run the image another
-way, see [ICMP permissions](docs/icmp-permissions.md).
-
-Back up the `pingwin-keys` volume: it holds the key that encrypts the stored bot
-token and SMTP password (see [Configuration](docs/configuration.md)).
 
 ## Documentation
 
