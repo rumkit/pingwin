@@ -99,16 +99,16 @@ secrets can't be read (see [Configuration](docs/configuration.md)).
   and encryption keys, `reset-secrets`
 - [ICMP permissions](docs/icmp-permissions.md): how ping works without root or
   `NET_RAW`
-- [Dashboard](docs/dashboard.md): login and sessions, pages, CSV export
+- [Dashboard](docs/dashboard.md): login and sessions, pages, CSV export, how
+  checks and re-checks are scheduled
 - [Notifications](docs/notifications.md): Telegram and email setup, what is sent,
   failover, daily heartbeat
-- [Scheduler](docs/scheduler.md): check intervals, re-checks, restarts
 - [Data](docs/data.md): retention, CSV format, `pingwin dump`
 - [CLI commands](docs/cli.md): `serve`, `healthcheck`, `probe`, `reset-secrets`,
   `dump`
 - [Development](docs/development.md): building, testing, acceptance checks, CI,
-  roadmap
-- [Design decisions](docs/design-decisions.md): why things are the way they are
+  releasing
+- [Architecture](docs/architecture.md): how pingwin is built and why
 
 ## License
 

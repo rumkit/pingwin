@@ -5,14 +5,14 @@ Guidance for Claude Code when working in this repository.
 ## What this is
 pingwin: a small self-hosted reachability monitor for a handful of servers. ICMP ping plus optional SSH and HTTPS probes, a per-subject state machine (Online / Degraded / Offline), Telegram alerts with email (SMTP) failover, and a password-protected htmx dashboard. Ships as one static musl binary in a `FROM scratch` container. Single user, low check frequency, not mission critical. Recording *why* a probe failed (timeout, refused, reset during TLS handshake, ...) matters more than uptime numbers.
 
-User docs are in `docs/`; the reasoning behind non-obvious choices is in `docs/design-decisions.md`.
+User docs are in `docs/`; the reasoning behind non-obvious choices is in `docs/architecture.md`.
 
 ## Hard rules
 - No `unwrap()`/`expect()` outside tests and startup validation. `anyhow` at the edges (main, subcommands), `thiserror` for module errors.
 - No dependencies that pull in OpenSSL or need a C library at runtime. TLS is rustls only, root CAs from `webpki-roots`.
 - Secrets (dashboard password, session signing key, encryption key, bot token, SMTP password, proxy URL) are never logged and never rendered in HTML. Wrap them in the `Secret` newtype.
 - Prefer small, readable modules over clever abstractions, and add short doc comments for non-obvious decisions (async, sockets, state machine, storage).
-- Record notable design decisions and trade-offs in `docs/design-decisions.md`.
+- Record notable design decisions and trade-offs in `docs/architecture.md`.
 
 ## Workflow
 - Default branch is `master`. Work on a branch, open a PR, CI must be green.

@@ -6,7 +6,7 @@
 //! - global: [`GLOBAL_MAX_ATTEMPTS`] attempts across all clients, so rotating
 //!   addresses (a botnet, or many IPv6 /64s) cannot make guessing unlimited.
 //!   The trade-off (a distributed attacker can keep the global budget full and
-//!   block new logins) is explained in `docs/design-decisions.md`.
+//!   block new logins) is explained in `docs/architecture.md`.
 //!
 //! # Why attempts are counted up front, not failures afterwards
 //!
