@@ -98,6 +98,24 @@ fn last_rtt(t: &TargetOverview) -> String {
     }
 }
 
+/// Shown instead of a service's stale state when the last run did not probe it.
+pub(super) const NOT_CHECKED: &str = "not checked";
+/// The reason shown with it. A failed ping is the only thing that skips a service
+/// today (`probe::with_skipped_services`); revisit this if that changes.
+pub(super) const NOT_CHECKED_WHY: &str = "ping failed";
+
+/// True if the last run recorded `kind` as skipped (SOW 4.2: a failed ping skips
+/// the services, and their stored state stays as it was). Display only: the badge
+/// then says "not checked" rather than a state that may be out of date.
+pub(super) fn skipped_in_last_run(t: &TargetOverview, kind: SubjectKind) -> bool {
+    let Some((_, probes)) = &t.last_run else {
+        return false;
+    };
+    probes
+        .iter()
+        .any(|p| p.kind == kind && ProbeOutcome::from_code(p.row.outcome) == ProbeOutcome::Skipped)
+}
+
 pub(super) fn card(
     t: &TargetOverview,
     next_runs: Option<&NextRunMap>,
@@ -108,6 +126,14 @@ pub(super) fn card(
         .iter()
         .map(|(kind, s)| {
             let state = SubjectState::from_code(s.state);
+            if skipped_in_last_run(t, *kind) {
+                return SubjectCell {
+                    name: kind.label(),
+                    text: NOT_CHECKED,
+                    class: state_class(SubjectState::Unchecked),
+                    reason: Some(NOT_CHECKED_WHY),
+                };
+            }
             SubjectCell {
                 name: kind.label(),
                 text: state_label(state),

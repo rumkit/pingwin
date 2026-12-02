@@ -248,6 +248,62 @@ async fn overview_shows_every_subject_state_as_text_and_class() {
     assert_eq!(count(&page, "href=\"/targets/"), 2);
 }
 
+/// A run whose ping failed: ssh is recorded as skipped, its stored state (Online)
+/// is unchanged.
+fn run_with_ssh_skipped(target: u32, started_ms: i64) -> RunRecord {
+    let mut r = run(target, started_ms, None, true);
+    r.probes[1].1 = probe(ProbeOutcome::Skipped, None, None);
+    r.subjects[1].1 = subject(SubjectState::Online, 1, None);
+    r
+}
+
+#[tokio::test]
+async fn services_skipped_by_a_failed_ping_show_as_not_checked() {
+    let h = harness();
+    let (cookie, _) = session_for(&h);
+    let id = h.store.create_target(target_row("gamma")).await.unwrap().id;
+    let now = now_ms();
+    let card_uri = "/fragments/overview";
+    let state_uri = format!("/targets/{id}/fragments/state");
+
+    // Ping failed, ssh skipped: ssh is greyed out, not "Online".
+    h.store
+        .save_run(run_with_ssh_skipped(id, now - 2 * MIN))
+        .await
+        .unwrap();
+    for uri in [card_uri, state_uri.as_str()] {
+        let (_, page) = html(&h, &cookie, uri).await;
+        assert!(
+            page.contains("<strong>not checked</strong>"),
+            "{uri}: {page}"
+        );
+        assert!(page.contains("(ping failed)"), "{uri}");
+        // The badge itself is grey (the target page legend also has st-unchecked).
+        assert!(page.contains("badge st-unchecked"), "{uri}");
+        assert_eq!(count(&page, "<strong>Online</strong>"), 1, "{uri}"); // only ping
+    }
+    let (_, frag) = html(&h, &cookie, &state_uri).await;
+    assert!(
+        frag.contains(r#"title="last state Online since "#),
+        "{frag}"
+    );
+    assert!(
+        frag.contains(r#"<span class="visually-hidden">, last state Online since"#),
+        "{frag}"
+    );
+
+    // Next run probes ssh again: the normal state badge is back.
+    h.store
+        .save_run(run(id, now - MIN, Some(4), true))
+        .await
+        .unwrap();
+    for uri in [card_uri, state_uri.as_str()] {
+        let (_, page) = html(&h, &cookie, uri).await;
+        assert!(!page.contains("not checked"), "{uri}: {page}");
+        assert!(page.contains("<strong>Offline</strong>"), "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn overview_without_targets_says_so() {
     let h = harness();
@@ -395,7 +451,7 @@ async fn state_fragment_shows_states_and_last_and_next_check() {
     assert_eq!(status, StatusCode::OK);
     // A fragment, not a page; it has the states and the facts, not the history.
     assert!(!frag.contains("<html"));
-    assert!(frag.contains("Current state") && frag.contains("since"));
+    assert!(frag.contains("Current state") && frag.contains(r#"title="since "#));
     assert!(frag.contains("Last check") && frag.contains("Last RTT"));
     assert!(frag.contains("Next check"));
     assert!(!frag.contains("Check history"));

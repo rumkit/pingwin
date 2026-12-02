@@ -3,7 +3,7 @@
   <h2 id="now-h">Current state{% if !state.card.enabled %} <span class="tag">paused</span>{% endif %}</h2>
   <ul class="subjects">
     {% for s in state.current %}
-    <li class="badge {{ s.class }}"><span class="subject">{{ s.name }}</span> <strong>{{ s.text }}</strong>{% if let Some(r) = s.reason %} <span class="reason">({{ r }})</span>{% endif %} <span class="muted small">since {{ s.since }}</span></li>
+    <li class="badge {{ s.class }}" title="{{ s.since }}"><span class="subject">{{ s.name }}</span> <strong>{{ s.text }}</strong>{% if let Some(r) = s.reason %} <span class="reason">({{ r }})</span>{% endif %}<span class="visually-hidden">, {{ s.since }}</span></li>
     {% endfor %}
     {% if state.current.is_empty() %}<li class="muted">Not checked yet.</li>{% endif %}
   </ul>
