@@ -25,13 +25,7 @@ A small, self-hosted reachability monitor for a handful of servers.
 
 ## Quick start
 
-All you need is Docker. In a checkout of this repository, build the image:
-
-```sh
-docker build -t pingwin .
-```
-
-Then run it, with your own password:
+All you need is Docker. Run the published image with your own password:
 
 ```sh
 docker run -d --name pingwin --restart unless-stopped \
@@ -40,7 +34,7 @@ docker run -d --name pingwin --restart unless-stopped \
   -e PINGWIN_PASSWORD='change-me' \
   -e PINGWIN_ALLOW_HTTP=true \
   --sysctl net.ipv4.ping_group_range="0 2147483647" \
-  pingwin
+  ghcr.io/rumkit/pingwin:0.1
 ```
 
 - `PINGWIN_PASSWORD` is the only required setting.
@@ -50,9 +44,12 @@ docker run -d --name pingwin --restart unless-stopped \
   [ICMP permissions](docs/icmp-permissions.md)).
 - The `pingwin-data` volume holds the database and the key that encrypts the
   stored bot token and SMTP password.
+- The `0.1` tag picks up patch releases (0.1.1, ...) but never a new minor
+  version. All tags are on the
+  [package page](https://github.com/rumkit/pingwin/pkgs/container/pingwin).
 
-Once v0.1.0 is released, you can skip the build and use
-`ghcr.io/rumkit/pingwin:0.1` instead of `pingwin` as the image name.
+To build from source instead, run `docker build -t pingwin .` in a checkout of
+this repository and use `pingwin` as the image name.
 
 ### Docker Compose
 
