@@ -44,9 +44,6 @@ docker run -d --name pingwin --restart unless-stopped \
   [ICMP permissions](docs/icmp-permissions.md)).
 - The `pingwin-data` volume holds the database and the key that encrypts the
   stored bot token and SMTP password.
-- The `0.1` tag picks up patch releases (0.1.1, ...) but never a new minor
-  version. All tags are on the
-  [package page](https://github.com/rumkit/pingwin/pkgs/container/pingwin).
 
 To build from source instead, run `docker build -t pingwin .` in a checkout of
 this repository and use `pingwin` as the image name.
