@@ -2,7 +2,7 @@
 //!
 //! **The certificate is checked but not enforced.** Many monitored servers use
 //! self-signed certificates or are reached by IP address, so "the certificate is
-//! not valid for this name" must not make the check fail (SOW §4.1). What we want
+//! not valid for this name" must not make the check fail. What we want
 //! to know is whether a TLS server answers and completes a handshake.
 //!
 //! rustls normally aborts the handshake on an invalid certificate. To record the

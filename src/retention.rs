@@ -1,4 +1,4 @@
-//! The daily retention job (SOW §4.7): delete history older than `retention_days`.
+//! The daily retention job: delete history older than `retention_days`.
 //!
 //! # What is deleted
 //! Everything strictly older than `now - retention_days`:
@@ -6,7 +6,7 @@
 //! - **notifications** that are no longer open (every channel delivered, failed,
 //!   discarded or not used),
 //! - **events**, except the latest state change of each subject older than the
-//!   cutoff. The SOW does not list events, but they would grow forever. The
+//!   cutoff. Events would otherwise grow forever. The
 //!   timeline of a range starting at the cutoff needs to know what state each
 //!   subject was in at that moment, and that single event says so, so it stays.
 //!

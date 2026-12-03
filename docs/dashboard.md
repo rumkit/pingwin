@@ -58,13 +58,11 @@ notifier uses). Every page says which zone it uses.
   the last check time, the last ping RTT and the next check time. A service the
   last check did not probe because the ping failed shows a grey "not checked
   (ping failed)" badge instead of its stored state, which may be out of date (the
-  state machine leaves it unchanged, SOW 4.2); the next check that probes it
+  state machine leaves it unchanged); the next check that probes it
   brings the normal badge back. The next check reads "checking..." while a check
   runs or its time is not decided yet, and is tagged "re-check" when the next (or running) check is a re-check after a
   failure. A warning banner appears when both notification channels are failing
-  (no alert can be delivered). One refresh reads the display time zone, one store
-  read transaction for all targets, the scheduler's in-memory next-run map and the
-  notifier status (a few small settings reads); nothing grows with the history.
+  (no alert can be delivered).
 - **Target detail** (`/targets/{id}?range=24h|7d|30d|1y`): the current states
   (same badges as the overview; "since <time>" is a tooltip and screen-reader
   text, and a "not checked" badge carries "last state X since <time>") with the
@@ -125,17 +123,15 @@ CSRF](#dashboard-login-sessions-and-csrf)); a missing or wrong token gives 403 a
   year of history does not sit in memory; an error after the download started
   aborts the connection instead of ending the file as if it were complete.
 
-Both lists use **cursor pagination**: the "older" link carries the key of the last
-row shown (`before=<time>` for the history, `before=<time>.<seq>` for events), so
-new rows arriving meanwhile never shift or repeat a page.
+In the history and the event log, new rows arriving while you page never shift or
+repeat a page.
 
-Charts are drawn on the server as inline SVG (no JavaScript, nothing inline that the
-Content-Security-Policy would block). The RTT chart reduces long ranges to at most
-500 points (min / average / max per time bucket). It reads only two small fields
-per check (`Store::ping_series`), at most the newest 120 000, which covers a year of
-5-minute checks; the page says so when that limit applies. The y-axis is scaled to
-the 99th percentile of the per-bucket maximum RTT, so one spike does not flatten the chart;
-values above the axis are clipped and marked with a red triangle and a note.
+Charts are drawn on the server as inline SVG, without JavaScript. The RTT chart
+reduces long ranges to at most 500 points (min / average / max per time bucket) and
+uses at most the newest 120 000 pings, a year of 5-minute checks; the page says so
+when that limit applies. The y-axis is scaled to the 99th percentile of the
+per-bucket maximum RTT, so one spike does not flatten the chart; values above the
+axis are clipped and marked with a red triangle and a note.
 
 Times in a repeated local hour (when daylight saving time ends) carry their UTC
 offset, e.g. `2026-11-01 01:30 -04:00`; other times are shown without it.
@@ -148,22 +144,25 @@ the end of its timeline bar: the store keeps no "removed at" time.
 The Notifications page (`/notifications`: channel setup, test messages, the queue) is
 described in [Notifications](notifications.md#the-notifications-page).
 
-## Embedded assets
+## How checks run
 
-CSS and JavaScript are compiled into the binary and served under `/assets/`
-(see [`assets/README.md`](../assets/README.md)). The dashboard uses **htmx 2.0.11** (`htmx.min.js`,
-downloaded unchanged from unpkg, license Zero-Clause BSD).
+Every enabled target is checked on its own interval (5 minutes to 7 days, default
+1 hour), plus a random jitter of up to 10% of the interval (at most 5 minutes) so
+targets do not fire together.
 
-## Look and layout
-
-- **Logo:** a small penguin, inline SVG in the header brand and above the login form. Its colours
-  are CSS classes (`lg-*`) in `pingwin.css`, so it follows light/dark mode (inline `<style>` and
-  `style=` attributes are blocked by the CSP).
-- **Favicon:** `/assets/logo.svg` (same penguin; it carries its own `prefers-color-scheme` rules so
-  it reads on light and dark tabs) plus `/assets/favicon-32.png` as a fallback for browsers that
-  ignore SVG icons. `GET /favicon.ico` serves the PNG without a session, so the browser's default
-  request does not get redirected to the login page.
-- **Refresh icon:** inline SVG (`currentColor`, `aria-hidden`) on the "Check now" buttons.
-- **Forms:** one column on phones. On wide screens `.form-grid` lays fieldsets out side by side
-  (target form: two fixed columns; settings and notifications: as many 20 rem / 24 rem columns as
-  fit). `main` is at most 72 rem wide.
+- A new target is first checked within a few seconds.
+- A failed probe makes the subject Degraded, and the whole target is re-checked
+  after `retry_delay` (default 3 minutes). The re-check **replaces** the pending
+  regular run; after it, the regular schedule continues one interval later. With
+  `retry_count` 1 (default) a second failure makes the subject Offline, and that is
+  when an alert goes out (see [Notifications](notifications.md#what-is-sent)).
+- If the ping fails, the SSH and HTTPS probes of that check are skipped.
+- "Check now" runs a check immediately and does not shift the regular schedule.
+- Only one check per target runs at a time; triggers for a busy target are ignored.
+- Retry delay, retry count and the service timeout are global settings; a target
+  can override the retry values.
+- After a restart nothing is replayed. Each target's next run is derived from its
+  stored states and its last check: a Degraded subject gives last check +
+  `retry_delay`, otherwise last check + interval + jitter; a target that was never
+  checked, or whose time has passed, runs within seconds, staggered by a few
+  seconds per target.

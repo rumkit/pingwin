@@ -1,4 +1,4 @@
-//! Pure, clock-injected state machine for each monitored subject (SOW §4.3).
+//! Pure, clock-injected state machine for each monitored subject.
 //!
 //! A *subject* is one thing that is checked: the host itself (ping) or one of its
 //! services (SSH, HTTPS). Every subject has its own [`Status`] and moves between
@@ -66,7 +66,7 @@
 //!
 //! # Skipped probes
 //!
-//! Service probes are skipped when the ping in the same run failed (SOW §4.2).
+//! Service probes are skipped when the ping in the same run failed.
 //! [`Observation::Skipped`] leaves the status untouched and produces no effects,
 //! in every state. In particular a Degraded service does not use up a retry while
 //! its host is down; it is re-evaluated by the next run in which the ping
@@ -236,7 +236,7 @@ pub struct Transition {
 
 /// Apply one observation to a subject's status at time `now_ms` (Unix ms).
 ///
-/// This implements SOW §4.3 row by row; see the module docs for the rules.
+/// See the module docs for the rules this implements.
 pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i64) -> Transition {
     let mut new_status = status;
     let mut effects = Vec::new();
@@ -339,7 +339,7 @@ pub fn step(status: Status, observation: Observation, policy: Policy, now_ms: i6
 ///
 /// The scheduler keeps ONE next-run time per target. The result **replaces** the
 /// pending re-check, and `None` **cancels** it. A pending re-check takes priority
-/// over the regular interval run (SOW §4.4). Why: a stale timer left behind would
+/// over the regular interval run. Why: a stale timer left behind would
 /// fire a second probe and use up retries faster than `retry_delay` allows.
 pub fn recheck_at<'a>(transitions: impl IntoIterator<Item = &'a Transition>) -> Option<i64> {
     transitions

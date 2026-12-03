@@ -1,4 +1,4 @@
-//! CSV export of probe results (SOW §4.6 "Export CSV", §4.7 `pingwin dump`).
+//! CSV export of probe results (the dashboard's "Export CSV" and `pingwin dump`).
 //!
 //! One CSV row per probe result, oldest first, with the fixed header
 //! [`RUN_HEADER`]. The format is a contract with whoever analyses the files, so

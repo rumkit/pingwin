@@ -2,7 +2,7 @@ name: Release
 
 # A pushed tag like v0.1.0 publishes the image to GHCR and creates a GitHub Release.
 # "Run workflow" (workflow_dispatch) is a dry run: it builds and smoke tests the
-# image but pushes nothing and creates no release. See docs/releasing.md.
+# image but pushes nothing and creates no release. See docs/development.md (Releasing).
 on:
   push:
     tags: ['v*.*.*']

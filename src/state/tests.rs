@@ -56,7 +56,7 @@ fn notifications(effects: &[Effect]) -> usize {
         .count()
 }
 
-/// One row per line of the SOW §4.3 table (plus the Unchecked variants of the
+/// One row per state-machine rule from the module docs (plus the Unchecked variants of the
 /// first two rows). Each row: start status, observation, expected new status,
 /// expected effects. The default policy (retry_count 1, retry_delay 3 min) is
 /// used unless the row says otherwise.

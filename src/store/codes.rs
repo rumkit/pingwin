@@ -72,7 +72,7 @@ u8_codes! {
 }
 
 u8_codes! {
-    /// State of one subject (SOW §4.3).
+    /// State of one subject.
     pub enum SubjectState {
         /// Not checked yet. Called "Unknown" in the spec; renamed here because
         /// `Unknown(u8)` is the "unrecognised code" fallback on every stored enum.
@@ -94,7 +94,7 @@ u8_codes! {
 }
 
 u8_codes! {
-    /// Why a probe failed, as precisely as we can tell (SOW §4.2). The labels are
+    /// Why a probe failed, as precisely as we can tell. The labels are
     /// the snake_case names used in the spec and in reports.
     pub enum FailureReason {
         /// No answer in time (ping or TCP connect).

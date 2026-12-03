@@ -1,4 +1,4 @@
-//! Add, edit and delete a target (pages 3 of SOW §4.6).
+//! Add, edit and delete a target.
 //!
 //! Routes (all behind the login; the POSTs also need the CSRF token):
 //! - `GET /targets/new`, `POST /targets/new`
@@ -64,7 +64,7 @@ pub struct TargetForm {
 }
 
 impl TargetForm {
-    /// The blank "add target" form with the defaults of SOW §4.1.
+    /// The blank "add target" form with the default values.
     fn blank() -> Self {
         Self {
             enabled: "on".into(),

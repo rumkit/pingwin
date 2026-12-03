@@ -1,5 +1,5 @@
 //! Network probes: ICMP ping, SSH banner and HTTPS handshake, with failure
-//! classification (SOW §4.2).
+//! classification.
 //!
 //! One *check* of a target is: resolve the host, ping it, and then, **only if the
 //! ping succeeded**, run its enabled service probes (SSH, HTTPS) concurrently. If
@@ -34,7 +34,7 @@ use crate::store::codes::{FailureReason, ProbeOutcome, SubjectKind};
 
 pub use https::HttpsSpec;
 
-/// Default timeout of one service probe (SOW §4.2).
+/// Default timeout of one service probe.
 pub const DEFAULT_SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest allowed service timeout. RTTs are stored as `u16` milliseconds, and
 /// 60 s keeps every measured time well inside that range.

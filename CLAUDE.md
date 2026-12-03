@@ -5,39 +5,28 @@ Guidance for Claude Code when working in this repository.
 ## What this is
 pingwin: a small self-hosted reachability monitor for a handful of servers. ICMP ping plus optional SSH and HTTPS probes, a per-subject state machine (Online / Degraded / Offline), Telegram alerts with email (SMTP) failover, and a password-protected htmx dashboard. Ships as one static musl binary in a `FROM scratch` container. Single user, low check frequency, not mission critical. Recording *why* a probe failed (timeout, refused, reset during TLS handshake, ...) matters more than uptime numbers.
 
-The full spec is in `SOW.md` at the repo root. It is **local only** (gitignored), so it may be missing in a fresh clone; if so, ask the owner.
+User docs are in `docs/`; the reasoning behind non-obvious choices is in `docs/architecture.md`.
 
 ## Hard rules
-- **Never name the country where the monitor runs**, or any country as its location, in committed files, commit messages, PR titles/descriptions or GitHub metadata. `SOW.md` names it; don't copy that. Describe it neutrally: "unreachable from the monitor's vantage point" vs "down". Check the staged diff for this before committing.
-- Never commit `SOW.md`.
-- No `Claude-Session:` links in commits or PRs.
 - No `unwrap()`/`expect()` outside tests and startup validation. `anyhow` at the edges (main, subcommands), `thiserror` for module errors.
 - No dependencies that pull in OpenSSL or need a C library at runtime. TLS is rustls only, root CAs from `webpki-roots`.
 - Secrets (dashboard password, session signing key, encryption key, bot token, SMTP password, proxy URL) are never logged and never rendered in HTML. Wrap them in the `Secret` newtype.
-- The owner is learning Rust and reads the code: prefer small, readable modules over clever abstractions, and add short doc comments for non-obvious decisions (async, sockets, state machine, storage).
-- Record any deviation from `SOW.md` in `docs/design-decisions.md` (and update `SOW.md` locally).
+- Prefer small, readable modules over clever abstractions, and add short doc comments for non-obvious decisions (async, sockets, state machine, storage).
+- Record notable design decisions and trade-offs in `docs/architecture.md`.
 
 ## Workflow
-- Default branch is `master`. Work milestone by milestone (SOW §7): branch `mN-<short-name>`, open a PR, CI must be green, then **stop for review**. Don't start the next milestone without the owner's go-ahead.
+- Default branch is `master`. Work on a branch, open a PR, CI must be green.
 - Before each commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
-- Agent commits on milestone branches are **unsigned** (the owner's GPG key needs an interactive passphrase): commit with `git -c commit.gpgsign=false commit ...`. Don't change git config. The owner squash-merges PRs on GitHub, so `master` only gets GitHub-signed squash commits.
-- At the end of a milestone, give a short summary: what was done, decisions made, anything left open.
 
 ## Building and testing
-The app is Linux-only (unprivileged ICMP DGRAM sockets, musl build). The dev machine is Windows; Linux builds run in WSL Ubuntu:
-
-```sh
-wsl -d Ubuntu -- bash -lc 'cd /mnt/c/Git/pingwin && CARGO_TARGET_DIR=~/.cache/pingwin-target cargo test'
-```
-
-Use a target dir on the Linux filesystem; building on `/mnt/c` is very slow. WSL needs `build-essential musl-tools pkg-config` (requires the owner's sudo). Code that isn't Linux-specific can also be checked with native Windows cargo. CI (`.github/workflows/ci.yml`) is the source of truth: fmt, clippy, test on ubuntu-latest (with `ping_group_range` opened), then a Docker build.
+The app is Linux-only (unprivileged ICMP DGRAM sockets, musl build). On Windows, build and test in WSL, with a target dir on the Linux filesystem (building on `/mnt/c` is very slow). Needs `build-essential musl-tools pkg-config`. CI (`.github/workflows/ci.yml`) is the source of truth: fmt, clippy, test on ubuntu-latest (with `ping_group_range` opened), then a Docker build.
 
 Release binary: `cargo build --release --target x86_64-unknown-linux-musl`. Docker builds on `rust:*-alpine` (musl-native).
 
 ## Architecture
-Modules (SOW §6): `config`, `probe`, `state`, `scheduler`, `notify`, `store`, `web`.
+Modules: `config`, `probe`, `state`, `scheduler`, `notify`, `store`, `web`.
 
-- `state` is a pure, clock-injected state machine: no I/O, time passed in. It is unit-tested against every row of SOW §4.3.
+- `state` is a pure, clock-injected state machine: no I/O, time passed in. Every transition is unit-tested.
 - `store` is the only module that touches the database.
 
 ## Configuration and secrets
@@ -50,7 +39,7 @@ Goal: a minimal compose file needs only `PINGWIN_PASSWORD`. Everything else has 
 - If stored secrets don't decrypt with the key, **refuse to start** and name both fixes: restore the key file, or `pingwin reset-secrets`. That command deletes only the encrypted values, needs no valid key, and is a CLI command on purpose (an env flag would linger and fire again).
 
 ## Storage (redb)
-Storage is **redb 5** with **redb-derive**. The original SOW said SQLite; it was replaced by redb because access patterns are simple (key ranges, no joins). Turso was rejected: it always compiles C and is still beta.
+Storage is **redb 5** with **redb-derive**, not SQLite: access patterns are simple (key ranges, no joins) and redb is pure Rust. Turso was rejected: it always compiles C and is still beta.
 
 - Row and composite-key types are named structs with `#[derive(redb_derive::Key / Value)]`. No tuples, no serde, **no hand-written `Value` impls** (redb can't detect encoding changes in those).
 - Table names carry a version: `targets_v1`. Keys start with `(target_id, time_ms)` so a target's history over a time range is one range read. Times are `i64` Unix milliseconds, UTC.

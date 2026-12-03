@@ -1,4 +1,4 @@
-//! The settings page (`/settings`): the global defaults of SOW §4.6 page 5.
+//! The settings page (`/settings`): the global defaults.
 //!
 //! All values live in the `settings_v1` table as text (the same keys the
 //! scheduler, the retention job, the notifier and the dashboard already read).

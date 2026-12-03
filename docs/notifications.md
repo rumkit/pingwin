@@ -10,35 +10,6 @@ pingwin alerts through two channels. **Telegram** is the primary one, **email
 (SMTP)** is the backup. Both are stored in the database (secrets encrypted, see
 below) and can be enabled independently.
 
-## How notifications are wired
-
-`pingwin serve` connects the scheduler to the notifier like this:
-
-```text
-scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
-                                                                     |
-                                                            Notifier::handle()
-```
-
-- The scheduler calls the sink synchronously, so the sink never blocks: it converts
-  the report into one message-sized change per target, drops runs with nothing to
-  report (no one went Offline or recovered), and pushes the rest into an
-  unbounded channel (a change is a few hundred bytes, so even hours of a stuck
-  notifier add up to little).
-- **One consumer task** takes the changes in order and sends them (Telegram, then
-  email, queue), logging errors. A slow Telegram therefore delays later alerts, not
-  the checks.
-- If the consumer is gone (it only ends after the sink is dropped at shutdown),
-  the alert is logged as an error and dropped.
-- The notifier's **background task** (every 15 s) retries queued messages and sends
-  the daily heartbeat. Its data comes from the database.
-- **Shutdown order:** Ctrl-C / SIGTERM stops the web server, then the scheduler (no
-  new alerts), then waits up to 15 s for the consumer to finish the alerts already
-  handed over, then stops the background task. An alert that is mid-send is already
-  in the queue (write-ahead), so a timeout does not lose it; changes still waiting in
-  the channel at that moment would be lost, which needs a send stuck for 15 s plus a
-  second alert behind it.
-
 ## What is sent
 
 - Only a subject going **Offline**, or coming back from Offline, triggers a
@@ -46,9 +17,9 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
 - One check run produces **one message per target** that lists all its subjects:
 
   ```text
-  ie-node: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC
-  ie-node: ping OK, https RECOVERED after 12m (down since 14:02 UTC)
-  ie-node: HOST OFFLINE (timeout) since 14:02 UTC
+  edge-1: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC
+  edge-1: ping OK, https RECOVERED after 12m (down since 14:02 UTC)
+  edge-1: HOST OFFLINE (timeout) since 14:02 UTC
   ```
 
 - If the host (ping) goes Offline, only the "HOST OFFLINE" message is sent, not
@@ -58,29 +29,9 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
   `🐧 [pingwin] <first line of the message>`, cut at 150 characters. The email body
   has no prefix. The prefix counts towards Telegram's 4096-character limit.
 - **Bold in Telegram.** The target name and the status words are bold; reasons,
-  durations, times and notes are regular. In Telegram `db-1: ssh OFFLINE (refused)
-  since 14:02 UTC` looks like **db-1: ssh OFFLINE** (refused) since 14:02 UTC, sent
-  as `<b>db-1: ssh OFFLINE</b> (refused) since 14:02 UTC`. The first status shares
-  its bold run with the name (`<b>web-1: host RECOVERED</b> after 12m ...`), every
-  further status is bold on its own (`<b>web-1: ping OK</b>, <b>https OFFLINE</b>
-  (timeout) ...`). The headline of the "Telegram restored after X" / "rate limit
-  ended after X" line, the title line of the heartbeat and "pingwin test message"
-  are bold too.
-  - **How it works.** Telegram messages are sent with `parse_mode: "HTML"`. The
-    alert text is built once with invisible bold markers (private-use characters,
-    `message::render`, `notify::markup`) and stored like that in the queue. Only
-    when it is sent: Telegram gets everything **HTML-escaped** (`&`, `<`, `>`) with
-    the markers turned into `<b>...</b>`; email gets the markers removed. Names,
-    error texts and any other dynamic text can therefore never inject a tag, and
-    unbalanced bold is closed automatically. Telegram answers malformed HTML with a
-    400 "can't parse entities", so nothing unescaped may reach it.
-  - **Email stays plain text**: no `<b>`, no entities, also for delayed queue rows
-    and the failover test.
-  - **Queue rows from before this change** have no markers: they are sent escaped
-    and not bold.
-  - **Truncation** (4000 visible characters including the prefix, below Telegram's
-    4096 limit) happens on the marked text, before the HTML is built, so a cut never
-    splits a tag or an entity and an open bold part is closed.
+  durations, times and notes are regular: **db-1: ssh OFFLINE** (refused) since
+  14:02 UTC. Email is plain text.
+- Long Telegram messages are cut at 4000 characters, below Telegram's 4096 limit.
 - "since" is the time of the first failed probe of the outage. Times are shown in
   the `display_tz` setting (default `UTC`); the date is added only when it differs
   from the message's own date.
@@ -94,8 +45,7 @@ scheduler --RunReport--> NotifySink --(send)--> channel --> one consumer task
    time marked `delayed`. A duplicate is better than a lost alert.
 1. The message goes to Telegram first (10 s timeout, one retry for transient errors).
 2. If Telegram fails, the same message is sent by email **immediately**, with the
-   note `Telegram unreachable since <time>: <error>` (the outage itself is a data
-   point: a node and the tunnel may have failed together). Telegram is marked
+   note `Telegram unreachable since <time>: <error>`. Telegram is marked
    `unreachable since <time>` and an event is written. If Telegram answered HTTP 429
    (too many requests), the note says `Telegram Bot API is rate limiting the bot
    since <time> (asked to retry after N s)` instead.
@@ -161,7 +111,7 @@ example:
 
 ```text
 pingwin daily summary, 2026-11-30 08:00 UTC
-ie-node: ping OK, ssh OK, https OFFLINE
+edge-1: ping OK, ssh OK, https OFFLINE
 Other: ping OK
 State changes in the last 24 h: 3
 ```

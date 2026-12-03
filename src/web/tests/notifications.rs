@@ -769,14 +769,14 @@ async fn queue_one(fx: &Fx, text: &str) -> u64 {
 #[tokio::test]
 async fn the_queue_lists_undelivered_messages_and_discard_removes_them() {
     let fx = fixture().await;
-    let id = queue_one(&fx, "ie-node: https OFFLINE <b>x</b>").await;
+    let id = queue_one(&fx, "edge-1: https OFFLINE <b>x</b>").await;
     let html = fx.text(fx.get("/notifications").await).await;
     assert!(html.contains(&format!("#{id}")));
     assert!(html.contains("Telegram: pending"));
     assert!(html.contains("Email: not used"));
     assert!(html.contains("connection timed out"));
     assert!(
-        html.contains("ie-node: https OFFLINE &lt;b&gt;x&lt;/b&gt;")
+        html.contains("edge-1: https OFFLINE &lt;b&gt;x&lt;/b&gt;")
             || html.contains("&#60;b&#62;x")
     );
     assert!(html.contains("Retry now"));

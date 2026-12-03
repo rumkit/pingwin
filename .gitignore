@@ -1,6 +1,7 @@
 /target
 # Local planning notes, not part of the repo
 /SOW.md
+/CLAUDE.local.md
 .env
 *.db
 *.db-*

@@ -1,6 +1,6 @@
 //! TCP connect with failure classification, shared by the SSH and HTTPS probes.
 //!
-//! How connect errors map to reasons (SOW §4.2):
+//! How connect errors map to reasons:
 //! - `ECONNREFUSED`: the host answered our SYN with a RST → `refused`. This also
 //!   proves the host is reachable; there is just nothing listening on that port.
 //! - no answer before our deadline, or the kernel's own `ETIMEDOUT` → `timeout`.

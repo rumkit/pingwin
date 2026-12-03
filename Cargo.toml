@@ -3,6 +3,7 @@ name = "pingwin"
 version = "0.1.0"
 edition = "2024"
 description = "Self-hosted reachability monitor: ICMP/SSH/HTTPS probes, Telegram/email alerts, single static binary"
+license = "MIT"
 publish = false
 
 [dependencies]

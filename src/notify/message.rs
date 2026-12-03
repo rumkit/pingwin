@@ -1,4 +1,4 @@
-//! Turning state changes into one readable message per target (SOW §4.5).
+//! Turning state changes into one readable message per target.
 //!
 //! The scheduler runs all probes of a target together and gets one
 //! [`crate::state::Transition`] per subject. It hands them over as
@@ -12,9 +12,9 @@
 //!   (for example a service went Degraded, or nothing changed), [`render`] returns
 //!   `None` and nothing is sent.
 //! - One message per target lists **all** subjects:
-//!   `ie-node: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC`.
+//!   `edge-1: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC`.
 //! - If the host itself (ping) goes Offline, the message is only
-//!   `ie-node: HOST OFFLINE (timeout) since 14:02 UTC`. Service probes are skipped
+//!   `edge-1: HOST OFFLINE (timeout) since 14:02 UTC`. Service probes are skipped
 //!   while the host is down, so listing them would only be noise.
 //! - "since" is the time of the **first failed probe** of the outage, because that is
 //!   when the subject really became unreachable (see `state`, "Outage duration").
@@ -286,7 +286,7 @@ mod tests {
     fn change(subjects: Vec<(SubjectKind, Change)>) -> TargetChange {
         TargetChange {
             target_id: 1,
-            target_name: "ie-node".into(),
+            target_name: "edge-1".into(),
             at_ms: ts("2026-11-30T14:03:00Z"),
             subjects: subjects
                 .into_iter()
@@ -307,7 +307,7 @@ mod tests {
         ]);
         assert_eq!(
             render_plain(&c, &TimeZone::UTC).unwrap(),
-            "ie-node: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC"
+            "edge-1: ping OK, ssh OK, https OFFLINE (handshake_reset) since 14:02 UTC"
         );
     }
 
@@ -323,7 +323,7 @@ mod tests {
         let tokyo = TimeZone::get("Asia/Tokyo").unwrap();
         assert_eq!(
             render_plain(&c, &tokyo).unwrap(),
-            "ie-node: ping OK, ssh OFFLINE (timeout) since 23:02 JST"
+            "edge-1: ping OK, ssh OFFLINE (timeout) since 23:02 JST"
         );
         let ny = TimeZone::get("America/New_York").unwrap();
         assert!(render_plain(&c, &ny).unwrap().ends_with("since 09:02 EST"));
@@ -343,7 +343,7 @@ mod tests {
             ),
         ]);
         let text = render_plain(&c, &TimeZone::UTC).unwrap();
-        assert_eq!(text, "ie-node: HOST OFFLINE (timeout) since 14:02 UTC");
+        assert_eq!(text, "edge-1: HOST OFFLINE (timeout) since 14:02 UTC");
         assert!(!text.contains("ssh") && !text.contains("https"));
     }
 
@@ -361,7 +361,7 @@ mod tests {
         ]);
         assert_eq!(
             render_plain(&c, &TimeZone::UTC).unwrap(),
-            "ie-node: ping OK, https RECOVERED after 12m (down since 13:51 UTC)"
+            "edge-1: ping OK, https RECOVERED after 12m (down since 13:51 UTC)"
         );
     }
 
@@ -376,7 +376,7 @@ mod tests {
         )]);
         assert_eq!(
             render_plain(&c, &TimeZone::UTC).unwrap(),
-            "ie-node: host RECOVERED after 15h 23m (down since 2026-11-29 22:40 UTC)"
+            "edge-1: host RECOVERED after 15h 23m (down since 2026-11-29 22:40 UTC)"
         );
     }
 
@@ -502,7 +502,7 @@ mod tests {
         ]);
         assert_eq!(
             markup::html(&render(&c, &TimeZone::UTC).unwrap()),
-            "<b>ie-node: ping OK</b>, <b>ssh OFFLINE</b> (refused) since 14:02 UTC"
+            "<b>edge-1: ping OK</b>, <b>ssh OFFLINE</b> (refused) since 14:02 UTC"
         );
         let host = change(vec![(
             SubjectKind::Ping,
@@ -510,7 +510,7 @@ mod tests {
         )]);
         assert_eq!(
             markup::html(&render(&host, &TimeZone::UTC).unwrap()),
-            "<b>ie-node: HOST OFFLINE</b> (timeout) since 14:02 UTC"
+            "<b>edge-1: HOST OFFLINE</b> (timeout) since 14:02 UTC"
         );
     }
 

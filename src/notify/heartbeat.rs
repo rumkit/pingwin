@@ -1,4 +1,4 @@
-//! Daily heartbeat (SOW §4.5, optional, off by default).
+//! Daily heartbeat (optional, off by default).
 //!
 //! Once a day, at a configured `HH:MM` in the display time zone, a summary goes out
 //! over **Telegram only**: the state of every target and the number of state changes
@@ -296,7 +296,7 @@ mod tests {
         let summary = Summary {
             targets: vec![
                 TargetSummary {
-                    name: "ie-node".into(),
+                    name: "edge-1".into(),
                     subjects: vec![
                         (SubjectKind::Ping, State::Online),
                         (SubjectKind::Https, State::Offline),
@@ -313,14 +313,14 @@ mod tests {
         assert_eq!(
             markup::html(&text),
             "<b>pingwin daily summary, 2026-11-30 08:00 UTC</b>\n\
-             <b>ie-node: ping OK</b>, <b>https OFFLINE</b>\n\
+             <b>edge-1: ping OK</b>, <b>https OFFLINE</b>\n\
              <b>de-node: ping OK</b>\n\
              State changes in the last 24 h: 3"
         );
         assert_eq!(
             markup::plain(&text),
             "pingwin daily summary, 2026-11-30 08:00 UTC\n\
-             ie-node: ping OK, https OFFLINE\n\
+             edge-1: ping OK, https OFFLINE\n\
              de-node: ping OK\n\
              State changes in the last 24 h: 3"
         );

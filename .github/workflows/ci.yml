@@ -11,6 +11,10 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Read-only token: CI only builds and tests. The Release workflow sets its own.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 

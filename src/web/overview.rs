@@ -104,7 +104,7 @@ pub(super) const NOT_CHECKED: &str = "not checked";
 /// today (`probe::with_skipped_services`); revisit this if that changes.
 pub(super) const NOT_CHECKED_WHY: &str = "ping failed";
 
-/// True if the last run recorded `kind` as skipped (SOW 4.2: a failed ping skips
+/// True if the last run recorded `kind` as skipped (a failed ping skips
 /// the services, and their stored state stays as it was). Display only: the badge
 /// then says "not checked" rather than a state that may be out of date.
 pub(super) fn skipped_in_last_run(t: &TargetOverview, kind: SubjectKind) -> bool {
@@ -289,7 +289,7 @@ pub struct CheckNowQuery {
 }
 
 /// `POST /targets/{id}/check-now`: start a manual check of one target. It does not
-/// shift the regular schedule (the scheduler's rule, SOW section 4.4).
+/// shift the regular schedule (the scheduler's rule).
 pub async fn check_now(
     State(state): State<SharedState>,
     Extension(session): Extension<Session>,

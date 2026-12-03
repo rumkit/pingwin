@@ -17,7 +17,7 @@
 //! row was updated delivers it a second time, marked `delayed`. A duplicate alert is
 //! better than a lost one.
 //!
-//! # Failover flow (SOW §4.5)
+//! # Failover flow
 //!
 //! ```text
 //! handle(TargetChange)

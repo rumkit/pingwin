@@ -24,7 +24,7 @@ from source. A PR that changes `Dockerfile`, `.dockerignore`, `Cargo.toml`,
 from-source build. A newer push to a PR cancels that PR's older run; runs on
 master are never cancelled.
 
-Releases are tag-driven: see [Releasing](releasing.md).
+Releases are tag-driven: see [Releasing](#releasing) below.
 
 ## Acceptance
 
@@ -39,8 +39,8 @@ the image and checks the deliverables:
    POST the add-target form with the CSRF token), uses under 50 MB after about two
    minutes idle, and `docker stop` takes under 2 seconds.
 
-The script also asserts the image runs as `10001:10001`. It covers the
-image-level items of SOW §8 only. Still manual or pending: the Degraded/Offline to Telegram flow, the email failover, and the "Send test"
+The script also asserts the image runs as `10001:10001`. It covers
+image-level checks only. Still manual or pending: the Degraded/Offline to Telegram flow, the email failover, and the "Send test"
 errors against real providers (the tests cover them with mock servers).
 
 ```sh
@@ -60,13 +60,33 @@ Last local run (Docker Desktop):
 | Healthcheck | healthy |
 | `docker stop` | 0.47 s |
 
-## Roadmap
+## Releasing
 
-1. Skeleton: config, logging, redb store with migrations, helper subcommands
-2. Probes: ping, SSH, HTTPS with failure classification
-3. State machine and scheduler
-4. Notifications: Telegram, SMTP, failover, persistent queue
-5. Dashboard (read-only): login and layout, overview, target detail, events
-6. Dashboard (write): targets, settings, check now, CSV export
-7. Notifications UI
-8. Packaging: Dockerfile, compose example, acceptance checks, docs
+A release is a signed tag `vX.Y.Z`. Pushing it runs the Release workflow
+(`.github/workflows/release.yml`), which publishes the image to
+`ghcr.io/rumkit/pingwin` (tags `X.Y.Z`, `X.Y`, `latest`; amd64 only) and creates a
+GitHub Release with the static binary and its `.sha256` attached.
+
+1. Bump `version` in `Cargo.toml` in a PR and merge it.
+2. Tag the merge commit on `master` and push the tag:
+   ```sh
+   git tag -s vX.Y.Z -m vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+   The workflow refuses a tag that does not match the `Cargo.toml` version, a
+   commit that is not on `master`, a pre-release tag (with a `-`) and a tag that
+   already has a GitHub release.
+3. Watch the Release workflow in the Actions tab, then check the Release page.
+
+Release in version order: `latest` follows the most recent tag push. To redo a
+failed release, delete the GitHub release, the tag and any pushed image versions,
+then tag again; once the image is public, prefer the next patch version instead.
+
+A package pushed from a workflow starts **private**: after the first release, make
+it public once in the package settings on GitHub (this cannot be undone).
+
+**Dry run:** Actions, Release, Run workflow builds and smoke tests the image but
+pushes nothing and creates no release.
+
+From the first published release on, migrations are frozen: schema changes append
+new ones (see `CLAUDE.md`).
