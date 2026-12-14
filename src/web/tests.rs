@@ -235,6 +235,34 @@ async fn attempt_login(app: &Router, password: &str) -> Response<Body> {
     .await
 }
 
+#[tokio::test]
+async fn login_form_has_a_username_field_for_password_managers() {
+    let h = harness();
+    let html = body_text(send(&h.app, get("/login")).await).await;
+    assert!(html.contains(r#"name="username" value="pingwin" autocomplete="username""#));
+    assert!(html.contains(r#"autocomplete="current-password""#));
+}
+
+#[tokio::test]
+async fn login_accepts_the_username_field() {
+    let h = harness();
+    let (cookie, token) = fetch_login_form(&h.app).await;
+    let resp = send(
+        &h.app,
+        form_post(
+            "/login",
+            &cookie,
+            &[
+                ("username", "pingwin"),
+                ("password", PASSWORD),
+                ("csrf_token", &token),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
 /// A valid session made directly (skips the slow password check): the `Cookie`
 /// header value and the session's CSRF token.
 fn session_for(h: &Harness) -> (String, String) {
