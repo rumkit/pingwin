@@ -754,7 +754,8 @@ async fn queue_one(fx: &Fx, text: &str) -> u64 {
     fx.h.store
         .insert_notification(NotificationV1 {
             message: text.to_owned(),
-            created_ms: 1_796_047_200_000,
+            // Not a fixed date: rows older than TELEGRAM_QUEUE_MAX_AGE expire before a retry.
+            created_ms: crate::time::now_ms(),
             telegram_status: ChannelStatus::Pending.code(),
             email_status: ChannelStatus::NotUsed.code(),
             telegram_attempts: 2,
